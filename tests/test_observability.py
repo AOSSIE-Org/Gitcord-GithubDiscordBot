@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +40,25 @@ def test_json_formatter_preserves_extra_fields() -> None:
     assert payload["message"] == "Ingesting repository"
     assert payload["repo"] == "AOSSIE/Gitcord"
     assert payload["level"] == "INFO"
+
+
+def test_json_formatter_uses_record_created_timestamp() -> None:
+    formatter = JsonFormatter()
+    event_time = datetime(2026, 6, 18, 14, 23, tzinfo=UTC)
+    record = logging.LogRecord(
+        name="test.timestamp",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Buffered event",
+        args=(),
+        exc_info=None,
+    )
+    record.created = event_time.timestamp()
+
+    payload = json.loads(formatter.format(record))
+
+    assert payload["ts"] == event_time.isoformat()
 
 
 def test_json_formatter_includes_sync_id_from_filter() -> None:
