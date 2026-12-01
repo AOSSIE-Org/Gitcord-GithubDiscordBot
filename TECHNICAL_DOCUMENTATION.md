@@ -819,8 +819,8 @@ runtime:
   github_adapter: "ghdcbot.adapters.github.rest:GitHubRestAdapter"
   discord_adapter: "ghdcbot.adapters.discord.api:DiscordApiAdapter"
   storage_adapter: "ghdcbot.adapters.storage.sqlite:SqliteStorage"
-  # Optional: Disable scoring while keeping ingestion (default: true)
-  enable_scoring: true
+  # Optional: Activity window in days for ingestion reports and merge-based role rules (default: 30)
+  activity_period_days: 30
   # Optional: Disable Discord role updates while keeping notifications (default: true)
   enable_discord_role_updates: true
 
