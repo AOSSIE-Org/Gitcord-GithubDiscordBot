@@ -878,10 +878,6 @@ discord:
     coderabbit_bot_logins: ["coderabbitai", "coderabbitai[bot]"]
     channel_id: null  # null = DM; set to channel ID to post there
 
-# Optional: Grant a Discord role per repo when a contributor has a merged PR in that repo (add-only)
-repo_contributor_roles:
-  my-repo: "my-repo-contributor"
-
 assignments:
   review_roles:
     - "Maintainer"
