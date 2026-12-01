@@ -598,11 +598,10 @@ When `discord.pr_preview_channels` is configured, the bot monitors those channel
 
 **Two Rule Types:**
 
-#### **Score-Based Roles**
-- Roles assigned based on contribution score thresholds
-- Config: `role_mappings` (list of `discord_role` + `min_score`)
-- Example: `Contributor` role at 10 points, `Maintainer` at 40 points
-- Scoring period: `scoring.period_days` (default: 30 days)
+#### **Repo-Contributor Roles**
+- Roles granted per repository when a contributor has at least one merged PR in that repo (all-time, add-only)
+- Config: `repo_contributor_roles` (mapping of `repo_name` → `discord_role`)
+- Activity window for `merge_role_rules` and ingestion reports: `runtime.activity_period_days` (default: 30 days)
 
 #### **Merge-Based Roles**
 - Roles assigned based on merged PR count
@@ -879,30 +878,9 @@ discord:
     coderabbit_bot_logins: ["coderabbitai", "coderabbitai[bot]"]
     channel_id: null  # null = DM; set to channel ID to post there
 
-scoring:
-  period_days: 30
-  # Note: Only "pr_merged" events affect scores (merge-only scoring to prevent spam)
-  weights:
-    pr_merged: 10
-  # Optional: Difficulty-aware scoring via PR labels (e.g., "easy", "medium", "hard")
-  difficulty_weights:
-    easy: 5
-    medium: 10
-    hard: 20
-  # Optional: Quality adjustments (penalties and bonuses)
-  quality_adjustments:
-    penalties:
-      reverted_pr: 5
-      failed_ci_merge: 3
-    bonuses:
-      pr_review: 2
-      helpful_comment: 1
-
-role_mappings:
-  - discord_role: "Contributor"
-    min_score: 10
-  - discord_role: "Maintainer"
-    min_score: 40
+# Optional: Grant a Discord role per repo when a contributor has a merged PR in that repo (add-only)
+repo_contributor_roles:
+  my-repo: "my-repo-contributor"
 
 assignments:
   review_roles:
