@@ -481,7 +481,7 @@ def list_verified_identity_mappings(self) -> list[IdentityMapping]:
 The user can check status through:
 
 - `/profile` (optional Discord member — omit for yourself)
-- `ghdcbot identity status --discord-user-id <id>` (CLI)
+- `ghdcbot --config config/config.yaml identity status --discord-user-id <id>` (CLI)
 
 `get_identity_status()` returns one of:
 

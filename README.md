@@ -250,7 +250,7 @@ Copy and edit:
 cp config/example.yaml config/config.yaml
 ```
 
-Edit `config/config.yaml`: set `github.org`, `discord.guild_id`, and `runtime.data_dir: "./data"`. Match `role_mappings` to role names in your Discord server.
+Edit `config/config.yaml`: set `github.org`, `discord.guild_id`, and `runtime.data_dir: "./data"`. Match any configured Discord role names (such as `assignments`, `merge_role_rules`, or `repo_contributor_roles`) to roles in your Discord server.
 
 **7. Test Run (Dry-Run Mode)**
 
