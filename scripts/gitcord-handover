@@ -32,7 +32,8 @@ verify_tar_safe() {
     line="${line%$'\r'}"
     [[ -z "$line" ]] && continue
     case "$line" in
-      l*|h*) die "Unsafe symlink/hardlink entry in archive: $line" ;;
+      -*|d*) ;;
+      *) die "Unsafe non-regular entry in archive: $line" ;;
     esac
   done <<< "$listing"
   names="$(tar -tzf "$tarfile")" || die "Invalid or corrupt archive: $tarfile"
@@ -40,7 +41,10 @@ verify_tar_safe() {
     entry="${entry%$'\r'}"
     [[ -z "$entry" ]] && continue
     case "$entry" in
-      /*|*../*|..|*/..) die "Unsafe path traversal entry in archive: $entry" ;;
+      /*) die "Unsafe path traversal entry in archive: $entry" ;;
+    esac
+    case "/$entry/" in
+      *"/../"*) die "Unsafe path traversal entry in archive: $entry" ;;
     esac
   done <<< "$names"
 }
@@ -296,6 +300,9 @@ cmd_pack() {
     -v "$work/bundle/volumes:/out" \
     alpine tar czf /out/stability-data.tgz -C /data .
 
+  verify_tar_safe "$work/bundle/volumes/aossie-data.tgz"
+  verify_tar_safe "$work/bundle/volumes/stability-data.tgz"
+
   ensure_pem_host_in_env "$pem" .env
   ensure_pem_host_in_env "$pem" .env.stability-nexus
   if ! start_stacks "$pem"; then
@@ -386,8 +393,11 @@ cmd_restore() {
     rm -f "$decrypted_tar"
   else
     info "Opening handover file…"
-    verify_tar_safe "$archive"
-    tar -xzf "$archive" -C "$work"
+    local local_tar="$work/input.tar.gz"
+    cp "$archive" "$local_tar"
+    verify_tar_safe "$local_tar"
+    tar -xzf "$local_tar" -C "$work"
+    rm -f "$local_tar"
   fi
 
   [[ -f "$work/aossie.env" ]] || die "Bad handover file (missing aossie.env)."
