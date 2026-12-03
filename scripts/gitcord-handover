@@ -24,6 +24,27 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 ok() { echo "✓ $*"; }
 info() { echo "→ $*"; }
 
+verify_tar_safe() {
+  local tarfile="$1"
+  local listing names line entry
+  listing="$(tar -tvzf "$tarfile")" || die "Invalid or corrupt archive: $tarfile"
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ -z "$line" ]] && continue
+    case "$line" in
+      l*|h*) die "Unsafe symlink/hardlink entry in archive: $line" ;;
+    esac
+  done <<< "$listing"
+  names="$(tar -tzf "$tarfile")" || die "Invalid or corrupt archive: $tarfile"
+  while IFS= read -r entry; do
+    entry="${entry%$'\r'}"
+    [[ -z "$entry" ]] && continue
+    case "$entry" in
+      /*|*../*|..|*/..) die "Unsafe path traversal entry in archive: $entry" ;;
+    esac
+  done <<< "$names"
+}
+
 is_encrypted() {
   local f="$1"
   [[ -f "$f" ]] || return 1
@@ -360,10 +381,12 @@ cmd_restore() {
       die "Decryption failed (incorrect passphrase or corrupt archive)."
     fi
     info "Opening decrypted handover file…"
+    verify_tar_safe "$decrypted_tar"
     tar -xzf "$decrypted_tar" -C "$work"
     rm -f "$decrypted_tar"
   else
     info "Opening handover file…"
+    verify_tar_safe "$archive"
     tar -xzf "$archive" -C "$work"
   fi
 
@@ -374,6 +397,8 @@ cmd_restore() {
   [[ -f "$work/gitcordapp.pem" ]] || die "Bad handover file (missing gitcordapp.pem)."
   [[ -f "$work/volumes/aossie-data.tgz" ]] || die "Bad handover file (missing volumes/aossie-data.tgz)."
   [[ -f "$work/volumes/stability-data.tgz" ]] || die "Bad handover file (missing volumes/stability-data.tgz)."
+  verify_tar_safe "$work/volumes/aossie-data.tgz"
+  verify_tar_safe "$work/volumes/stability-data.tgz"
 
   if volume_nonempty "$AOSSIE_VOL" || volume_nonempty "$SN_VOL" \
     || [[ -f .env ]] || [[ -f .env.stability-nexus ]] \
@@ -503,4 +528,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi
