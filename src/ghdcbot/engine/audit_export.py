@@ -40,7 +40,8 @@ def filter_audit_events(
     
     Args:
         events: List of audit event dicts
-        user: Match github_user in context (case-insensitive) OR actor_id (discord_user_id)
+        user: Match actor_id, or github_user / discord_user_id / creator fields.
+            GitHub logins are matched case-insensitively.
         event_type: Exact match on event_type field
         from_time: Inclusive lower bound (UTC)
         to_time: Inclusive upper bound (UTC)
@@ -50,16 +51,8 @@ def filter_audit_events(
     """
     filtered = events
     if user:
-        u_str = str(user).strip()
-        u_lower = u_str.lower()
-        filtered = [
-            e
-            for e in filtered
-            if (
-                str(e.get("actor_id") or "").strip() == u_str
-                or str(_safe_context(e).get("github_user") or e.get("creator_github") or "").strip().lower() == u_lower
-            )
-        ]
+        wanted = str(user).strip().lower()
+        filtered = [e for e in filtered if wanted in _event_users(e)]
     if event_type:
         filtered = [e for e in filtered if e.get("event_type") == event_type]
     if from_time:
@@ -100,7 +93,7 @@ def format_audit_csv(events: list[dict]) -> str:
         discord_user_id = (
             str(e.get("actor_id") or "")
             if e.get("actor_type") == "discord_user"
-            else str(e.get("creator_discord_id") or "")
+            else str(context.get("discord_user_id") or e.get("creator_discord_id") or "")
         )
         repo = context.get("repo") or e.get("repo") or ""
         target = context.get("target") or context.get("location") or ""
@@ -156,6 +149,19 @@ def format_audit_markdown(events: list[dict]) -> str:
             )
         lines.append("")
     return "\n".join(lines)
+
+
+def _event_users(event: dict) -> set[str]:
+    """Lowercased actor ID, GitHub login and Discord user ID that an event is about."""
+    context = _safe_context(event)
+    values = (
+        event.get("actor_id"),
+        context.get("github_user"),
+        event.get("creator_github"),
+        context.get("discord_user_id"),
+        event.get("creator_discord_id"),
+    )
+    return {str(value).strip().lower() for value in values if value}
 
 
 def _ensure_utc(value: datetime) -> datetime:
