@@ -124,6 +124,23 @@ def plan_merge_based_roles(
     return plans
 
 
+def matching_repo_contributor_roles(
+    user_repos: Iterable[str],
+    repo_contributor_roles: dict[str, str] | None,
+) -> tuple[set[str], dict[str, list[str]]]:
+    """Match configured repo-contributor roles against a user's merged-PR repos (case-insensitive)."""
+    if not repo_contributor_roles:
+        return set(), {}
+    user_repos_lower = {r.strip().lower() for r in user_repos}
+    matched_roles: set[str] = set()
+    granting_by_role: dict[str, list[str]] = {}
+    for repo_name, role_name in repo_contributor_roles.items():
+        if repo_name.strip().lower() in user_repos_lower:
+            matched_roles.add(role_name)
+            granting_by_role.setdefault(role_name, []).append(repo_name)
+    return matched_roles, granting_by_role
+
+
 def plan_discord_roles(
     member_roles: dict[str, Sequence[str]],
     scores: Sequence[Score],
@@ -209,12 +226,10 @@ def plan_discord_roles(
             merge_based_roles[mapping.discord_user_id] = set()
 
         # Repo-contributor roles (if enabled): role per repo where user has at least one merged PR
-        repo_contributor_desired: set[str] = set()
-        if repo_contributor_roles:
-            user_repos = repos_per_user.get(mapping.github_user, set())
-            for repo_name, role_name in repo_contributor_roles.items():
-                if repo_name in user_repos:
-                    repo_contributor_desired.add(role_name)
+        repo_contributor_desired, granting_by_role = matching_repo_contributor_roles(
+            repos_per_user.get(mapping.github_user, set()),
+            repo_contributor_roles,
+        )
         repo_based_roles[mapping.discord_user_id] = repo_contributor_desired
         
         # Final desired roles = score | merge | repo-contributor
@@ -271,10 +286,7 @@ def plan_discord_roles(
             
             if repo_granted and repo_contributor_roles:
                 # Which repo(s) granted this role (may be multiple repos mapping to same role)
-                granting_repos = [
-                    r for r, ro in repo_contributor_roles.items()
-                    if ro == role and r in repos_per_user.get(mapping.github_user, set())
-                ]
+                granting_repos = granting_by_role.get(role, [])
                 source["repo"] = granting_repos[0] if len(granting_repos) == 1 else granting_repos
             
             # Reason string for audit/report

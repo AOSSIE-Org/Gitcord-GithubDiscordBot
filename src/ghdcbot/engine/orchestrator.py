@@ -31,7 +31,7 @@ from ghdcbot.engine.notifications import (
     update_pr_channel_announcement_for_event,
 )
 from ghdcbot.engine.digest import maybe_post_weekly_digest
-from ghdcbot.engine.planning import plan_discord_roles
+from ghdcbot.engine.planning import matching_repo_contributor_roles, plan_discord_roles
 from ghdcbot.engine.pr_timeline_refresh import refresh_pr_channel_timelines, timeline_enabled
 from ghdcbot.engine.reporting import write_reports, write_activity_report
 from ghdcbot.logging.sync_context import SyncSession
@@ -706,12 +706,10 @@ def apply_discord_roles(
             merge_desired = {eligible_merge_roles[-1]} if eligible_merge_roles else set()
 
         # Repo-contributor desired roles (if enabled)
-        repo_contributor_desired: set[str] = set()
-        if repo_contributor_roles:
-            user_repos = repos_per_user.get(mapping.github_user, set())
-            for repo_name, role_name in repo_contributor_roles.items():
-                if repo_name in user_repos:
-                    repo_contributor_desired.add(role_name)
+        repo_contributor_desired, _ = matching_repo_contributor_roles(
+            repos_per_user.get(mapping.github_user, set()),
+            repo_contributor_roles,
+        )
         
         # Final desired roles = score | merge | repo-contributor
         desired_roles = score_desired | merge_desired | repo_contributor_desired
