@@ -127,7 +127,9 @@ async def get_repo_suggestions(config: Any, github_adapter: Any, current: str) -
     if callable(list_repos):
         try:
             # The adapter caches discovery; leave time to acknowledge autocomplete.
-            names = await asyncio.wait_for(asyncio.to_thread(list_repos), timeout=1.5)
+            discovered = await asyncio.wait_for(asyncio.to_thread(list_repos), timeout=1.5)
+            if discovered:
+                names = discovered
         except Exception:
             logger.warning("Repository autocomplete discovery failed; using config", exc_info=True)
     repo_filter = cfg_get(cfg_get(config, "github"), "repos")

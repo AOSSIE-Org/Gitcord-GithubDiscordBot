@@ -86,6 +86,10 @@ from ghdcbot.engine.pr_status import (
     is_repo_allowed,
     resolve_repo_for_pr,
 )
+from ghdcbot.engine.repo_health import (
+    compute_repo_health,
+    format_repo_health_embed,
+)
 from ghdcbot.engine.social_profiles import SocialProfileService
 from ghdcbot.help_link import (
     HELP_LINK_COMMAND_NAME,
@@ -105,6 +109,7 @@ SLASH_CMD_SYNC = "sync"
 SLASH_CMD_PR_STATUS = "pr-status"
 SLASH_CMD_CREATE_ISSUE = "create-issue"
 SLASH_CMD_HELP_LINK = HELP_LINK_COMMAND_NAME
+SLASH_CMD_REPO_HEALTH = "repo-health"
 
 logger = logging.getLogger("ghdcbot.bot")
 
@@ -1797,6 +1802,49 @@ def run_bot(config_path: str) -> None:
             current,
             suggestions,
         )
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
+
+    @tree.command(
+        name=SLASH_CMD_REPO_HEALTH,
+        description="Show repository throughput, review/merge latency, and contributor retention",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        repo="Repository name (optional; shows org-wide metrics when omitted)",
+        days="Lookback window in days (7-180, default 30)",
+    )
+    @app_commands.checks.cooldown(1, 10.0)
+    @app_commands.check(command_permission_check(SLASH_CMD_REPO_HEALTH, allow_all_by_default=True))
+    async def repo_health_cmd(
+        interaction: discord.Interaction,
+        repo: str | None = None,
+        days: app_commands.Range[int, 7, 180] = 30,
+    ) -> None:
+        clean_repo = repo.strip() if isinstance(repo, str) and repo.strip() else None
+        if clean_repo and not is_repo_allowed(getattr(config.github, "repos", None), clean_repo):
+            await interaction.response.send_message(
+                f"❌ Repository `{clean_repo}` is not allowed by Gitcord configuration.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        report = await asyncio.to_thread(
+            compute_repo_health,
+            storage,
+            org=config.github.org,
+            repo=clean_repo,
+            days=days,
+            repo_filter=getattr(config.github, "repos", None),
+        )
+        embed = discord.Embed.from_dict(format_repo_health_embed(report))
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @repo_health_cmd.autocomplete("repo")
+    async def repo_health_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        suggestions = await get_repo_suggestions(config, github_adapter, current)
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 
     @tree.command(
