@@ -190,8 +190,16 @@ def build_github_httpx_client(
     *,
     api_base: str,
     timeout: float = 30.0,
+    allow_insecure_http: bool = False,
 ) -> httpx.Client:
     """Build an httpx client for GitHub REST (PAT string or App token getter)."""
+    from urllib.parse import urlparse
+
+    scheme = urlparse(api_base).scheme.lower()
+    if scheme != "https" and not allow_insecure_http:
+        raise ValueError(
+            f"Refusing to send GitHub credentials over non-HTTPS api_base: {api_base}"
+        )
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
