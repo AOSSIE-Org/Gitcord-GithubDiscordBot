@@ -126,8 +126,6 @@ class Orchestrator:
         period_end = datetime.now(timezone.utc)
         period_start = period_end - timedelta(days=self.config.runtime.activity_period_days)
 
-        identity_mappings = _resolve_identity_mappings(self.storage, self.config.identity_mappings)
-
         prior_cursor = self.storage.get_cursor("github") or period_start
         peek_repos = getattr(self.github_reader, "peek_repos_for_sync", None)
         repos_total = peek_repos() if callable(peek_repos) else 0
@@ -187,18 +185,69 @@ class Orchestrator:
                 extra={"guild_id": self.config.discord.guild_id},
             )
             member_roles = {}
+
+        ooo_rows: list[dict] = []
+        ooo_lookup_failed = False
+        list_ooo = getattr(self.storage, "list_active_ooo_contributors", None)
+        if callable(list_ooo):
+            try:
+                ooo_rows = list(list_ooo(now=datetime.now(timezone.utc)))
+            except Exception:
+                ooo_lookup_failed = True
+                logger.warning(
+                    "Failed to load active OOO contributors; suppressing review planning for this run",
+                    exc_info=True,
+                )
+
+        identity_mappings, identity_lookup_failed = _resolve_identity_mappings_with_status(
+            self.storage, self.config.identity_mappings
+        )
+        if identity_lookup_failed:
+            logger.warning(
+                "Failed to load verified identity mappings; suppressing review planning for this run"
+            )
         role_to_github = build_role_to_github_map(identity_mappings, member_roles)
+
+        ooo_github_users: set[str] = set()
+        discord_to_github: dict[str, set[str]] = {}
+        github_to_discord: dict[str, set[str]] = {}
+        for m in identity_mappings:
+            if m.discord_user_id and isinstance(m.github_user, str) and m.github_user.strip():
+                did = str(m.discord_user_id)
+                gh = m.github_user.strip()
+                discord_to_github.setdefault(did, set()).add(gh)
+                github_to_discord.setdefault(gh.lower(), set()).add(did)
+        for row in ooo_rows:
+            did = str(row.get("discord_user_id") or "")
+            gh_user = row.get("github_user")
+            if isinstance(gh_user, str) and gh_user.strip():
+                clean_gh = gh_user.strip()
+                owners = github_to_discord.get(clean_gh.lower())
+                # Keep stored login unless current mappings assign it only to other Discord users.
+                if not owners or (did and did in owners):
+                    ooo_github_users.add(clean_gh)
+            ooo_github_users.update(discord_to_github.get(did, ()))
 
         assignment = RoleBasedAssignmentStrategy(
             role_to_github_users=role_to_github,
             issue_roles=self.config.assignments.issue_assignees,
             review_roles=self.config.assignments.review_roles,
+            ooo_github_users=ooo_github_users,
         )
 
         issues = list(self.github_reader.list_open_issues())
         prs = list(self.github_reader.list_open_pull_requests())
+        pr_listing_incomplete = getattr(self.github_reader, "pr_listing_incomplete", False) is True
+        if pr_listing_incomplete:
+            logger.warning(
+                "Open pull request listing was incomplete; suppressing workload-based review planning for this run"
+            )
         issue_plans = assignment.plan_issue_assignments(issues, [])
-        review_plans = assignment.plan_review_requests(prs, [])
+        review_plans = (
+            []
+            if (ooo_lookup_failed or identity_lookup_failed or pr_listing_incomplete)
+            else assignment.plan_review_requests(prs, [])
+        )
 
         policy = MutationPolicy(
             mode=self.config.runtime.mode,
@@ -596,6 +645,26 @@ def build_role_to_github_map(
     return role_to_github
 
 
+def _resolve_identity_mappings_with_status(
+    storage: Storage,
+    config_identity_mappings: Iterable[IdentityMapping],
+) -> tuple[list[IdentityMapping], bool]:
+    """Resolve identity mappings and report whether verified-identity storage read failed."""
+    getter = getattr(storage, "list_verified_identity_mappings", None)
+    if callable(getter):
+        try:
+            verified = list(getter())
+        except Exception:  # noqa: BLE001
+            logging.getLogger("Orchestrator").warning(
+                "Failed to read verified identity mappings from storage",
+                exc_info=True,
+            )
+            return list(config_identity_mappings), True
+        if verified:
+            return verified, False
+    return list(config_identity_mappings), False
+
+
 def _resolve_identity_mappings(
     storage: Storage,
     config_identity_mappings: Iterable[IdentityMapping],
@@ -605,15 +674,8 @@ def _resolve_identity_mappings(
     This keeps legacy config-based mappings working, while enabling Phase-1
     verification-based linking without requiring config edits.
     """
-    getter = getattr(storage, "list_verified_identity_mappings", None)
-    if callable(getter):
-        try:
-            verified = list(getter())
-        except Exception:  # noqa: BLE001
-            verified = []
-        if verified:
-            return verified
-    return list(config_identity_mappings)
+    mappings, _failed = _resolve_identity_mappings_with_status(storage, config_identity_mappings)
+    return mappings
 
 
 def apply_github_plans(
@@ -813,7 +875,12 @@ def _to_github_assignment_plans(issue_plans, review_plans) -> list[GitHubAssignm
                 assignee=plan.reviewer,
                 action="request_review",
                 reason="Role-based review assignment",
-                source={"origin": "assignment_strategy"},
+                source={
+                    "origin": "assignment_strategy",
+                    "selection_strategy": plan.selection_strategy,
+                    "active_review_load": plan.active_review_load,
+                    "excluded_ooo_count": plan.excluded_ooo_count,
+                },
             )
         )
     return plans

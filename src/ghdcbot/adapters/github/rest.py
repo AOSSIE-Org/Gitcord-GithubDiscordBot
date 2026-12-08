@@ -129,6 +129,7 @@ class GitHubRestAdapter:
         self._sync_incomplete_repos: set[str] = set()
         # True when the org repo listing was cut short, so some repos were never ingested.
         self._repo_listing_incomplete = False
+        self._pr_listing_incomplete = False
         self._ingesting_repo: str | None = None
         self._successful_issue_listing_repos: set[str] = set()
         self._failed_issue_listing_repos: set[str] = set()
@@ -160,6 +161,11 @@ class GitHubRestAdapter:
     def sync_repo_listing_incomplete(self) -> bool:
         """Whether the repo listing for the last sync could not be read in full."""
         return self._repo_listing_incomplete
+
+    @property
+    def pr_listing_incomplete(self) -> bool:
+        """Whether the last open PR listing could not be read in full."""
+        return bool(getattr(self, "_pr_listing_incomplete", False))
 
     def peek_repos_for_sync(self) -> int:
         self._ensure_sync_repos_cached()
@@ -258,7 +264,17 @@ class GitHubRestAdapter:
         ]
 
     def list_open_pull_requests(self) -> Iterable[dict]:
-        for repo in self._list_repos():
+        self._pr_listing_incomplete = False
+        prev_repo_incomplete = self._repo_listing_incomplete
+        self._repo_listing_incomplete = False
+        try:
+            repos = self._list_repos()
+        finally:
+            if self._repo_listing_incomplete:
+                self._pr_listing_incomplete = True
+            else:
+                self._repo_listing_incomplete = prev_repo_incomplete
+        for repo in repos:
             yield from self._list_repo_open_prs(repo)
 
     def list_open_pull_requests_for_author(self, github_user: str) -> list[dict]:
@@ -2141,18 +2157,35 @@ class GitHubRestAdapter:
         owner = repo["owner"]["login"]
         repo_name = repo["name"]
         params = {"state": "open", "per_page": 100}
-        for page in self._paginate(f"/repos/{owner}/{repo_name}/pulls", params=params):
-            for pr in page:
-                author = (pr.get("user") or {}).get("login") if pr.get("user") else None
-                yield {
-                    "repo": repo["name"],
-                    "number": pr["number"],
-                    "author": author,
-                    "title": pr.get("title"),
-                    "html_url": pr.get("html_url"),
-                    "created_at": pr.get("created_at"),
-                    "head_sha": (pr.get("head") or {}).get("sha"),
-                }
+        try:
+            for page in self._paginate(
+                f"/repos/{owner}/{repo_name}/pulls", params=params, raise_on_error=True
+            ):
+                for pr in page:
+                    author = (pr.get("user") or {}).get("login") if pr.get("user") else None
+                    requested_reviewers = [
+                        r["login"]
+                        for r in (pr.get("requested_reviewers") or [])
+                        if isinstance(r, dict) and isinstance(r.get("login"), str) and r["login"].strip()
+                    ]
+                    yield {
+                        "repo": repo["name"],
+                        "number": pr["number"],
+                        "author": author,
+                        "title": pr.get("title"),
+                        "html_url": pr.get("html_url"),
+                        "created_at": pr.get("created_at"),
+                        "head_sha": (pr.get("head") or {}).get("sha"),
+                        "draft": bool(pr.get("draft", False)),
+                        "requested_reviewers": requested_reviewers,
+                    }
+        except Exception:
+            self._pr_listing_incomplete = True
+            self._logger.warning(
+                "Failed to list open pull requests for repository; workload snapshot incomplete",
+                extra={"repo": repo_name, "owner": owner},
+                exc_info=True,
+            )
 
     def _paginate(
         self,

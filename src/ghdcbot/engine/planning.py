@@ -331,6 +331,9 @@ def plan_github_assignments(
     role_to_github_users: dict[str, list[str]],
     issue_roles: Sequence[str],
     review_roles: Sequence[str],
+    *,
+    ooo_github_users: Iterable[str] | None = None,
+    existing_review_loads: dict[str, int] | None = None,
 ) -> list[GitHubAssignmentPlan]:
     """Compute GitHub assignment plans from role-based eligibility."""
     issue_candidates = _eligible_users(role_to_github_users, issue_roles)
@@ -338,7 +341,14 @@ def plan_github_assignments(
 
     plans: list[GitHubAssignmentPlan] = []
     plans.extend(_plan_issue_assignments(issues, issue_candidates))
-    plans.extend(_plan_review_requests(pull_requests, review_candidates))
+    plans.extend(
+        _plan_review_requests(
+            pull_requests,
+            review_candidates,
+            ooo_github_users=ooo_github_users,
+            existing_review_loads=existing_review_loads,
+        )
+    )
 
     _log_plan_counts("github_assignment", plans)
     return plans
@@ -371,18 +381,58 @@ def _plan_issue_assignments(
     return plans
 
 
+def _extract_requested_reviewer_logins(pr: dict) -> list[str]:
+    raw = pr.get("requested_reviewers") or []
+    logins: list[str] = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            login = entry.get("login")
+            if isinstance(login, str) and login.strip():
+                logins.append(login.strip())
+        elif isinstance(entry, str) and entry.strip():
+            logins.append(entry.strip())
+    return logins
+
+
 def _plan_review_requests(
-    pull_requests: Iterable[dict], candidates: list[str]
+    pull_requests: Iterable[dict],
+    candidates: list[str],
+    *,
+    ooo_github_users: Iterable[str] | None = None,
+    existing_review_loads: dict[str, int] | None = None,
 ) -> list[GitHubAssignmentPlan]:
     if not candidates:
         return []
 
+    pr_list = list(pull_requests)
+    ooo_lower = {u.strip().lower() for u in (ooo_github_users or ()) if isinstance(u, str) and u.strip()}
+    available_candidates = [u for u in candidates if u.strip().lower() not in ooo_lower]
+    if not available_candidates:
+        return []
+
+    loads: dict[str, int] = {
+        k.strip().lower(): max(0, int(v))
+        for k, v in (existing_review_loads or {}).items()
+        if isinstance(k, str) and k.strip()
+    }
+    for pr in pr_list:
+        for reviewer in _extract_requested_reviewer_logins(pr):
+            key = reviewer.lower()
+            loads[key] = loads.get(key, 0) + 1
+
     plans: list[GitHubAssignmentPlan] = []
-    for idx, pr in enumerate(sorted(pull_requests, key=_stable_pr_key)):
+    for pr in sorted(pr_list, key=_stable_pr_key):
+        if pr.get("draft"):
+            continue
+        if _extract_requested_reviewer_logins(pr):
+            continue
         author = pr.get("author")
-        reviewer = _select_reviewer(candidates, idx, author)
+        reviewer = _select_reviewer_by_load(available_candidates, loads, author)
         if reviewer is None:
             continue
+        rev_key = reviewer.strip().lower()
+        prior_load = loads.get(rev_key, 0)
+        loads[rev_key] = prior_load + 1
         plans.append(
             GitHubAssignmentPlan(
                 repo=pr["repo"],
@@ -390,8 +440,14 @@ def _plan_review_requests(
                 target_type="pull_request",
                 assignee=reviewer,
                 action="request_review",
-                reason="Role-based review assignment",
-                source={"eligible_role_users": candidates, "author": author},
+                reason="Workload-aware role-based review assignment",
+                source={
+                    "eligible_role_users": candidates,
+                    "author": author,
+                    "selection_strategy": "workload_aware",
+                    "active_review_load": prior_load,
+                    "excluded_ooo_count": len(candidates) - len(available_candidates),
+                },
             )
         )
     return plans
@@ -407,14 +463,18 @@ def _eligible_users(
     return sorted(set(eligible))
 
 
-def _select_reviewer(candidates: list[str], index: int, author: str | None) -> str | None:
+def _select_reviewer_by_load(
+    candidates: list[str],
+    loads: dict[str, int],
+    author: str | None,
+) -> str | None:
     if not candidates:
         return None
     # GitHub logins are case-insensitive, and role mappings keep the case they were typed in.
     ordered = [user for user in candidates if not same_github_user(user, author)]
     if not ordered:
         return None
-    return ordered[index % len(ordered)]
+    return min(ordered, key=lambda user: (loads.get(user.strip().lower(), 0), user.strip().lower()))
 
 
 def _stable_issue_key(issue: dict) -> tuple:
