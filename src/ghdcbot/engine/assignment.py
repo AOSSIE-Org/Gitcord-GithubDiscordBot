@@ -5,6 +5,9 @@ from typing import Iterable, Sequence
 
 from ghdcbot.core.interfaces import AssignmentStrategy
 from ghdcbot.core.models import AssignmentPlan, ReviewPlan, Score
+from ghdcbot.engine.planning import (
+    _select_workload_review_assignments,
+)
 
 
 class RoleBasedAssignmentStrategy(AssignmentStrategy):
@@ -13,10 +16,19 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
         role_to_github_users: dict[str, list[str]],
         issue_roles: Sequence[str],
         review_roles: Sequence[str],
+        *,
+        ooo_github_users: Iterable[str] | None = None,
+        workload_aware: bool = False,
     ) -> None:
         self._role_to_github = role_to_github_users
         self._issue_roles = issue_roles
         self._review_roles = review_roles
+        self._workload_aware = workload_aware
+        self._ooo_lower = {
+            u.strip().lower()
+            for u in (ooo_github_users or ())
+            if isinstance(u, str) and u.strip()
+        }
 
     def _eligible_users(self, roles: Sequence[str]) -> list[str]:
         eligible: list[str] = []
@@ -53,18 +65,39 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
         self, pull_requests: Iterable[dict], _scores: Sequence[Score]
     ) -> Sequence[ReviewPlan]:
         eligible = self._eligible_users(self._review_roles)
-        if not eligible:
-            return []
-        queue = deque(eligible)
-        plans: list[ReviewPlan] = []
-        for pr in pull_requests:
-            reviewer = queue[0]
-            queue.rotate(-1)
-            plans.append(
-                ReviewPlan(
-                    pr_number=pr["number"],
-                    repo=pr["repo"],
-                    reviewer=reviewer,
+        if not self._workload_aware:
+            if not eligible:
+                return []
+            queue = deque(eligible)
+            plans: list[ReviewPlan] = []
+            for pr in pull_requests:
+                reviewer = queue[0]
+                queue.rotate(-1)
+                plans.append(
+                    ReviewPlan(
+                        pr_number=pr["number"],
+                        repo=pr["repo"],
+                        reviewer=reviewer,
+                        selection_strategy="round_robin",
+                    )
                 )
+            return plans
+
+        # Workload-aware path: exclude OOO contributors, skip drafts/already-requested PRs,
+        # and balance by open-PR requested_reviewers count + assignments planned in this run.
+        selections, excluded_ooo_count = _select_workload_review_assignments(
+            pull_requests,
+            eligible,
+            ooo_github_users=self._ooo_lower,
+        )
+        return [
+            ReviewPlan(
+                pr_number=pr["number"],
+                repo=pr["repo"],
+                reviewer=reviewer,
+                selection_strategy="workload_aware",
+                active_review_load=pre_load,
+                excluded_ooo_count=excluded_ooo_count,
             )
-        return plans
+            for pr, reviewer, pre_load in selections
+        ]
