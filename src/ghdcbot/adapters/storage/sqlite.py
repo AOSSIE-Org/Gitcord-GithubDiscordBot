@@ -209,6 +209,15 @@ class SqliteStorage:
                     first_seen_after TEXT NOT NULL,
                     PRIMARY KEY (repo, pr_number, head_sha)
                 );
+                CREATE TABLE IF NOT EXISTS contributor_availability (
+                    discord_user_id TEXT PRIMARY KEY,
+                    github_user TEXT,
+                    unavailable_until TEXT NOT NULL,
+                    reason TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_contributor_availability_until
+                    ON contributor_availability (unavailable_until);
                 """
             )
             _add_pr_timeline_columns(conn)
@@ -1712,6 +1721,84 @@ class SqliteStorage:
                     """,
                     (status, now_str, repo, issue_number),
                 )
+
+    def set_contributor_ooo(
+        self,
+        discord_user_id: str,
+        github_user: str | None,
+        unavailable_until: datetime,
+        reason: str | None = None,
+    ) -> dict:
+        """Persist or update an out-of-office availability window for a contributor."""
+        self.init_schema()
+        until_str = _ensure_utc(unavailable_until).isoformat()
+        now_str = datetime.now(timezone.utc).isoformat()
+        clean_gh = github_user.strip() if isinstance(github_user, str) and github_user.strip() else None
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO contributor_availability
+                    (discord_user_id, github_user, unavailable_until, reason, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(discord_user_id) DO UPDATE SET
+                    github_user = excluded.github_user,
+                    unavailable_until = excluded.unavailable_until,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (str(discord_user_id), clean_gh, until_str, clean_reason, now_str),
+            )
+        return {
+            "discord_user_id": str(discord_user_id),
+            "github_user": clean_gh,
+            "unavailable_until": until_str,
+            "reason": clean_reason,
+            "updated_at": now_str,
+        }
+
+    def clear_contributor_ooo(self, discord_user_id: str) -> bool:
+        """Remove a contributor's OOO record. Returns True if a row was deleted."""
+        self.init_schema()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM contributor_availability WHERE discord_user_id = ?",
+                (str(discord_user_id),),
+            )
+            return cur.rowcount > 0
+
+    def get_contributor_ooo(
+        self, discord_user_id: str, *, now: datetime | None = None
+    ) -> dict | None:
+        """Return active OOO record for a Discord user, or None if available/expired."""
+        self.init_schema()
+        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT discord_user_id, github_user, unavailable_until, reason, updated_at
+                FROM contributor_availability
+                WHERE discord_user_id = ? AND unavailable_until > ?
+                """,
+                (str(discord_user_id), ref),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_active_ooo_contributors(self, *, now: datetime | None = None) -> list[dict]:
+        """List all contributors whose OOO window has not expired yet."""
+        self.init_schema()
+        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT discord_user_id, github_user, unavailable_until, reason, updated_at
+                FROM contributor_availability
+                WHERE unavailable_until > ?
+                ORDER BY unavailable_until ASC, discord_user_id ASC
+                """,
+                (ref,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
 
 def _merge_already_stored(conn: sqlite3.Connection, event: ContributionEvent) -> bool:

@@ -86,6 +86,11 @@ from ghdcbot.engine.pr_status import (
     is_repo_allowed,
     resolve_repo_for_pr,
 )
+from ghdcbot.engine.availability import (
+    format_ooo_status_message,
+    parse_ooo_duration,
+    sanitize_ooo_reason,
+)
 from ghdcbot.engine.social_profiles import SocialProfileService
 from ghdcbot.help_link import (
     HELP_LINK_COMMAND_NAME,
@@ -105,6 +110,7 @@ SLASH_CMD_SYNC = "sync"
 SLASH_CMD_PR_STATUS = "pr-status"
 SLASH_CMD_CREATE_ISSUE = "create-issue"
 SLASH_CMD_HELP_LINK = HELP_LINK_COMMAND_NAME
+SLASH_CMD_OOO = "ooo"
 
 logger = logging.getLogger("ghdcbot.bot")
 
@@ -2133,6 +2139,145 @@ def run_bot(config_path: str) -> None:
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     tree.add_command(pr_channel_group, guild=discord.Object(id=guild_id))
+
+    ooo_group = app_commands.Group(
+        name=SLASH_CMD_OOO,
+        description="Manage your out-of-office availability for review routing",
+    )
+
+    @ooo_group.command(name="set", description="Mark yourself out of office for review assignments")
+    @app_commands.describe(
+        days="Number of days to stay out of office (1-90)",
+        until="End date or UTC timestamp (YYYY-MM-DD or ISO-8601)",
+        reason="Optional short note (max 120 chars)",
+    )
+    async def ooo_set_cmd(
+        interaction: discord.Interaction,
+        days: app_commands.Range[int, 1, 90] | None = None,
+        until: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            unavailable_until = parse_ooo_duration(days=days, until=until)
+            clean_reason = sanitize_ooo_reason(reason)
+        except ValueError as exc:
+            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+            return
+
+        discord_id = str(interaction.user.id)
+        github_user = await asyncio.to_thread(resolve_discord_to_github, storage, discord_id)
+        if not github_user:
+            for mapping in getattr(config, "identity_mappings", None) or ():
+                if str(getattr(mapping, "discord_user_id", "")) == discord_id:
+                    gh = getattr(mapping, "github_user", None)
+                    if isinstance(gh, str) and gh.strip():
+                        github_user = gh.strip()
+                        break
+        if not github_user:
+            await interaction.followup.send(
+                "❌ Link and verify your GitHub account with `/link` and `/verify-link` before setting out-of-office status.",
+                ephemeral=True,
+            )
+            return
+        record = await asyncio.to_thread(
+            storage.set_contributor_ooo,
+            discord_id,
+            github_user,
+            unavailable_until,
+            clean_reason,
+        )
+        audit_warning = ""
+        append_audit = getattr(storage, "append_audit_event", None)
+        if callable(append_audit):
+            try:
+                await asyncio.to_thread(
+                    append_audit,
+                    {
+                        "actor_type": "discord_user",
+                        "actor_id": discord_id,
+                        "event_type": "contributor_ooo_set",
+                        "context": {
+                            "github_user": github_user,
+                            "unavailable_until": record["unavailable_until"],
+                            "reason": clean_reason,
+                        },
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to append audit event for /ooo set",
+                    extra={"discord_user_id": discord_id},
+                    exc_info=True,
+                )
+                audit_warning = "\n⚠️ Note: audit log write failed."
+        await interaction.followup.send(
+            f"✅ {format_ooo_status_message(record)}{audit_warning}", ephemeral=True
+        )
+
+    @ooo_group.command(name="clear", description="Clear your out-of-office status")
+    async def ooo_clear_cmd(interaction: discord.Interaction) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        discord_id = str(interaction.user.id)
+        cleared = await asyncio.to_thread(storage.clear_contributor_ooo, discord_id)
+        if cleared:
+            audit_warning = ""
+            append_audit = getattr(storage, "append_audit_event", None)
+            if callable(append_audit):
+                try:
+                    await asyncio.to_thread(
+                        append_audit,
+                        {
+                            "actor_type": "discord_user",
+                            "actor_id": discord_id,
+                            "event_type": "contributor_ooo_cleared",
+                            "context": {},
+                        },
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to append audit event for /ooo clear",
+                        extra={"discord_user_id": discord_id},
+                        exc_info=True,
+                    )
+                    audit_warning = "\n⚠️ Note: audit log write failed."
+            await interaction.followup.send(
+                f"✅ Cleared out-of-office status. You are now available for reviews.{audit_warning}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                "You do not have an active out-of-office window.", ephemeral=True
+            )
+
+    @ooo_group.command(name="status", description="Check your current out-of-office status")
+    async def ooo_status_cmd(interaction: discord.Interaction) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        record = await asyncio.to_thread(storage.get_contributor_ooo, str(interaction.user.id))
+        await interaction.followup.send(format_ooo_status_message(record), ephemeral=True)
+
+    tree.add_command(ooo_group, guild=discord.Object(id=guild_id))
 
     dynamic_repos_cache: list[str] = []
     dynamic_repos_last_fetched: datetime | None = None
