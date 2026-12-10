@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -129,6 +130,7 @@ class GitHubRestAdapter:
         self._sync_incomplete_repos: set[str] = set()
         # True when the org repo listing was cut short, so some repos were never ingested.
         self._repo_listing_incomplete = False
+        self._repo_names_lock = threading.Lock()
         self._ingesting_repo: str | None = None
         self._successful_issue_listing_repos: set[str] = set()
         self._failed_issue_listing_repos: set[str] = set()
@@ -225,22 +227,36 @@ class GitHubRestAdapter:
 
     def list_org_repo_names(self) -> list[str]:
         """Return a list of repo names in the org (for slash command autocomplete)."""
-        import time
-        now = time.monotonic()
-        
-        # Check cache
-        if hasattr(self, "_repo_names_cache") and self._repo_names_cache is not None:
-            cache_time, cached_names = self._repo_names_cache
-            if now - cache_time < getattr(self, "_repo_names_cache_ttl", 60.0):
-                return cached_names
-                
-        repos = list(self._list_repos())
-        names = [r["name"] for r in repos if isinstance(r, dict) and "name" in r]
-        
-        # Save to cache
-        self._repo_names_cache_ttl = 60.0
-        self._repo_names_cache = (now, names)
-        return names
+        lock = getattr(self, "_repo_names_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._repo_names_lock = lock
+
+        with lock:
+            now = time.monotonic()
+
+            # Check cache
+            if hasattr(self, "_repo_names_cache") and self._repo_names_cache is not None:
+                cache_time, cached_names = self._repo_names_cache
+                if now - cache_time < getattr(self, "_repo_names_cache_ttl", 60.0):
+                    return cached_names
+
+            prev_repo_incomplete = bool(getattr(self, "_repo_listing_incomplete", False))
+            self._repo_listing_incomplete = False
+            try:
+                repos = list(self._list_repos())
+                current_incomplete = bool(getattr(self, "_repo_listing_incomplete", False))
+            finally:
+                self._repo_listing_incomplete = prev_repo_incomplete or bool(
+                    getattr(self, "_repo_listing_incomplete", False)
+                )
+            names = [r["name"] for r in repos if isinstance(r, dict) and "name" in r]
+
+            # Save to cache only when this repo discovery call succeeded in full
+            if not current_incomplete:
+                self._repo_names_cache_ttl = 60.0
+                self._repo_names_cache = (now, names)
+            return names
 
     def list_all_org_repo_names(self) -> list[str]:
         """Return every non-archived org repo name, ignoring the repos allow/deny filter.
@@ -1964,13 +1980,17 @@ class GitHubRestAdapter:
             )
         closed_at = _parse_iso8601(issue.get("closed_at"))
         if closed_at and closed_at >= since:
-            closer = (issue.get("closed_by") or {}).get("login") or issue_author
+            known_closer = ((issue.get("closed_by") or {}).get("login") or "").strip()
+            closer = known_closer or issue_author
+            closed_payload = _issue_payload(issue)
+            if known_closer:
+                closed_payload["closed_by"] = known_closer
             yield ContributionEvent(
                 github_user=closer,
                 event_type="issue_closed",
                 repo=repo,
                 created_at=closed_at,
-                payload=_issue_payload(issue),
+                payload=closed_payload,
             )
         issue_number = issue.get("number")
         timeline_events = (
@@ -2075,7 +2095,10 @@ class GitHubRestAdapter:
                 payload = _issue_payload(issue)
                 payload["reopened_at"] = event.get("created_at")
                 actor = event.get("actor") if isinstance(event.get("actor"), dict) else None
-                actor_login = (actor.get("login") if actor else None) or "unknown"
+                known_actor = ((actor.get("login") if actor else None) or "").strip()
+                actor_login = known_actor or "unknown"
+                if known_actor:
+                    payload["reopened_by"] = known_actor
                 yield ContributionEvent(
                     github_user=actor_login,
                     event_type="issue_reopened",
