@@ -25,6 +25,10 @@ _ACTIVE_CONFIG: BotConfig | None = None
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 
 
+class OfflineRemoteConfigUnavailableError(ConfigError):
+    """Raised when offline config loading is requested and no cached remote config exists."""
+
+
 class _ConfigLoader(yaml.SafeLoader):
     """YAML loader with !include relative to the config file directory."""
 
@@ -149,7 +153,9 @@ def _resolve_remote_settings(bootstrap: dict[str, Any]) -> RemoteConfigSettings 
         raise ConfigError(f"Invalid remote_config: {exc}") from exc
 
 
-def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
+def _merge_remote_into_bootstrap(
+    bootstrap: dict[str, Any], *, offline_remote_only: bool = False
+) -> dict[str, Any]:
     settings = _resolve_remote_settings(bootstrap)
     if settings is None or not settings.enabled:
         return bootstrap
@@ -158,6 +164,21 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
     runtime = bootstrap.get("runtime")
     if isinstance(runtime, dict):
         data_dir = str(runtime.get("data_dir") or "")
+
+    if offline_remote_only:
+        cached = _read_remote_cache(data_dir) if data_dir else None
+        if cached is None:
+            raise OfflineRemoteConfigUnavailableError(
+                f"Remote config is enabled, offline mode is active, and no local "
+                f"{CACHE_FILENAME} exists under {data_dir or '<unset>'}."
+            )
+        remote_data, source, sha = cached
+        logger.info(
+            "Loaded cached remote config offline (source=%s%s)",
+            source,
+            f", sha={sha}" if sha else "",
+        )
+        return apply_bootstrap_overlays(remote_data, bootstrap)
 
     api_base = "https://api.github.com"
     github = bootstrap.get("github")
@@ -209,14 +230,14 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
         return apply_bootstrap_overlays(remote_data, bootstrap)
 
 
-def load_config(path: str) -> BotConfig:
+def load_config(path: str, *, offline_remote_only: bool = False) -> BotConfig:
     load_dotenv()
     config_path = Path(path)
     if not config_path.exists() or not config_path.is_file():
         raise ConfigError(f"Config file does not exist: {path}")
 
     bootstrap = _load_yaml_mapping(config_path)
-    raw = _merge_remote_into_bootstrap(bootstrap)
+    raw = _merge_remote_into_bootstrap(bootstrap, offline_remote_only=offline_remote_only)
 
     try:
         expanded = _expand_env_vars(raw)

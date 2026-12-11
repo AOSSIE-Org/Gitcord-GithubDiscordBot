@@ -121,6 +121,12 @@ def main() -> None:
     export_p.add_argument("--from", dest="from_time", type=str, default=None, help="Filter from time (ISO-8601 UTC)")
     export_p.add_argument("--to", dest="to_time", type=str, default=None, help="Filter to time (ISO-8601 UTC)")
 
+    doctor_p = sub.add_parser("doctor", help="Inspect SQLite, config safety, routes, and optionally prune stale records")
+    doctor_p.add_argument("--prune", action="store_true", help="Prune expired claims and old contributions/notifications")
+    doctor_p.add_argument("--retention-days", type=int, default=365, help="Contribution retention window in days (default: 365)")
+    doctor_p.add_argument("--check-network", action="store_true", help="Probe GitHub API /rate_limit headroom")
+    doctor_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
     args = parser.parse_args()
     orchestrator = None
     try:
@@ -233,6 +239,73 @@ def main() -> None:
                 Path(args.output).write_text(out, encoding="utf-8")
             else:
                 print(out)
+        elif args.command == "doctor":
+            from datetime import datetime, timezone
+
+            from ghdcbot.config.loader import OfflineRemoteConfigUnavailableError
+            from ghdcbot.engine.diagnostics import (
+                DiagnosticCheck,
+                DoctorReport,
+                format_doctor_report,
+                run_diagnostics,
+            )
+
+            try:
+                config = load_config(
+                    args.config,
+                    offline_remote_only=not bool(args.check_network),
+                )
+            except (OfflineRemoteConfigUnavailableError, ConfigError) as exc:
+                check_name = (
+                    "remote_config"
+                    if isinstance(exc, OfflineRemoteConfigUnavailableError)
+                    else "config"
+                )
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name=check_name,
+                            status="fail",
+                            detail=str(exc),
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+                print(format_doctor_report(report, as_json=bool(args.as_json)))
+                raise SystemExit(1)
+
+            configure_logging(config.runtime.log_level)
+            try:
+                storage_adapter = build_adapter(
+                    config.runtime.storage_adapter,
+                    data_dir=config.runtime.data_dir,
+                )
+            except Exception as exc:  # noqa: BLE001
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name="data_dir",
+                            status="fail",
+                            detail=f"Storage initialization failed at {config.runtime.data_dir}: {exc}",
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+            else:
+                report = run_diagnostics(
+                    config,
+                    storage_adapter,
+                    prune=bool(args.prune),
+                    contribution_retention_days=int(args.retention_days),
+                    check_network=bool(args.check_network),
+                )
+            print(format_doctor_report(report, as_json=bool(args.as_json)))
+            if report.has_failures:
+                raise SystemExit(1)
         elif args.command == "identity":
             config = load_config(args.config)
             configure_logging(config.runtime.log_level)

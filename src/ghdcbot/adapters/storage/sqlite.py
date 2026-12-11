@@ -5,7 +5,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -1712,6 +1712,132 @@ class SqliteStorage:
                     """,
                     (status, now_str, repo, issue_number),
                 )
+
+    def get_storage_diagnostics(self, *, now: datetime | None = None) -> dict:
+        """Inspect SQLite health, journal mode, file size, and table row counts."""
+        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        db_exists = self._db_path.is_file()
+        if not db_exists:
+            return {
+                "db_path": str(self._db_path),
+                "db_exists": False,
+                "db_size_bytes": 0,
+                "journal_mode": None,
+                "integrity_ok": False,
+                "table_counts": {},
+                "expired_pending_claims": 0,
+            }
+        db_size = self._db_path.stat().st_size
+        tables = (
+            "contributions",
+            "identity_links",
+            "notifications_sent",
+            "pr_channel_announcements",
+            "issue_inactivity_tracking",
+            "repo_channel_routes",
+        )
+        table_counts: dict[str, int] = {}
+        with self._connect() as conn:
+            journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(journal_row[0]).lower() if journal_row else None
+            integrity_row = conn.execute("PRAGMA integrity_check").fetchone()
+            integrity_ok = bool(integrity_row and str(integrity_row[0]).lower() == "ok")
+            existing_tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in tables:
+                if tbl in existing_tables:
+                    cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                    table_counts[tbl] = int(cnt[0]) if cnt else 0
+            expired_claims = 0
+            if "identity_links" in existing_tables:
+                exp_row = conn.execute(
+                    "SELECT COUNT(*) FROM identity_links WHERE verified = 0 AND expires_at < ?",
+                    (ref,),
+                ).fetchone()
+                expired_claims = int(exp_row[0]) if exp_row else 0
+
+        return {
+            "db_path": str(self._db_path),
+            "db_exists": True,
+            "db_size_bytes": db_size,
+            "journal_mode": journal_mode,
+            "integrity_ok": integrity_ok,
+            "table_counts": table_counts,
+            "expired_pending_claims": expired_claims,
+        }
+
+    def prune_stale_records(
+        self,
+        *,
+        contribution_retention_days: int = 365,
+        notification_retention_days: int = 180,
+        expired_claim_grace_days: int = 7,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Delete stale contributions, old notification dedupe keys, and expired claims."""
+        for name, val in (
+            ("contribution_retention_days", contribution_retention_days),
+            ("notification_retention_days", notification_retention_days),
+            ("expired_claim_grace_days", expired_claim_grace_days),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"{name} must be a positive integer (>= 1).")
+
+        self.init_schema()
+        ref = _ensure_utc(now or datetime.now(timezone.utc))
+        contrib_cutoff = (ref - timedelta(days=contribution_retention_days)).isoformat()
+        notif_cutoff = (ref - timedelta(days=notification_retention_days)).isoformat()
+        claim_cutoff = (ref - timedelta(days=expired_claim_grace_days)).isoformat()
+
+        with self._connect() as conn:
+            # Preserve notification dedupe keys for any event still replayable by a persisted sync cursor.
+            cursor_rows = conn.execute("SELECT cursor FROM cursors").fetchall()
+            oldest_cursor: datetime | None = None
+            for row in cursor_rows:
+                raw_cursor = row["cursor"]
+                if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+                    continue
+                try:
+                    parsed_cursor = _parse_utc(raw_cursor)
+                except ValueError:
+                    continue
+                if oldest_cursor is None or parsed_cursor < oldest_cursor:
+                    oldest_cursor = parsed_cursor
+            effective_notif_cutoff = ref - timedelta(days=notification_retention_days)
+            if oldest_cursor is not None and oldest_cursor < effective_notif_cutoff:
+                effective_notif_cutoff = oldest_cursor
+            notif_cutoff = effective_notif_cutoff.isoformat()
+
+            # Preserve pr_merged events so persistent repo-contributor roles never lose merge evidence.
+            cur_contrib = conn.execute(
+                "DELETE FROM contributions WHERE created_at < ? AND event_type != 'pr_merged'",
+                (contrib_cutoff,),
+            )
+            # Preserve CodeRabbit reminder and pr_reviewed dedupe keys so open PRs do not receive duplicates.
+            cur_notif = conn.execute(
+                """
+                DELETE FROM notifications_sent
+                WHERE sent_at < ?
+                  AND event_type NOT IN ('coderabbit_reminder', 'pr_reviewed')
+                  AND dedupe_key NOT LIKE 'coderabbit_reminder:%'
+                  AND dedupe_key NOT LIKE 'pr_reviewed:%'
+                """,
+                (notif_cutoff,),
+            )
+            cur_claims = conn.execute(
+                "DELETE FROM identity_links WHERE verified = 0 AND expires_at < ?",
+                (claim_cutoff,),
+            )
+
+        return {
+            "deleted_contributions": cur_contrib.rowcount,
+            "deleted_notifications": cur_notif.rowcount,
+            "deleted_expired_claims": cur_claims.rowcount,
+        }
 
 
 def _merge_already_stored(conn: sqlite3.Connection, event: ContributionEvent) -> bool:
