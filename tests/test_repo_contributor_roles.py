@@ -228,3 +228,82 @@ def test_repos_with_merged_pr_per_user_all_time(tmp_path) -> None:
     result = repos_with_merged_pr_per_user(storage, identity_mappings)
     assert result.get("alice") == {"legacy-repo"}
     assert result.get("bob") == {"new-repo"}
+
+
+def test_repo_contributor_roles_case_insensitive_repo_matching(tmp_path) -> None:
+    """Repo names in repo_contributor_roles match stored ContributionEvent.repo case-insensitively."""
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    period_end = datetime.now(timezone.utc)
+    period_start = period_end - timedelta(days=30)
+    identity_mappings = [IdentityMapping(github_user="alice", discord_user_id="123")]
+    storage.record_contributions([
+        ContributionEvent(
+            github_user="alice",
+            event_type="pr_merged",
+            repo="Gitcord-GithubDiscordBot",
+            created_at=period_end - timedelta(days=1),
+            payload={"pr_number": 7},
+        ),
+    ])
+    repo_contributor_roles = {"gitcord-githubdiscordbot": "Contributor-Gitcord"}
+    plans = plan_discord_roles(
+        member_roles={},
+        scores=[],
+        identity_mappings=identity_mappings,
+        role_mappings=[],
+        storage=storage,
+        period_start=period_start,
+        period_end=period_end,
+        merge_role_rules=None,
+        repo_contributor_roles=repo_contributor_roles,
+    )
+    assert len(plans) == 1
+    assert plans[0].action == "add"
+    assert plans[0].role == "Contributor-Gitcord"
+    assert plans[0].source.get("repo") == "gitcord-githubdiscordbot"
+    assert plans[0].source.get("decision_reason") == "repo_contributor_roles"
+
+
+def test_apply_discord_roles_case_insensitive_repo_contributor_roles(tmp_path) -> None:
+    """Active mutation path (apply_discord_roles) grants repo-contributor roles case-insensitively."""
+    from unittest.mock import MagicMock
+
+    from ghdcbot.core.modes import MutationPolicy, RunMode
+    from ghdcbot.engine.orchestrator import apply_discord_roles
+
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    period_end = datetime.now(timezone.utc)
+    period_start = period_end - timedelta(days=30)
+    identity_mappings = [IdentityMapping(github_user="alice", discord_user_id="123")]
+    storage.record_contributions([
+        ContributionEvent(
+            github_user="alice",
+            event_type="pr_merged",
+            repo="Gitcord-GithubDiscordBot",
+            created_at=period_end - timedelta(days=1),
+            payload={"pr_number": 7},
+        ),
+    ])
+    discord_writer = MagicMock()
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True
+    )
+
+    apply_discord_roles(
+        discord_writer=discord_writer,
+        member_roles={},
+        scores=[],
+        identity_mappings=identity_mappings,
+        role_mappings=[],
+        policy=policy,
+        storage=storage,
+        period_start=period_start,
+        period_end=period_end,
+        merge_role_rules=None,
+        repo_contributor_roles={"gitcord-githubdiscordbot": "Contributor-Gitcord"},
+    )
+
+    discord_writer.add_role.assert_called_once_with("123", "Contributor-Gitcord")
+    discord_writer.remove_role.assert_not_called()
