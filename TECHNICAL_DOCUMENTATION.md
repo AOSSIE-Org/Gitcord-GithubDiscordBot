@@ -598,11 +598,10 @@ When `discord.pr_preview_channels` is configured, the bot monitors those channel
 
 **Two Rule Types:**
 
-#### **Score-Based Roles**
-- Roles assigned based on contribution score thresholds
-- Config: `role_mappings` (list of `discord_role` + `min_score`)
-- Example: `Contributor` role at 10 points, `Maintainer` at 40 points
-- Scoring period: `scoring.period_days` (default: 30 days)
+#### **Repo-Contributor Roles**
+- Roles granted per repository when a contributor has at least one merged PR in that repo (all-time, add-only)
+- Config: `repo_contributor_roles` (mapping of `repo_name` → `discord_role`)
+- Activity window for `merge_role_rules` and ingestion reports: `runtime.activity_period_days` (default: 30 days)
 
 #### **Merge-Based Roles**
 - Roles assigned based on merged PR count
@@ -819,8 +818,8 @@ runtime:
   github_adapter: "ghdcbot.adapters.github.rest:GitHubRestAdapter"
   discord_adapter: "ghdcbot.adapters.discord.api:DiscordApiAdapter"
   storage_adapter: "ghdcbot.adapters.storage.sqlite:SqliteStorage"
-  # Optional: Disable scoring while keeping ingestion (default: true)
-  enable_scoring: true
+  # Optional: Activity window in days for ingestion reports and merge-based role rules (default: 30)
+  activity_period_days: 30
   # Optional: Disable Discord role updates while keeping notifications (default: true)
   enable_discord_role_updates: true
 
@@ -878,31 +877,6 @@ discord:
     coderabbit_reminder_after_hours: 48
     coderabbit_bot_logins: ["coderabbitai", "coderabbitai[bot]"]
     channel_id: null  # null = DM; set to channel ID to post there
-
-scoring:
-  period_days: 30
-  # Note: Only "pr_merged" events affect scores (merge-only scoring to prevent spam)
-  weights:
-    pr_merged: 10
-  # Optional: Difficulty-aware scoring via PR labels (e.g., "easy", "medium", "hard")
-  difficulty_weights:
-    easy: 5
-    medium: 10
-    hard: 20
-  # Optional: Quality adjustments (penalties and bonuses)
-  quality_adjustments:
-    penalties:
-      reverted_pr: 5
-      failed_ci_merge: 3
-    bonuses:
-      pr_review: 2
-      helpful_comment: 1
-
-role_mappings:
-  - discord_role: "Contributor"
-    min_score: 10
-  - discord_role: "Maintainer"
-    min_score: 40
 
 assignments:
   review_roles:
