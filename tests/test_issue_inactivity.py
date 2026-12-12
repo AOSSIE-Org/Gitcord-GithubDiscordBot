@@ -3124,3 +3124,128 @@ class TestAuditLogged:
             "github_user": "alex",
         }
         assert not _audit_logged(["text", flat], _CHECKIN, "Gitcord", 42, "alex")
+
+
+class TestSqliteInactivityCaseInsensitivity:
+    """SqliteStorage issue inactivity methods match github_user case-insensitively."""
+
+    def test_case_variant_operations_do_not_duplicate_or_miss_records(self, tmp_path) -> None:
+        from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        t0 = datetime(2026, 1, 1, tzinfo=UTC)
+        t1 = datetime(2026, 1, 2, tzinfo=UTC)
+        t2 = datetime(2026, 1, 8, tzinfo=UTC)
+        t3 = datetime(2026, 1, 15, tzinfo=UTC)
+
+        # Insert with mixed-case login
+        storage.track_issue_assignment("Gitcord", 42, "AliceDev", assigned_at=t0)
+        # Lookup with different casing finds the same record
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "alicedev")
+        assert rec is not None
+        assert rec["status"] == "assigned"
+
+        # Re-tracking with uppercase does not create a duplicate row
+        storage.track_issue_assignment("Gitcord", 42, "ALICEDEV", assigned_at=t1)
+        assert len(storage.list_active_issue_inactivity_trackers("Gitcord")) == 1
+
+        # Activity, reminder, escalation, close, and reset all match regardless of casing
+        storage.update_issue_inactivity_activity("Gitcord", 42, "AliceDev", t1)
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "alicedev")
+        assert rec is not None
+        assert rec["last_activity_at"] == t1.isoformat()
+
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "ALICEDEV", t2)
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "AliceDev")
+        assert rec is not None
+        assert rec["status"] == "reminded"
+        assert rec["reminder_sent_at"] == t2.isoformat()
+
+        storage.record_issue_inactivity_escalation("Gitcord", 42, "alicedev", t3)
+        rec = storage.get_issue_inactivity_record("Gitcord", 42, "AliceDev")
+        assert rec is not None
+        assert rec["status"] == "unassigned"
+
+        # Reset after closed status matches existing row and does not duplicate
+        storage.reset_issue_inactivity_tracking("Gitcord", 42, "AliceDev", assigned_at=t3)
+        active = storage.list_active_issue_inactivity_trackers("Gitcord")
+        assert len(active) == 1
+        assert active[0]["status"] == "assigned"
+
+        storage.close_issue_inactivity_tracking("Gitcord", 42, "ALICEDEV", status="resolved")
+        assert storage.list_active_issue_inactivity_trackers("Gitcord") == []
+
+    def test_preexisting_mixed_case_row_is_found_and_updated(self, tmp_path) -> None:
+        from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        t0 = datetime(2026, 1, 1, tzinfo=UTC)
+        t1 = datetime(2026, 1, 5, tzinfo=UTC)
+
+        # Simulate a legacy mixed-case row already present in DB
+        with storage._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO issue_inactivity_tracking
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'assigned')
+                """,
+                ("Gitcord", 99, "LegacyUser", t0.isoformat(), t0.isoformat(), t0.isoformat()),
+            )
+
+        storage.record_issue_inactivity_reminder("Gitcord", 99, "legacyuser", t1)
+        rec = storage.get_issue_inactivity_record("Gitcord", 99, "LEGACYUSER")
+        assert rec is not None
+        assert rec["status"] == "reminded"
+        assert rec["reminder_sent_at"] == t1.isoformat()
+
+        # Re-tracking does not create a second row
+        storage.track_issue_assignment("Gitcord", 99, "legacyuser", assigned_at=t1)
+        assert len(storage.list_active_issue_inactivity_trackers("Gitcord")) == 1
+
+    def test_legacy_duplicate_rows_select_canonical_lifecycle_consistently(self, tmp_path) -> None:
+        from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        jan1 = datetime(2026, 1, 1, tzinfo=UTC)
+        jan10 = datetime(2026, 1, 10, tzinfo=UTC)
+        jan15 = datetime(2026, 1, 15, tzinfo=UTC)
+        jan20 = datetime(2026, 1, 20, tzinfo=UTC)
+
+        # Case 1: older active AliceDev + newer terminal alicedev -> tracks/resets newer terminal row
+        with storage._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO issue_inactivity_tracking
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'assigned')
+                """,
+                ("Gitcord", 7, "AliceDev", jan1.isoformat(), jan1.isoformat(), jan1.isoformat()),
+            )
+            conn.execute(
+                """
+                INSERT INTO issue_inactivity_tracking
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'resolved')
+                """,
+                ("Gitcord", 7, "alicedev", jan10.isoformat(), jan10.isoformat(), jan10.isoformat()),
+            )
+
+        storage.track_issue_assignment("Gitcord", 7, "alicedev", assigned_at=jan15)
+        rec = storage.get_issue_inactivity_record("Gitcord", 7, "AliceDev")
+        assert rec is not None
+        assert rec["github_user"] == "alicedev"
+        assert rec["status"] == "assigned"
+        assert rec["assigned_at"] == jan15.isoformat()
+
+        # Case 2: reminder update preserves canonical row's activity clock without switching to older row
+        storage.update_issue_inactivity_activity("Gitcord", 7, "alicedev", jan15)
+        storage.record_issue_inactivity_reminder("Gitcord", 7, "AliceDev", jan20)
+        rec_after = storage.get_issue_inactivity_record("Gitcord", 7, "alicedev")
+        assert rec_after is not None
+        assert rec_after["github_user"] == "alicedev"
+        assert rec_after["status"] == "reminded"
+        assert rec_after["last_activity_at"] == jan15.isoformat()

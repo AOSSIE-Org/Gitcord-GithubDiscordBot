@@ -1538,6 +1538,30 @@ class SqliteStorage:
         
         return dict(row) if row else None
 
+    def _select_canonical_inactivity_row(
+        self,
+        conn: sqlite3.Connection,
+        repo: str,
+        issue_number: int,
+        clean_user: str,
+    ) -> sqlite3.Row | None:
+        """Select the canonical inactivity row across any legacy case-variant rows."""
+        return conn.execute(
+            """
+            SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
+                   last_checked_at, reminder_sent_at, escalated_at, status
+            FROM issue_inactivity_tracking
+            WHERE repo = ? AND issue_number = ? AND LOWER(github_user) = ?
+            ORDER BY assigned_at DESC,
+                     last_activity_at DESC,
+                     last_checked_at DESC,
+                     CASE WHEN github_user = LOWER(github_user) THEN 0 ELSE 1 END ASC,
+                     github_user ASC
+            LIMIT 1
+            """,
+            (repo, issue_number, clean_user),
+        ).fetchone()
+
     def track_issue_assignment(
         self,
         repo: str,
@@ -1546,25 +1570,50 @@ class SqliteStorage:
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
     ) -> None:
-        """Upsert an issue assignment for inactivity tracking."""
+        """Upsert an issue assignment for inactivity tracking (case-insensitive on github_user)."""
+        clean_user = (github_user or "").strip().lower()
         assigned_str = _ensure_utc(assigned_at).isoformat()
         act_str = _ensure_utc(last_activity_at or assigned_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is not None:
+                stored_user = existing["github_user"]
+                if existing["status"] in ("unassigned", "resolved"):
+                    conn.execute(
+                        """
+                        UPDATE issue_inactivity_tracking
+                        SET assigned_at = ?,
+                            last_activity_at = ?,
+                            last_checked_at = ?,
+                            reminder_sent_at = NULL,
+                            escalated_at = NULL,
+                            status = 'assigned'
+                        WHERE repo = ? AND issue_number = ? AND github_user = ?
+                        """,
+                        (assigned_str, act_str, now_str, repo, issue_number, stored_user),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE issue_inactivity_tracking
+                        SET last_checked_at = ?
+                        WHERE repo = ? AND issue_number = ? AND github_user = ?
+                        """,
+                        (now_str, repo, issue_number, stored_user),
+                    )
+                return
+
             conn.execute(
                 """
                 INSERT INTO issue_inactivity_tracking
                     (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
                 VALUES (?, ?, ?, ?, ?, ?, 'assigned')
-                ON CONFLICT(repo, issue_number, github_user) DO UPDATE SET
-                    last_checked_at = excluded.last_checked_at,
-                    assigned_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN excluded.assigned_at ELSE issue_inactivity_tracking.assigned_at END,
-                    last_activity_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN excluded.last_activity_at ELSE issue_inactivity_tracking.last_activity_at END,
-                    reminder_sent_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN NULL ELSE issue_inactivity_tracking.reminder_sent_at END,
-                    escalated_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN NULL ELSE issue_inactivity_tracking.escalated_at END,
-                    status = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN 'assigned' ELSE issue_inactivity_tracking.status END
                 """,
-                (repo, issue_number, github_user, assigned_str, act_str, now_str),
+                (repo, issue_number, clean_user, assigned_str, act_str, now_str),
             )
 
     def reset_issue_inactivity_tracking(
@@ -1575,26 +1624,39 @@ class SqliteStorage:
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
     ) -> None:
-        """Reset tracking for a re-assigned contributor."""
+        """Reset tracking for a re-assigned contributor (case-insensitive on github_user)."""
+        clean_user = (github_user or "").strip().lower()
         assigned_str = _ensure_utc(assigned_at).isoformat()
         act_str = _ensure_utc(last_activity_at or assigned_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO issue_inactivity_tracking
-                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned')
-                ON CONFLICT(repo, issue_number, github_user) DO UPDATE SET
-                    assigned_at = excluded.assigned_at,
-                    last_activity_at = excluded.last_activity_at,
-                    last_checked_at = excluded.last_checked_at,
-                    reminder_sent_at = NULL,
-                    escalated_at = NULL,
-                    status = 'assigned'
-                """,
-                (repo, issue_number, github_user, assigned_str, act_str, now_str),
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
             )
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE issue_inactivity_tracking
+                    SET assigned_at = ?,
+                        last_activity_at = ?,
+                        last_checked_at = ?,
+                        reminder_sent_at = NULL,
+                        escalated_at = NULL,
+                        status = 'assigned'
+                    WHERE repo = ? AND issue_number = ? AND github_user = ?
+                    """,
+                    (assigned_str, act_str, now_str, repo, issue_number, existing["github_user"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO issue_inactivity_tracking
+                        (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned')
+                    """,
+                    (repo, issue_number, clean_user, assigned_str, act_str, now_str),
+                )
 
     def update_issue_inactivity_activity(
         self,
@@ -1604,9 +1666,16 @@ class SqliteStorage:
         activity_at: datetime,
     ) -> None:
         """Update last_activity_at when contributor activity is detected, resetting status to 'assigned'."""
+        clean_user = (github_user or "").strip().lower()
         act_str = _ensure_utc(activity_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is None:
+                return
             conn.execute(
                 """
                 UPDATE issue_inactivity_tracking
@@ -1616,7 +1685,7 @@ class SqliteStorage:
                     reminder_sent_at = NULL
                 WHERE repo = ? AND issue_number = ? AND github_user = ?
                 """,
-                (act_str, now_str, repo, issue_number, github_user),
+                (act_str, now_str, repo, issue_number, existing["github_user"]),
             )
 
     def record_issue_inactivity_reminder(
@@ -1627,9 +1696,16 @@ class SqliteStorage:
         reminder_sent_at: datetime,
     ) -> None:
         """Record that a reminder DM has been sent."""
+        clean_user = (github_user or "").strip().lower()
         rem_str = _ensure_utc(reminder_sent_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is None:
+                return
             conn.execute(
                 """
                 UPDATE issue_inactivity_tracking
@@ -1638,7 +1714,7 @@ class SqliteStorage:
                     status = 'reminded'
                 WHERE repo = ? AND issue_number = ? AND github_user = ?
                 """,
-                (rem_str, now_str, repo, issue_number, github_user),
+                (rem_str, now_str, repo, issue_number, existing["github_user"]),
             )
 
     def record_issue_inactivity_escalation(
@@ -1650,9 +1726,16 @@ class SqliteStorage:
         status: str = "unassigned",
     ) -> None:
         """Record that an issue has been escalated / unassigned."""
+        clean_user = (github_user or "").strip().lower()
         esc_str = _ensure_utc(escalated_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is None:
+                return
             conn.execute(
                 """
                 UPDATE issue_inactivity_tracking
@@ -1661,7 +1744,7 @@ class SqliteStorage:
                     status = ?
                 WHERE repo = ? AND issue_number = ? AND github_user = ?
                 """,
-                (esc_str, now_str, status, repo, issue_number, github_user),
+                (esc_str, now_str, status, repo, issue_number, existing["github_user"]),
             )
 
     def get_issue_inactivity_record(
@@ -1670,17 +1753,12 @@ class SqliteStorage:
         issue_number: int,
         github_user: str,
     ) -> dict | None:
-        """Get tracking record for a specific assignment."""
+        """Get tracking record for a specific assignment (case-insensitive on github_user)."""
+        clean_user = (github_user or "").strip().lower()
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                       last_checked_at, reminder_sent_at, escalated_at, status
-                FROM issue_inactivity_tracking
-                WHERE repo = ? AND issue_number = ? AND github_user = ?
-                """,
-                (repo, issue_number, github_user),
-            ).fetchone()
+            row = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
             return dict(row) if row else None
 
     def list_active_issue_inactivity_trackers(
@@ -1723,13 +1801,14 @@ class SqliteStorage:
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             if github_user:
+                clean_user = github_user.strip().lower()
                 conn.execute(
                     """
                     UPDATE issue_inactivity_tracking
                     SET status = ?, last_checked_at = ?
-                    WHERE repo = ? AND issue_number = ? AND github_user = ?
+                    WHERE repo = ? AND issue_number = ? AND LOWER(github_user) = ?
                     """,
-                    (status, now_str, repo, issue_number, github_user),
+                    (status, now_str, repo, issue_number, clean_user),
                 )
             else:
                 conn.execute(
