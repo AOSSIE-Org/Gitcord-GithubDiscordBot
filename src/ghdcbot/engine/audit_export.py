@@ -110,20 +110,31 @@ def format_audit_markdown(events: list[dict]) -> str:
         lines.append("| Timestamp | Actor | GitHub User | Details |")
         lines.append("|-----------|-------|-------------|---------|")
         for e in group_events:
-            context = e.get("context", {})
-            github_user = context.get("github_user", "")
+            context = e.get("context") or {}
+            github_user = _escape_markdown_cell(context.get("github_user", ""))
             actor_type = e.get("actor_type", "")
             actor_id = e.get("actor_id", "")
-            actor = f"{actor_type}:{actor_id}" if actor_id else actor_type
+            actor = _escape_markdown_cell(f"{actor_type}:{actor_id}" if actor_id else actor_type)
             details_parts = []
             for k, v in context.items():
                 if k not in ("github_user",):
-                    details_parts.append(f"{k}={v}")
+                    details_parts.append(f"{_escape_markdown_cell(k)}={_escape_markdown_cell(v)}")
             details = ", ".join(details_parts) or "—"
-            ts = e.get("timestamp", "")
+            ts = _escape_markdown_cell(e.get("timestamp", ""))
             lines.append(f"| {ts} | {actor} | {github_user} | {details} |")
         lines.append("")
     return "\n".join(lines)
+
+
+def _escape_markdown_cell(value: object) -> str:
+    """Escape a value so it stays inside a single Markdown table cell.
+
+    Pipes are escaped and newlines are flattened; otherwise a user-controlled
+    value such as an issue title would add columns or break the row.
+    """
+    text = "" if value is None else str(value)
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|")
 
 
 def _event_users(event: dict) -> set[str]:

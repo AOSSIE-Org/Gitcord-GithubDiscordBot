@@ -232,6 +232,46 @@ def test_format_audit_markdown_empty_events(tmp_path: Path) -> None:
     assert "No events found" in md_output
 
 
+def test_format_audit_markdown_escapes_pipes_in_context_values(tmp_path: Path) -> None:
+    event = {
+        "timestamp": "2026-11-28T12:00:00+00:00",
+        "event_type": "issue_created",
+        "actor_type": "discord_user",
+        "actor_id": "123",
+        "context": {
+            "github_user": "alice",
+            "repo": "Gitcord-GithubDiscordBot",
+            "issue_number": 42,
+            "title": "Docs: see A | B | C",
+        },
+    }
+
+    md_output = format_audit_markdown([event])
+
+    assert "title=Docs: see A \\| B \\| C" in md_output
+    row = next(line for line in md_output.splitlines() if line.startswith("| 2026-11-28"))
+    assert len(row.split(" | ")) == 4
+
+
+def test_format_audit_markdown_flattens_newlines_in_context_values(tmp_path: Path) -> None:
+    event = {
+        "timestamp": "2026-11-28T12:00:00+00:00",
+        "event_type": "issue_created",
+        "actor_type": "discord_user",
+        "actor_id": "123",
+        "context": {
+            "github_user": "alice",
+            "title": "line one\nline two",
+        },
+    }
+
+    md_output = format_audit_markdown([event])
+
+    assert "title=line one line two" in md_output
+    row = next(line for line in md_output.splitlines() if line.startswith("| 2026-11-28"))
+    assert len(row.split(" | ")) == 4
+
+
 def test_storage_list_audit_events_reads_file(tmp_path: Path) -> None:
     storage = SqliteStorage(data_dir=str(tmp_path))
     # Write some events directly
