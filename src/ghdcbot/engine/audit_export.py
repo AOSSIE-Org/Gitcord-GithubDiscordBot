@@ -133,9 +133,17 @@ def _normalize_context(event: dict) -> dict:
 
 
 def _event_users(event: dict) -> set[str]:
-    """Lowercased actor ID, GitHub login and Discord user ID that an event is about."""
+    """Lowercased actor ID, GitHub login(s) and Discord user ID(s) that an event is about."""
     context = _normalize_context(event)
-    values = (event.get("actor_id"), context.get("github_user"), context.get("discord_user_id"))
+    values: list[object] = [
+        event.get("actor_id"),
+        context.get("github_user"),
+        context.get("discord_user_id"),
+    ]
+    for key in ("assignees", "discord_ids"):
+        items = context.get(key)
+        if isinstance(items, (list, tuple, set)):
+            values.extend(items)
     return {str(value).strip().lower() for value in values if value}
 
 
