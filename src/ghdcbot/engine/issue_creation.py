@@ -58,6 +58,7 @@ def format_issue_creation_audit_context(
         Dict suitable for the context field of an audit event.
     """
     return {
+        "event_type": "issue_created",
         "owner": owner,
         "repo": repo,
         "issue_number": issue_number,
