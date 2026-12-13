@@ -10,27 +10,42 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+# A GitHub PR link inside free text. The lookbehind means "github.com" must start a
+# new token: it rejects look-alike hosts (notgithub.com, evil.com/github.com/...),
+# credentials (user@github.com) and other schemes (ftp://github.com), while still
+# matching links wrapped in markdown, brackets, spoilers or "PR:https://...".
+_PR_URL_PATTERN = re.compile(
+    r"(?<![\w.@/-])(?i:https?://)?(?i:www\.)?(?i:github\.com)"
+    r"/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([0-9]+)(?!\w)"
+)
+
+
 def parse_pr_url(url: str) -> tuple[str, str, int] | None:
-    """Parse GitHub PR URL into (owner, repo, pr_number).
-    
+    """Parse a GitHub PR URL into (owner, repo, pr_number).
+
+    ``url`` may be a bare URL or free text (e.g. a Discord message) containing one;
+    the first match wins.
+
     Supports formats:
     - https://github.com/owner/repo/pull/123
-    - https://github.com/owner/repo/pull/123/
+    - https://github.com/owner/repo/pull/123/ (and /files, #fragment, ?query)
     - github.com/owner/repo/pull/123
-    
-    Returns None if URL is invalid.
+
+    Returns None if there is no PR URL on github.com / www.github.com. Look-alike
+    hosts and URLs with a port or embedded credentials are not matched.
     """
-    # Match GitHub PR URLs
-    pattern = r"(?:https?://)?(?:www\.)?github\.com/([^/]+)/([^/]+)/pull/(\d+)"
-    match = re.search(pattern, url)
+    if not isinstance(url, str):
+        return None
+    match = _PR_URL_PATTERN.search(url)
     if not match:
         return None
     owner, repo, pr_num_str = match.groups()
-    try:
-        pr_number = int(pr_num_str)
-        return (owner, repo, pr_number)
-    except ValueError:
+    if owner in {".", ".."} or repo in {".", ".."}:
         return None
+    pr_number = int(pr_num_str)
+    if pr_number <= 0:
+        return None
+    return (owner, repo, pr_number)
 
 
 def format_relative_time(timestamp: datetime | None, now: datetime) -> str:
