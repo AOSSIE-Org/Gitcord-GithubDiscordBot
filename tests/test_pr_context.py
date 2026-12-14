@@ -116,6 +116,26 @@ def test_parse_pr_url_finds_url_in_free_text() -> None:
     assert parse_pr_url("just chatting, no links here") is None
 
 
+def test_parse_pr_url_handles_markdown_underscores_and_identifier_edges() -> None:
+    pr = ("a", "b", 42)
+    url = "https://github.com/a/b/pull/42"
+    assert parse_pr_url(f"_{url}_") == pr
+    assert parse_pr_url(f"__{url}__") == pr
+    assert parse_pr_url(f"see __{url}__ please") == pr
+    assert parse_pr_url(f"`{url}`") == pr
+    assert parse_pr_url(f"{url}.") == pr
+    assert parse_pr_url(f"{url}, thanks") == pr
+    # Not a clean PR number.
+    assert parse_pr_url("https://github.com/a/b/pull/12-abc") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12.5") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12_abc") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12abc") is None
+    # Match must not start inside another hostname.
+    assert parse_pr_url("https://\u2603github.com/a/b/pull/1") is None
+    assert parse_pr_url("a_github.com/a/b/pull/1") is None
+    assert parse_pr_url("xhttps://github.com/a/b/pull/1") is None
+
+
 def test_format_relative_time() -> None:
     """Test relative time formatting."""
     now = datetime.now(timezone.utc)
