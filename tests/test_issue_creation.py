@@ -148,3 +148,49 @@ def test_create_issue_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     issue = adapter.create_issue("org", "repo", "Test", "Body")
     
     assert issue is None
+
+
+@pytest.mark.parametrize("bad_repo", [".", "..", "repo/sub", "my repo", "   "])
+def test_validate_issue_params_rejects_dot_and_unsafe_repos(bad_repo: str) -> None:
+    ok, err = validate_issue_params("Valid Title", bad_repo, "AOSSIE-Org")
+    assert ok is False
+    assert err
+
+
+@pytest.mark.parametrize("bad_org", ["", "   ", ".", "..", "-bad", "bad-", "a--b", "org/../../other", "org name"])
+def test_validate_issue_params_rejects_invalid_org(bad_org: str) -> None:
+    ok, err = validate_issue_params("Valid Title", "my-repo", bad_org)
+    assert ok is False
+    assert err
+
+
+def test_validate_issue_params_accepts_dotted_repo_and_hyphenated_org() -> None:
+    ok, err = validate_issue_params("Valid Title", "my.repo_1-test", "AOSSIE-Org")
+    assert ok is True
+    assert err == ""
+
+
+def test_build_issue_created_embed_escapes_markdown_and_rejects_unsafe_url() -> None:
+    issue_data = {
+        "number": 7,
+        "title": "Fix [click me](https://evil.example)\nnext line",
+        "html_url": "javascript:alert(1)",
+        "state": "open",
+        "labels": [{"name": "bug`inject"}],
+    }
+    embed = build_issue_created_embed(issue_data, "AOSSIE-Org", "Gitcord", "alice", "123")
+
+    assert embed["url"] == "https://github.com/AOSSIE-Org/Gitcord/issues/7"
+    fields = {f["name"]: f["value"] for f in embed["fields"]}
+    assert fields["Issue"] == (
+        "[#7: Fix \\[click me\\]\\(https://evil.example\\) next line]"
+        "(https://github.com/AOSSIE-Org/Gitcord/issues/7)"
+    )
+    assert fields["Labels"] == "`bug'inject`"
+
+
+@pytest.mark.parametrize("bad_url", ["https://:443/issue/7", "https://github.com:99999/o/r/issues/7"])
+def test_build_issue_created_embed_rejects_missing_host_or_invalid_port_urls(bad_url: str) -> None:
+    issue_data = {"number": 7, "title": "Test", "html_url": bad_url, "state": "open"}
+    embed = build_issue_created_embed(issue_data, "AOSSIE-Org", "Gitcord", "alice", "123")
+    assert embed["url"] == "https://github.com/AOSSIE-Org/Gitcord/issues/7"
