@@ -620,3 +620,38 @@ assignments:
     import json as json_lib
     parsed = json_lib.loads(out)
     assert parsed == []
+
+
+@pytest.mark.parametrize("bad_context", [None, "raw-string", ["unexpected"]])
+def test_audit_export_handles_none_and_non_dict_context(bad_context: object) -> None:
+    """filter_audit_events, format_audit_csv, and format_audit_markdown must not crash on None/non-dict context."""
+    events = [
+        {
+            "timestamp": "2026-11-20T00:00:00Z",
+            "actor_type": "system",
+            "actor_id": "alex",
+            "event_type": "test_event",
+            "context": bad_context,
+        },
+        {
+            "timestamp": "2026-11-20T00:01:00Z",
+            "actor_type": "system",
+            "actor_id": "other",
+            "event_type": "test_event",
+        },
+    ]
+
+    filtered = filter_audit_events(events, user="alex")
+    assert len(filtered) == 1
+    assert filtered[0]["actor_id"] == "alex"
+
+    csv_output = format_audit_csv(events)
+    lines = csv_output.strip().splitlines()
+    assert len(lines) == 3
+    assert "test_event" in lines[1]
+    assert "{}" in lines[1]
+
+    md_output = format_audit_markdown(events)
+    assert "## test_event" in md_output
+    assert "| 2026-11-20T00:00:00Z | system:alex |  | — |" in md_output
+    assert "| 2026-11-20T00:01:00Z | system:other |  | — |" in md_output
