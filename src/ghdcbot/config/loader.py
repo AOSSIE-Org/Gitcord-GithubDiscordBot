@@ -28,17 +28,41 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 class _ConfigLoader(yaml.SafeLoader):
     """YAML loader with !include relative to the config file directory."""
 
-    def __init__(self, stream, *, config_dir: Path) -> None:
+    def __init__(
+        self,
+        stream,
+        *,
+        config_dir: Path,
+        root_dir: Path | None = None,
+        include_stack: frozenset[Path] = frozenset(),
+    ) -> None:
         super().__init__(stream)
         self.config_dir = config_dir
+        self.root_dir = (root_dir or config_dir).resolve()
+        self.include_stack = include_stack
 
 
 def _construct_include(loader: _ConfigLoader, node: yaml.Node) -> Any:
+    if not isinstance(node, yaml.ScalarNode):
+        raise ConfigError("!include expects a relative file path string")
     relative = loader.construct_scalar(node)
-    include_path = (loader.config_dir / relative).resolve()
+    if not isinstance(relative, str) or not relative.strip():
+        raise ConfigError("!include path must be a non-empty relative path")
+    rel_path = Path(relative.strip())
+    if rel_path.is_absolute():
+        raise ConfigError(f"!include path must be relative to config directory: {relative}")
+    include_path = (loader.config_dir / rel_path).resolve()
+    if not include_path.is_relative_to(loader.root_dir):
+        raise ConfigError(f"!include path escapes config directory: {relative}")
+    if include_path in loader.include_stack:
+        raise ConfigError(f"Circular !include detected: {relative}")
     if not include_path.is_file():
         raise ConfigError(f"Included config file does not exist: {relative}")
-    return _load_yaml(include_path)
+    return _load_yaml(
+        include_path,
+        root_dir=loader.root_dir,
+        include_stack=loader.include_stack,
+    )
 
 
 _ConfigLoader.add_constructor("!include", _construct_include)
@@ -68,12 +92,25 @@ def _sanitize_windows_yaml_paths(content: str) -> str:
     return re.sub(pattern, _fix_windows_path, content)
 
 
-def _load_yaml(config_path: Path) -> Any:
-    config_dir = config_path.parent
+def _load_yaml(
+    config_path: Path,
+    *,
+    root_dir: Path | None = None,
+    include_stack: frozenset[Path] = frozenset(),
+) -> Any:
+    resolved_path = config_path.resolve()
+    config_dir = resolved_path.parent
+    resolved_root = (root_dir or config_dir).resolve()
+    next_stack = include_stack | {resolved_path}
 
     class Loader(_ConfigLoader):
         def __init__(self, stream) -> None:
-            super().__init__(stream, config_dir=config_dir)
+            super().__init__(
+                stream,
+                config_dir=config_dir,
+                root_dir=resolved_root,
+                include_stack=next_stack,
+            )
 
     try:
         content = config_path.read_text(encoding="utf-8")
