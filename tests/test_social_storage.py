@@ -95,6 +95,69 @@ class TestSetSocialProfile:
         
         assert result["platform"] == "x"
 
+    def test_changing_handle_resets_verified_status(self, storage):
+        """Should reset verified=0 when handle changes to an unverified handle"""
+        storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="alice",
+            display_value="https://x.com/alice",
+            verified=True,
+        )
+
+        updated = storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="bob",
+            display_value="https://x.com/bob",
+            verified=False,
+        )
+
+        assert updated["profile_handle"] == "bob"
+        assert updated["verified"] == 0
+
+    def test_same_handle_preserves_verified_status_case_insensitive(self, storage):
+        """Should retain verified=1 when handle is unchanged (case-insensitive)"""
+        storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="alice",
+            display_value="https://x.com/alice",
+            verified=True,
+        )
+
+        updated = storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="Alice",
+            display_value="https://x.com/Alice",
+            verified=False,
+        )
+
+        assert updated["profile_handle"] == "Alice"
+        assert updated["verified"] == 1
+
+    def test_changing_handle_with_verified_true_sets_verified(self, storage):
+        """Should set verified=1 when changing handle with verified=True"""
+        storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="alice",
+            display_value="https://x.com/alice",
+            verified=True,
+        )
+
+        updated = storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="bob",
+            display_value="https://x.com/bob",
+            verified=True,
+        )
+
+        assert updated["profile_handle"] == "bob"
+        assert updated["verified"] == 1
+
 
 class TestGetSocialProfile:
     """Tests for get_social_profile method"""

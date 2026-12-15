@@ -66,7 +66,7 @@ def format_audit_csv(events: list[dict]) -> str:
     w = csv.writer(buf)
     w.writerow(["ts", "event_type", "github_user", "discord_user_id", "repo", "target", "details"])
     for e in events:
-        context = e.get("context", {})
+        context = _normalize_context(e)
         github_user = context.get("github_user", "")
         discord_user_id = (
             e.get("actor_id", "")
@@ -110,7 +110,7 @@ def format_audit_markdown(events: list[dict]) -> str:
         lines.append("| Timestamp | Actor | GitHub User | Details |")
         lines.append("|-----------|-------|-------------|---------|")
         for e in group_events:
-            context = e.get("context", {})
+            context = _normalize_context(e)
             github_user = context.get("github_user", "")
             actor_type = e.get("actor_type", "")
             actor_id = e.get("actor_id", "")
@@ -138,9 +138,15 @@ def _markdown_time_key(event: dict) -> tuple[bool, datetime | None]:
     return True, None
 
 
+def _normalize_context(event: dict) -> dict:
+    """Return event context as a dict, coercing None or non-dict values to {}."""
+    context = event.get("context")
+    return context if isinstance(context, dict) else {}
+
+
 def _event_users(event: dict) -> set[str]:
     """Lowercased actor ID, GitHub login and Discord user ID that an event is about."""
-    context = event.get("context") or {}
+    context = _normalize_context(event)
     values = (event.get("actor_id"), context.get("github_user"), context.get("discord_user_id"))
     return {str(value).strip().lower() for value in values if value}
 
