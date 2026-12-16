@@ -327,16 +327,30 @@ async def verify_link_cmd(interaction: discord.Interaction, github_username: str
                 ephemeral=True,
             )
     else:
+        display_login = github_username.removeprefix("@")
         if location == "expired":
-            await interaction.followup.send(
-                "Verification code expired. Run `/link` again to get a new code.",
-                ephemeral=True,
+            msg = "Verification code expired. Run `/link` again to get a new code."
+        elif location == "user-not-found":
+            msg = (
+                f"GitHub user **{display_login}** was not found. "
+                "Check the username and run `/link` again if needed."
+            )
+        elif location == "rate-limited":
+            msg = (
+                "GitHub is rate-limiting verification requests right now. "
+                "Please wait a few minutes and run `/verify-link` again."
+            )
+        elif location == "unavailable":
+            msg = (
+                "Could not reach GitHub to complete verification right now. "
+                "Please try `/verify-link` again shortly."
             )
         else:
-            await interaction.followup.send(
-                "Code not found yet. Add the code to your GitHub bio or a public gist, then run `/verify-link` again.",
-                ephemeral=True,
+            msg = (
+                "Code not found yet. Add the code to your GitHub bio or a public gist, "
+                "then run `/verify-link` again."
             )
+        await interaction.followup.send(msg, ephemeral=True)
 ```
 
 Possible outcomes:
@@ -381,6 +395,8 @@ def verify_claim(self, discord_user_id: str, github_user: str) -> tuple[bool, st
         return False, "expired"
 
     match: VerificationMatch = self._github.search_verification_code(github_user, code)
+    if match.error is not None:
+        return False, match.error
     if not match.found:
         return False, None
 
@@ -410,14 +426,13 @@ class VerificationMatch:
 ```python
 def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
     """Search for code in GitHub bio or public gists."""
-    bio = self._fetch_bio(github_user)
+    bio, bio_error = self._fetch_bio(github_user)
+    if bio_error is not None:
+        return VerificationMatch(found=False, error=bio_error)
     if bio and code in bio:
         return VerificationMatch(found=True, location="bio")
 
-    for match in self._search_public_gists(github_user, code):
-        return match
-
-    return VerificationMatch(found=False, location=None)
+    return self._search_public_gists(github_user, code)
 ```
 
 The lookup order is:
