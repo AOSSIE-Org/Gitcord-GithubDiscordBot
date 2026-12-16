@@ -415,13 +415,15 @@ def test_digest_preview_cli_does_not_modify_database(tmp_path, monkeypatch, caps
     )
     db = data_dir / "state.db"
     before = hashlib.sha256(db.read_bytes()).hexdigest()
-    files_before = sorted(p.name for p in data_dir.iterdir())
+    # Read-only opens on a WAL-mode DB create -wal/-shm sidecars; ignore them here
+    # since the test's intent is that state.db content itself is not modified.
+    files_before = sorted(p.name for p in data_dir.iterdir() if not p.name.endswith(("-wal", "-shm")))
 
     _run_cli(monkeypatch, _preview_config(tmp_path, data_dir))
 
     assert "1. `alice` — 1 merged" in capsys.readouterr().out
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
-    assert sorted(p.name for p in data_dir.iterdir()) == files_before
+    assert sorted(p.name for p in data_dir.iterdir() if not p.name.endswith(("-wal", "-shm"))) == files_before
 
 
 def test_digest_preview_cli_missing_db_creates_nothing(tmp_path, monkeypatch) -> None:
