@@ -324,11 +324,17 @@ def main() -> None:
                 ok, location = service.verify_claim(args.discord_user_id, args.github_user)
                 if ok:
                     print(f"Verified: {args.github_user} ↔ {args.discord_user_id} (found in {location})")
+                elif location == "expired":
+                    print("Verification code expired. Run link again to generate a new code.")
+                elif location == "user-not-found":
+                    login = args.github_user.strip().removeprefix("@")
+                    print(f"GitHub user '{login}' not found. Check the username and retry.")
+                elif location == "rate-limited":
+                    print("GitHub is rate-limiting requests. Please retry verification later.")
+                elif location == "unavailable":
+                    print("Could not verify due to a GitHub API or network error. Please retry.")
                 else:
-                    if location == "expired":
-                        print("Verification code expired. Run link again to generate a new code.")
-                    else:
-                        print("Not verified yet. Add the code to your bio or a public gist and try again.")
+                    print("Not verified yet. Add the code to your bio or a public gist and retry.")
     except (ConfigError, AdapterError) as exc:
         logging.getLogger("CLI").error("Fatal error: %s", exc)
         raise SystemExit(1) from exc
