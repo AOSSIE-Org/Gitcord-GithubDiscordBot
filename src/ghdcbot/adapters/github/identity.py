@@ -116,7 +116,7 @@ class GitHubIdentityReader:
         if not isinstance(gists, list):
             return VerificationMatch(found=False, error="unavailable")
 
-        lookup_error: str | None = None
+        gist_ids: list[str] = []
         for gist in gists[:20]:
             if not isinstance(gist, dict):
                 continue
@@ -126,7 +126,10 @@ class GitHubIdentityReader:
             description = gist.get("description") or ""
             if isinstance(description, str) and code in description:
                 return VerificationMatch(found=True, location=f"gist:{gist_id}:description")
+            gist_ids.append(str(gist_id))
 
+        lookup_error: str | None = None
+        for gist_id in gist_ids:
             # Fetch gist details to get file raw URLs.
             gist_resp = self._request("GET", f"/gists/{gist_id}", params={})
             if gist_resp is None or gist_resp.status_code != 200:

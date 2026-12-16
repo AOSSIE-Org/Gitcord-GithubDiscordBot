@@ -1141,11 +1141,23 @@ def test_verify_claim_surfaces_gist_api_failure_and_recovers_if_later_gist_match
                 {"id": "g2", "description": f"verify {claim.verification_code}"},
             ]
             return httpx.Response(200, json=gists)
-        return httpx.Response(503, json={"message": "Service Unavailable"})
+        return httpx.Response(429, json={"message": "Too Many Requests"})
 
     with GitHubIdentityReader("t", transport=httpx.MockTransport(later_gist_matches)) as reader:
         svc = IdentityLinkService(storage=storage, github_identity=reader)
         assert svc.verify_claim("d1", "octocat") == (True, "gist:g2:description")
+
+    def gist_detail_rate_limited(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        if request.url.path == "/users/octocat/gists":
+            return httpx.Response(200, json=[{"id": "g1", "description": "other"}])
+        return httpx.Response(429, json={"message": "Too Many Requests"})
+
+    with GitHubIdentityReader("t", transport=httpx.MockTransport(gist_detail_rate_limited)) as rdr:
+        assert rdr.search_verification_code("octocat", claim.verification_code) == (
+            VerificationMatch(found=False, error="rate-limited")
+        )
 
 
 @pytest.mark.parametrize(
