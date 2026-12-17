@@ -27,6 +27,8 @@ class _IssueCreationStorage:
     def __init__(self) -> None:
         self.claims: set[str] = set()
         self.announcement: dict | None = None
+        self.save_failures = 0
+        self.save_attempts: list[dict[str, object]] = []
 
     def claim_notification_sent(
         self,
@@ -45,6 +47,10 @@ class _IssueCreationStorage:
         self.claims.discard(dedupe_key)
 
     def save_issue_channel_announcement(self, **kwargs: object) -> None:
+        self.save_attempts.append(dict(kwargs))
+        if self.save_failures:
+            self.save_failures -= 1
+            raise RuntimeError("temporary storage failure")
         self.announcement = dict(kwargs)
 
     def get_issue_channel_announcement(self, repo: str, issue_number: int) -> dict | None:
@@ -114,6 +120,18 @@ class _IssueCreationDiscordWriter:
     ) -> bool:
         self.edits.append((channel_id, message_id, content, embeds))
         return True
+
+
+def _active_mutation_policy(
+    *,
+    discord_write_allowed: bool = True,
+    mode: RunMode = RunMode.ACTIVE,
+) -> MutationPolicy:
+    return MutationPolicy(
+        mode=mode,
+        github_write_allowed=True,
+        discord_write_allowed=discord_write_allowed,
+    )
 
 
 def test_validate_issue_params_valid() -> None:
@@ -272,6 +290,7 @@ def test_created_issue_posts_to_mapped_channel_and_persists_creator() -> None:
         repo="repo",
         storage=storage,
         discord_writer=writer,
+        policy=_active_mutation_policy(),
         pr_open_channels={"repo": "12345"},
         github_org="org",
         creator_github="alice",
@@ -287,6 +306,81 @@ def test_created_issue_posts_to_mapped_channel_and_persists_creator() -> None:
     assert storage.announcement["author_discord_id"] == "777"
 
 
+@pytest.mark.parametrize(
+    "policy",
+    [
+        _active_mutation_policy(mode=RunMode.DRY_RUN),
+        _active_mutation_policy(discord_write_allowed=False),
+    ],
+    ids=["dry-run", "discord-write-disabled"],
+)
+def test_created_issue_announcement_respects_mutation_policy(policy: MutationPolicy) -> None:
+    storage = _IssueCreationStorage()
+    writer = _IssueCreationDiscordWriter()
+
+    sent = send_created_issue_channel_notification(
+        issue_data={"number": 49, "title": "Policy"},
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        policy=policy,
+        pr_open_channels={"repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+
+    assert sent is False
+    assert storage.claims == set()
+    assert writer.posts == []
+
+
+def test_created_issue_resolves_route_repo_case_insensitively() -> None:
+    storage = _IssueCreationStorage()
+    writer = _IssueCreationDiscordWriter()
+
+    sent = send_created_issue_channel_notification(
+        issue_data={"number": 50, "title": "Canonical route"},
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        policy=_active_mutation_policy(),
+        pr_open_channels={"Repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+
+    assert sent is True
+    assert writer.posts[0][0] == "12345"
+    assert storage.announcement["repo"] == "Repo"
+    assert "issue_opened_channel:Repo:50:12345" in storage.claims
+
+
+def test_created_issue_tracking_retries_with_same_message_id() -> None:
+    storage = _IssueCreationStorage()
+    storage.save_failures = 1
+    writer = _IssueCreationDiscordWriter()
+
+    sent = send_created_issue_channel_notification(
+        issue_data={"number": 51, "title": "Retry tracking"},
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        policy=_active_mutation_policy(),
+        pr_open_channels={"repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+
+    assert sent is True
+    assert len(writer.posts) == 1
+    assert len(storage.save_attempts) == 2
+    assert [attempt["message_id"] for attempt in storage.save_attempts] == ["9001", "9001"]
+    assert storage.announcement["message_id"] == "9001"
+
+
 def test_created_issue_deduplicates_against_channel_poller() -> None:
     storage = _IssueCreationStorage()
     writer = _IssueCreationDiscordWriter()
@@ -297,6 +391,7 @@ def test_created_issue_deduplicates_against_channel_poller() -> None:
         repo="repo",
         storage=storage,
         discord_writer=writer,
+        policy=_active_mutation_policy(),
         pr_open_channels={"repo": "12345"},
         github_org="org",
         creator_github="alice",
@@ -338,6 +433,7 @@ def test_issue_lifecycle_preserves_created_issue_creator() -> None:
         repo="repo",
         storage=storage,
         discord_writer=writer,
+        policy=_active_mutation_policy(),
         pr_open_channels={"repo": "12345"},
         github_org="org",
         creator_github="alice",
@@ -375,6 +471,7 @@ def test_created_issue_post_failure_releases_dedupe_claim() -> None:
         repo="repo",
         storage=storage,
         discord_writer=writer,
+        policy=_active_mutation_policy(),
         pr_open_channels={"repo": "12345"},
         github_org="org",
         creator_github="alice",
@@ -386,6 +483,7 @@ def test_created_issue_post_failure_releases_dedupe_claim() -> None:
         repo="repo",
         storage=storage,
         discord_writer=writer,
+        policy=_active_mutation_policy(),
         pr_open_channels={"repo": "12345"},
         github_org="org",
         creator_github="alice",
@@ -406,6 +504,7 @@ def test_created_issue_without_mapped_channel_is_isolated() -> None:
         repo="repo",
         storage=storage,
         discord_writer=writer,
+        policy=_active_mutation_policy(),
         pr_open_channels={},
         github_org="org",
         creator_github="alice",

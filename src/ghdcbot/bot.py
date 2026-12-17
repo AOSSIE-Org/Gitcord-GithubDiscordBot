@@ -17,6 +17,7 @@ from ghdcbot.adapters.github.identity import GitHubIdentityReader
 from ghdcbot.config.access import cfg_get
 from ghdcbot.config.loader import load_config
 from ghdcbot.core.errors import ConfigError
+from ghdcbot.core.modes import MutationPolicy
 from ghdcbot.discord_command_permissions import (
     format_slash_command_permission_denied,
     permission_rule_name,
@@ -2474,7 +2475,7 @@ def run_bot(config_path: str) -> None:
             from ghdcbot.engine.notifications import send_created_issue_channel_notification
 
             try:
-                apply_stored_channel_routes(config, storage)
+                await asyncio.to_thread(apply_stored_channel_routes, config, storage)
             except Exception:
                 logger.warning(
                     "Failed to apply stored repo channel routes for created issue",
@@ -2482,12 +2483,18 @@ def run_bot(config_path: str) -> None:
                     extra={"repo": repo, "issue_number": issue_data.get("number")},
                 )
 
+            mutation_policy = MutationPolicy(
+                mode=config.runtime.mode,
+                github_write_allowed=config.github.permissions.write,
+                discord_write_allowed=config.discord.permissions.write,
+            )
             await asyncio.to_thread(
                 send_created_issue_channel_notification,
                 issue_data=issue_data,
                 repo=repo,
                 storage=storage,
                 discord_writer=discord_reader,
+                policy=mutation_policy,
                 pr_open_channels=getattr(config.discord, "pr_open_channels", {}) or {},
                 github_org=config.github.org,
                 creator_github=github_username,

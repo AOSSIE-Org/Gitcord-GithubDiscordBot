@@ -672,19 +672,31 @@ def send_created_issue_channel_notification(
     repo: str,
     storage: Storage,
     discord_writer: DiscordWriter,
+    policy: MutationPolicy,
     pr_open_channels: dict[str, str],
     github_org: str,
     creator_github: str | None,
     creator_discord_id: str,
 ) -> bool:
-    """Post a /create-issue announcement and claim the poller dedupe key."""
-    channel_id = pr_open_channels.get(repo)
-    if not channel_id:
+    """Post an explicit command announcement, independently of poller opt-in settings.
+
+    The poller's ``issue_opened`` setting defaults to false; this command is instead
+    gated by the Discord mutation policy.
+    """
+    if not policy.allow_discord_mutations:
+        return False
+
+    routed_repo = next(
+        (name for name in pr_open_channels if name.lower() == repo.lower()),
+        None,
+    )
+    if not routed_repo:
         logger.info(
             "Skipping created issue channel announcement: no mapped channel",
             extra={"repo": repo, "issue_number": issue_data.get("number")},
         )
         return False
+    channel_id = pr_open_channels[routed_repo]
 
     issue_number = issue_data.get("number")
     if issue_number is None:
@@ -701,7 +713,7 @@ def send_created_issue_channel_notification(
     event = ContributionEvent(
         github_user=creator_github or "",
         event_type="issue_opened",
-        repo=repo,
+        repo=routed_repo,
         created_at=datetime.now(timezone.utc),
         payload={
             "issue_number": int(issue_number),
@@ -710,7 +722,7 @@ def send_created_issue_channel_notification(
             "created_at": issue_data.get("created_at") or datetime.now(timezone.utc).isoformat(),
         },
     )
-    dedupe_key = f"issue_opened_channel:{repo}:{int(issue_number)}:{channel_id}"
+    dedupe_key = f"issue_opened_channel:{routed_repo}:{int(issue_number)}:{channel_id}"
     try:
         claimed = _claim_notification_sent(
             storage,
@@ -732,7 +744,7 @@ def send_created_issue_channel_notification(
 
     message_built = _build_issue_channel_message(
         github_org=github_org,
-        repo=repo,
+        repo=routed_repo,
         issue_number=int(issue_number),
         title=event.payload["title"],
         author_github=creator_github or "",
@@ -773,25 +785,29 @@ def send_created_issue_channel_notification(
 
     save = getattr(storage, "save_issue_channel_announcement", None)
     if callable(save):
+        save_kwargs = {
+            "repo": routed_repo,
+            "issue_number": int(issue_number),
+            "channel_id": channel_id,
+            "message_id": str(message_id),
+            "issue_title": event.payload["title"],
+            "author_github": creator_github,
+            "author_discord_id": creator_discord_id,
+            "assignee_github": None,
+            "status": "open",
+            "created_at": event.payload["created_at"],
+        }
         try:
-            save(
-                repo=repo,
-                issue_number=int(issue_number),
-                channel_id=channel_id,
-                message_id=str(message_id),
-                issue_title=event.payload["title"],
-                author_github=creator_github,
-                author_discord_id=creator_discord_id,
-                assignee_github=None,
-                status="open",
-                created_at=event.payload["created_at"],
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to track created issue channel message",
-                exc_info=True,
-                extra={"error": str(exc), "repo": repo, "issue_number": issue_number},
-            )
+            save(**save_kwargs)
+        except Exception:
+            try:
+                save(**save_kwargs)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to track created issue channel message after retry",
+                    exc_info=True,
+                    extra={"error": str(exc), "repo": routed_repo, "issue_number": issue_number},
+                )
     return True
 
 
