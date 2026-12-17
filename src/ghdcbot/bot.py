@@ -39,7 +39,11 @@ from ghdcbot.engine.channel_routes import (
     resolve_org_repo_name,
     routing_base_for,
 )
-from ghdcbot.engine.identity_linking import IdentityLinkService, LinkClaim
+from ghdcbot.engine.identity_linking import (
+    VERIFY_ERROR_MESSAGES,
+    IdentityLinkService,
+    LinkClaim,
+)
 from ghdcbot.engine.issue_assignment import (
     resolve_discord_to_github,
     resolve_github_to_discord,
@@ -60,7 +64,6 @@ from ghdcbot.engine.metrics import (
 )
 from ghdcbot.engine.open_prs import (
     format_open_prs_messages,
-    format_open_prs_report,
     list_open_prs_for_author,
 )
 from ghdcbot.engine.pr_context import (
@@ -456,6 +459,14 @@ class IdentityVerificationView(discord.ui.View):
             await self._edit_response(
                 interaction,
                 "❌ Verification expired.\n\nRun /link again to generate a new verification code.",
+            )
+            return
+
+        if location in VERIFY_ERROR_MESSAGES:
+            await self._unlock_verification_ui(interaction)
+            await interaction.followup.send(
+                f"❌ {VERIFY_ERROR_MESSAGES[location]}",
+                ephemeral=True,
             )
             return
 
@@ -960,6 +971,11 @@ def run_bot(config_path: str) -> None:
             if location == "expired":
                 await interaction.followup.send(
                     "Verification code expired. Run `/link` again to get a new code.",
+                    ephemeral=True,
+                )
+            elif location in VERIFY_ERROR_MESSAGES:
+                await interaction.followup.send(
+                    VERIFY_ERROR_MESSAGES[location],
                     ephemeral=True,
                 )
             else:
@@ -2308,7 +2324,10 @@ def run_bot(config_path: str) -> None:
             )
             return
 
-        from ghdcbot.engine.issue_assignment import fetch_issue_context, build_assignment_confirmation_embed
+        from ghdcbot.engine.issue_assignment import (
+            build_assignment_confirmation_embed,
+            fetch_issue_context,
+        )
         issue = await asyncio.to_thread(fetch_issue_context, github_adapter, owner, repo, issue_number)
         if not issue:
             await interaction.followup.send(f"❌ Could not find issue {owner}/{repo}#{issue_number}", ephemeral=True)
@@ -2392,9 +2411,9 @@ def run_bot(config_path: str) -> None:
         
         # 1. Verify user
         from ghdcbot.engine.issue_creation import (
-            validate_issue_params,
             build_issue_created_embed,
             format_issue_creation_audit_context,
+            validate_issue_params,
         )
         
         github_username = resolve_discord_to_github(storage, discord_user_id)

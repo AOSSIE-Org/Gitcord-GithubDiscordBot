@@ -5,15 +5,45 @@ import re
 import secrets
 import string
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-from ghdcbot.adapters.github.identity import GitHubIdentityReader, VerificationMatch
+from ghdcbot.adapters.github.identity import (
+    ERROR_RATE_LIMITED,
+    ERROR_UNAVAILABLE,
+    ERROR_USER_NOT_FOUND,
+    GitHubIdentityReader,
+    VerificationMatch,
+)
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 
 # Letters, digits and hyphens only. Hyphen placement is deliberately not checked:
 # some older GitHub accounts have leading, trailing or doubled hyphens.
 _GITHUB_LOGIN_RE = re.compile(r"[A-Za-z0-9-]{1,39}")
 
+# Returned as the second element of verify_claim() when ok is False, alongside the
+# existing "expired" sentinel. None still means "checked GitHub, code not found".
+VERIFY_USER_NOT_FOUND = "user-not-found"
+VERIFY_RATE_LIMITED = "rate-limited"
+VERIFY_UNAVAILABLE = "unavailable"
+
+_ERROR_TO_STATUS = {
+    ERROR_USER_NOT_FOUND: VERIFY_USER_NOT_FOUND,
+    ERROR_RATE_LIMITED: VERIFY_RATE_LIMITED,
+    ERROR_UNAVAILABLE: VERIFY_UNAVAILABLE,
+}
+
+# User-facing text for each GitHub failure status (shared by Discord and the CLI).
+VERIFY_ERROR_MESSAGES = {
+    VERIFY_USER_NOT_FOUND: (
+        "GitHub user not found. Please check the GitHub username you entered and try again."
+    ),
+    VERIFY_RATE_LIMITED: (
+        "GitHub is rate-limiting verification requests right now. Please try again later."
+    ),
+    VERIFY_UNAVAILABLE: (
+        "The GitHub verification request could not be completed. Please try again in a few minutes."
+    ),
+}
 
 @dataclass(frozen=True)
 class LinkClaim:
@@ -41,7 +71,7 @@ class IdentityLinkService:
     def create_claim(self, discord_user_id: str, github_user: str, *, max_age_days: int | None = None) -> LinkClaim:
         github_user = normalize_github_login(github_user)
         code = _generate_verification_code()
-        expires_at = datetime.now(timezone.utc) + self._ttl
+        expires_at = datetime.now(UTC) + self._ttl
         # Ensure schema exists for identity_links before writing.
         try:
             self._storage.init_schema()
@@ -93,10 +123,10 @@ class IdentityLinkService:
 
         expires_at = datetime.fromisoformat(expires_at_raw)
         if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
-        expires_at = expires_at.astimezone(timezone.utc)
+            expires_at = expires_at.replace(tzinfo=UTC)
+        expires_at = expires_at.astimezone(UTC)
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if expires_at <= now:
             append_audit = getattr(self._storage, "append_audit_event", None)
             if callable(append_audit):
@@ -113,6 +143,23 @@ class IdentityLinkService:
             return False, "expired"
 
         match: VerificationMatch = self._github.search_verification_code(github_user, code)
+        error = getattr(match, "error", None)
+        if not match.found and error:
+            # GitHub could not be checked: this is NOT a code mismatch.
+            status = _ERROR_TO_STATUS.get(error, VERIFY_UNAVAILABLE)
+            append_audit = getattr(self._storage, "append_audit_event", None)
+            if callable(append_audit):
+                append_audit({
+                    "actor_type": "discord_user",
+                    "actor_id": discord_user_id,
+                    "event_type": "identity_verification_error",
+                    "context": {"github_user": github_user, "error": error},
+                })
+            self._logger.warning(
+                "Identity verification could not be completed",
+                extra={"discord_user_id": discord_user_id, "github_user": github_user, "error": error},
+            )
+            return False, status
         if not match.found:
             append_audit = getattr(self._storage, "append_audit_event", None)
             if callable(append_audit):
@@ -197,4 +244,3 @@ def normalize_github_login(github_user: str) -> str:
 def _generate_verification_code(length: int = 10) -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
-
