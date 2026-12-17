@@ -644,6 +644,7 @@ def send_issue_opened_channel_notification(
                         message_id=message_id,
                         issue_title=event.payload.get("title"),
                         author_github=author_github,
+                        author_discord_id=author_discord_id,
                         assignee_github=assignee_stored,
                         status="open",
                         created_at=event.payload.get("created_at") or event.created_at,
@@ -663,6 +664,135 @@ def send_issue_opened_channel_notification(
         return True
     _release_notification_claim(storage, dedupe_key)
     return False
+
+
+def send_created_issue_channel_notification(
+    *,
+    issue_data: dict[str, Any],
+    repo: str,
+    storage: Storage,
+    discord_writer: DiscordWriter,
+    pr_open_channels: dict[str, str],
+    github_org: str,
+    creator_github: str | None,
+    creator_discord_id: str,
+) -> bool:
+    """Post a /create-issue announcement and claim the poller dedupe key."""
+    channel_id = pr_open_channels.get(repo)
+    if not channel_id:
+        logger.info(
+            "Skipping created issue channel announcement: no mapped channel",
+            extra={"repo": repo, "issue_number": issue_data.get("number")},
+        )
+        return False
+
+    issue_number = issue_data.get("number")
+    if issue_number is None:
+        return False
+
+    labels = issue_data.get("labels") or []
+    normalized_labels = [
+        str(label.get("name")).strip()
+        if isinstance(label, dict) and label.get("name")
+        else str(label).strip()
+        for label in labels
+        if str(label.get("name") if isinstance(label, dict) else label or "").strip()
+    ]
+    event = ContributionEvent(
+        github_user=creator_github or "",
+        event_type="issue_opened",
+        repo=repo,
+        created_at=datetime.now(timezone.utc),
+        payload={
+            "issue_number": int(issue_number),
+            "title": issue_data.get("title") or "Untitled",
+            "labels": normalized_labels,
+            "created_at": issue_data.get("created_at") or datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    dedupe_key = f"issue_opened_channel:{repo}:{int(issue_number)}:{channel_id}"
+    try:
+        claimed = _claim_notification_sent(
+            storage,
+            dedupe_key,
+            event,
+            creator_discord_id,
+            channel_id,
+            creator_github or "",
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to claim created issue channel notification",
+            exc_info=True,
+            extra={"error": str(exc), "repo": repo, "issue_number": issue_number},
+        )
+        return False
+    if not claimed:
+        return False
+
+    message_built = _build_issue_channel_message(
+        github_org=github_org,
+        repo=repo,
+        issue_number=int(issue_number),
+        title=event.payload["title"],
+        author_github=creator_github or "",
+        author_discord_id=creator_discord_id,
+        assignees=[],
+        status="open",
+        closed_by_github=None,
+        include_link_nudge=False,
+        labels=normalized_labels,
+        created_at=event.payload["created_at"],
+    )
+    if not message_built:
+        _release_notification_claim(storage, dedupe_key)
+        return False
+    message, embeds = message_built
+    create_msg = getattr(discord_writer, "create_message", None)
+    try:
+        message_id = create_msg(
+            channel_id,
+            message,
+            embeds=embeds or None,
+        ) if callable(create_msg) else None
+    except Exception as exc:
+        _release_notification_claim(storage, dedupe_key)
+        logger.warning(
+            "Failed to post created issue channel notification",
+            exc_info=True,
+            extra={"error": str(exc), "repo": repo, "issue_number": issue_number},
+        )
+        return False
+    if not message_id:
+        _release_notification_claim(storage, dedupe_key)
+        logger.warning(
+            "Failed to post created issue channel notification",
+            extra={"repo": repo, "issue_number": issue_number, "channel_id": channel_id},
+        )
+        return False
+
+    save = getattr(storage, "save_issue_channel_announcement", None)
+    if callable(save):
+        try:
+            save(
+                repo=repo,
+                issue_number=int(issue_number),
+                channel_id=channel_id,
+                message_id=str(message_id),
+                issue_title=event.payload["title"],
+                author_github=creator_github,
+                author_discord_id=creator_discord_id,
+                assignee_github=None,
+                status="open",
+                created_at=event.payload["created_at"],
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to track created issue channel message",
+                exc_info=True,
+                extra={"error": str(exc), "repo": repo, "issue_number": issue_number},
+            )
+    return True
 
 
 def update_issue_channel_announcement_for_event(
@@ -765,7 +895,9 @@ def update_issue_channel_announcement_for_event(
         audit_actor = closed_by_github or author_github
         dedupe_key = f"issue_channel_lifecycle:{event.repo}:{issue_number}:closed"
 
-    author_discord_id = _resolve_github_to_discord(storage, author_github)
+    author_discord_id = (tracked.get("author_discord_id") or "").strip() or None
+    if author_discord_id is None:
+        author_discord_id = _resolve_github_to_discord(storage, author_github)
     assignee_entries = [
         (gh, _resolve_github_to_discord(storage, gh)) for gh in assignees
     ]

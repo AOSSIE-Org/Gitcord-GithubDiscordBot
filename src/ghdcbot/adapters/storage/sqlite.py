@@ -174,6 +174,7 @@ class SqliteStorage:
                     status TEXT NOT NULL DEFAULT 'open',
                     issue_title TEXT,
                     author_github TEXT,
+                    author_discord_id TEXT,
                     assignee_github TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -212,6 +213,14 @@ class SqliteStorage:
                 """
             )
             _add_pr_timeline_columns(conn)
+            try:
+                conn.execute(
+                    "ALTER TABLE issue_channel_announcements "
+                    "ADD COLUMN author_discord_id TEXT"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
     def record_contributions(self, events: Iterable[ContributionEvent]) -> int:
         """Store new events; events already stored (e.g. re-fetched at the sync cursor) are skipped.
@@ -1140,6 +1149,7 @@ class SqliteStorage:
         message_id: str,
         issue_title: str | None = None,
         author_github: str | None = None,
+        author_discord_id: str | None = None,
         assignee_github: str | None = None,
         status: str = "open",
         created_at: datetime | str | None = None,
@@ -1156,14 +1166,15 @@ class SqliteStorage:
                 """
                 INSERT INTO issue_channel_announcements
                 (repo, issue_number, channel_id, message_id, status, issue_title,
-                 author_github, assignee_github, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 author_github, author_discord_id, assignee_github, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(repo, issue_number) DO UPDATE SET
                     channel_id = excluded.channel_id,
                     message_id = excluded.message_id,
                     status = excluded.status,
                     issue_title = COALESCE(excluded.issue_title, issue_channel_announcements.issue_title),
                     author_github = COALESCE(excluded.author_github, issue_channel_announcements.author_github),
+                    author_discord_id = COALESCE(excluded.author_discord_id, issue_channel_announcements.author_discord_id),
                     assignee_github = COALESCE(
                         excluded.assignee_github, issue_channel_announcements.assignee_github
                     ),
@@ -1177,6 +1188,7 @@ class SqliteStorage:
                     status,
                     issue_title,
                     author_github,
+                    author_discord_id,
                     assignee_github,
                     created,
                     now,
@@ -1189,7 +1201,7 @@ class SqliteStorage:
             row = conn.execute(
                 """
                 SELECT repo, issue_number, channel_id, message_id, status, issue_title,
-                       author_github, assignee_github, created_at, updated_at
+                       author_github, author_discord_id, assignee_github, created_at, updated_at
                 FROM issue_channel_announcements
                 WHERE repo = ? AND issue_number = ?
                 """,
@@ -1205,9 +1217,10 @@ class SqliteStorage:
             "status": row[4],
             "issue_title": row[5],
             "author_github": row[6],
-            "assignee_github": row[7],
-            "created_at": row[8],
-            "updated_at": row[9],
+            "author_discord_id": row[7],
+            "assignee_github": row[8],
+            "created_at": row[9],
+            "updated_at": row[10],
         }
 
     def get_issue_author(self, repo: str, issue_number: int) -> str | None:

@@ -2469,6 +2469,36 @@ def run_bot(config_path: str) -> None:
                 append_audit(ctx)
             except Exception as e:
                 logger.error("Failed to append audit event for issue creation", exc_info=e)
+
+        try:
+            from ghdcbot.engine.notifications import send_created_issue_channel_notification
+
+            try:
+                apply_stored_channel_routes(config, storage)
+            except Exception:
+                logger.warning(
+                    "Failed to apply stored repo channel routes for created issue",
+                    exc_info=True,
+                    extra={"repo": repo, "issue_number": issue_data.get("number")},
+                )
+
+            await asyncio.to_thread(
+                send_created_issue_channel_notification,
+                issue_data=issue_data,
+                repo=repo,
+                storage=storage,
+                discord_writer=discord_reader,
+                pr_open_channels=getattr(config.discord, "pr_open_channels", {}) or {},
+                github_org=config.github.org,
+                creator_github=github_username,
+                creator_discord_id=discord_user_id,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to announce created issue in mapped Discord channel",
+                exc_info=True,
+                extra={"repo": repo, "issue_number": issue_data.get("number")},
+            )
             
         await interaction.followup.send(embed=embed, ephemeral=True)
 

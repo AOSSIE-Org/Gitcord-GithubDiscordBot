@@ -1,14 +1,119 @@
 """Tests for issue creation feature."""
 
-import pytest
+import sqlite3
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
+import pytest
+
+from ghdcbot.adapters.github.rest import GitHubRestAdapter
+from ghdcbot.adapters.storage.sqlite import SqliteStorage
+from ghdcbot.config.models import NotificationConfig
+from ghdcbot.core.models import ContributionEvent
+from ghdcbot.core.modes import MutationPolicy, RunMode
 from ghdcbot.engine.issue_creation import (
-    validate_issue_params,
     build_issue_created_embed,
     format_issue_creation_audit_context,
+    validate_issue_params,
 )
-from ghdcbot.adapters.github.rest import GitHubRestAdapter
+from ghdcbot.engine.notifications import (
+    send_created_issue_channel_notification,
+    send_issue_opened_channel_notification,
+    update_issue_channel_announcement_for_event,
+)
+
+
+class _IssueCreationStorage:
+    def __init__(self) -> None:
+        self.claims: set[str] = set()
+        self.announcement: dict | None = None
+
+    def claim_notification_sent(
+        self,
+        dedupe_key: str,
+        event: ContributionEvent,
+        discord_user_id: str,
+        channel_id: str | None,
+        target_github_user: str | None = None,
+    ) -> bool:
+        if dedupe_key in self.claims:
+            return False
+        self.claims.add(dedupe_key)
+        return True
+
+    def release_notification_claim(self, dedupe_key: str) -> None:
+        self.claims.discard(dedupe_key)
+
+    def save_issue_channel_announcement(self, **kwargs: object) -> None:
+        self.announcement = dict(kwargs)
+
+    def get_issue_channel_announcement(self, repo: str, issue_number: int) -> dict | None:
+        if not self.announcement:
+            return None
+        return {
+            "repo": repo,
+            "issue_number": issue_number,
+            "channel_id": self.announcement["channel_id"],
+            "message_id": self.announcement["message_id"],
+            "status": self.announcement.get("status") or "open",
+            "issue_title": self.announcement.get("issue_title"),
+            "author_github": self.announcement.get("author_github"),
+            "author_discord_id": self.announcement.get("author_discord_id"),
+            "assignee_github": self.announcement.get("assignee_github"),
+            "created_at": self.announcement.get("created_at"),
+        }
+
+    def update_issue_channel_announcement(
+        self,
+        repo: str,
+        issue_number: int,
+        *,
+        status: str | None = None,
+        assignee_github: str | None = None,
+        clear_assignee: bool = False,
+        issue_title: str | None = None,
+    ) -> None:
+        if not self.announcement:
+            return
+        if status is not None:
+            self.announcement["status"] = status
+        if clear_assignee:
+            self.announcement["assignee_github"] = None
+        elif assignee_github is not None:
+            self.announcement["assignee_github"] = assignee_github
+        if issue_title is not None:
+            self.announcement["issue_title"] = issue_title
+
+    def append_audit_event(self, context: dict) -> None:
+        return None
+
+
+class _IssueCreationDiscordWriter:
+    def __init__(self, post_succeeds: bool = True) -> None:
+        self.post_succeeds = post_succeeds
+        self.posts: list[tuple[str, str, list[dict] | None]] = []
+        self.edits: list[tuple[str, str, str, list[dict] | None]] = []
+
+    def create_message(
+        self,
+        channel_id: str,
+        content: str,
+        *,
+        embeds: list[dict] | None = None,
+    ) -> str | None:
+        self.posts.append((channel_id, content, embeds))
+        return "9001" if self.post_succeeds else None
+
+    def edit_message(
+        self,
+        channel_id: str,
+        message_id: str,
+        content: str,
+        *,
+        embeds: list[dict] | None = None,
+    ) -> bool:
+        self.edits.append((channel_id, message_id, content, embeds))
+        return True
 
 
 def test_validate_issue_params_valid() -> None:
@@ -148,3 +253,206 @@ def test_create_issue_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     issue = adapter.create_issue("org", "repo", "Test", "Body")
     
     assert issue is None
+
+
+def test_created_issue_posts_to_mapped_channel_and_persists_creator() -> None:
+    storage = _IssueCreationStorage()
+    writer = _IssueCreationDiscordWriter()
+    issue = {
+        "number": 42,
+        "title": "Bug found",
+        "html_url": "https://github.com/org/repo/issues/42",
+        "state": "open",
+        "labels": [{"name": "bug"}],
+        "created_at": "2026-12-17T04:00:00+00:00",
+    }
+
+    sent = send_created_issue_channel_notification(
+        issue_data=issue,
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        pr_open_channels={"repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+
+    assert sent is True
+    assert writer.posts[0][0] == "12345"
+    description = writer.posts[0][2][0]["description"]
+    assert "Created by @alice (<@777>)" in description
+    assert "Labels: `bug`" in description
+    assert storage.announcement["author_github"] == "alice"
+    assert storage.announcement["author_discord_id"] == "777"
+
+
+def test_created_issue_deduplicates_against_channel_poller() -> None:
+    storage = _IssueCreationStorage()
+    writer = _IssueCreationDiscordWriter()
+    issue = {"number": 44, "title": "Duplicate", "created_at": "2026-12-17T04:00:00+00:00"}
+
+    first = send_created_issue_channel_notification(
+        issue_data=issue,
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        pr_open_channels={"repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+    poller_event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo",
+        created_at=datetime.now(UTC),
+        payload={
+            "issue_number": 44,
+            "title": "Duplicate",
+            "labels": [],
+            "created_at": "2026-12-17T04:00:00+00:00",
+        },
+    )
+    second = send_issue_opened_channel_notification(
+        poller_event,
+        storage,
+        writer,
+        MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True),
+        NotificationConfig(enabled=True, issue_opened=True),
+        {"repo": "12345"},
+        "org",
+    )
+
+    assert first is True
+    assert second is False
+    assert len(writer.posts) == 1
+
+
+def test_issue_lifecycle_preserves_created_issue_creator() -> None:
+    storage = _IssueCreationStorage()
+    writer = _IssueCreationDiscordWriter()
+    issue = {"number": 45, "title": "Lifecycle", "created_at": "2026-12-17T04:00:00+00:00"}
+    send_created_issue_channel_notification(
+        issue_data=issue,
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        pr_open_channels={"repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+    event = ContributionEvent(
+        github_user="bot",
+        event_type="issue_assigned",
+        repo="repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 45, "title": "Lifecycle", "assignee": "bob"},
+    )
+
+    updated = update_issue_channel_announcement_for_event(
+        event,
+        storage,
+        writer,
+        MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True),
+        NotificationConfig(enabled=True, update_issue_channel_on_lifecycle=True),
+        "org",
+    )
+
+    assert updated is True
+    description = writer.edits[0][3][0]["description"]
+    assert "Created by @alice (<@777>)" in description
+
+
+def test_created_issue_post_failure_releases_dedupe_claim() -> None:
+    storage = _IssueCreationStorage()
+    writer = _IssueCreationDiscordWriter(post_succeeds=False)
+    issue = {"number": 46, "title": "Retry", "created_at": "2026-12-17T04:00:00+00:00"}
+
+    sent = send_created_issue_channel_notification(
+        issue_data=issue,
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        pr_open_channels={"repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+    writer.post_succeeds = True
+    retry = send_created_issue_channel_notification(
+        issue_data=issue,
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        pr_open_channels={"repo": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+
+    assert sent is False
+    assert retry is True
+
+
+def test_created_issue_without_mapped_channel_is_isolated() -> None:
+    storage = _IssueCreationStorage()
+    writer = _IssueCreationDiscordWriter()
+    issue = {"number": 47, "title": "No route"}
+
+    sent = send_created_issue_channel_notification(
+        issue_data=issue,
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        pr_open_channels={},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+
+    assert sent is False
+    assert writer.posts == []
+
+
+def test_issue_channel_announcement_migrates_and_round_trips_discord_creator(tmp_path) -> None:
+    db_path = tmp_path / "state.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE issue_channel_announcements (
+                repo TEXT NOT NULL,
+                issue_number INTEGER NOT NULL,
+                channel_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                issue_title TEXT,
+                author_github TEXT,
+                assignee_github TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (repo, issue_number)
+            )
+            """
+        )
+
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+
+    storage.save_issue_channel_announcement(
+        repo="repo",
+        issue_number=48,
+        channel_id="12345",
+        message_id="9001",
+        issue_title="Migration",
+        author_github="alice",
+        author_discord_id="777",
+        assignee_github=None,
+        status="open",
+        created_at="2026-12-17T04:00:00+00:00",
+    )
+
+    tracked = storage.get_issue_channel_announcement("repo", 48)
+    assert tracked is not None
+    assert tracked["author_discord_id"] == "777"
