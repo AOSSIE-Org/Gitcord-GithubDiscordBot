@@ -1292,22 +1292,45 @@ class GitHubRestAdapter:
         return None
 
     def get_pull_request_check_runs(self, owner: str, repo: str, head_sha: str) -> list[dict]:
-        """Fetch check runs for a commit (used for CI status).
+        """Fetch all check runs for a commit (used for CI status).
 
-        Returns list of check run dicts (empty list on error).
+        Returns list of check run dicts (empty list on error or incomplete pagination
+        so callers report CI as 'unknown' rather than falsely 'passing').
         Note: Requires 'checks:read' permission for private repos.
         """
-        check_runs = []
-        # Use check-runs endpoint (requires checks:read scope)
-        response = self._request(
-            "GET",
-            f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs",
-            params={"per_page": 100},
-        )
-        if response and response.status_code == 200:
+        check_runs: list[dict] = []
+        path = f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs"
+        page = 1
+        while True:
+            # Use check-runs endpoint (requires checks:read scope)
+            response = self._request(
+                "GET",
+                path,
+                params={"per_page": 100, "page": page},
+            )
+            if response is None or response.status_code != 200:
+                if page > 1:
+                    self._logger.warning(
+                        "Check runs pagination failed; returning empty list",
+                        extra={
+                            "owner": owner,
+                            "repo": repo,
+                            "head_sha": head_sha,
+                            "page": page,
+                            "status_code": response.status_code if response else None,
+                        },
+                    )
+                return []
             data = response.json()
-            if isinstance(data, dict) and "check_runs" in data:
-                check_runs = data["check_runs"]
+            if not isinstance(data, dict):
+                return []
+            page_runs = data.get("check_runs")
+            if not isinstance(page_runs, list):
+                return []
+            check_runs.extend(page_runs)
+            if not page_runs or not _has_next_page(response.headers.get("Link")):
+                break
+            page += 1
         return check_runs
 
     def get_issue(self, owner: str, repo: str, issue_number: int) -> dict | None:
