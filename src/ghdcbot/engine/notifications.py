@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from ghdcbot.config.models import NotificationConfig
 from ghdcbot.core.interfaces import DiscordWriter, Storage
@@ -686,17 +687,31 @@ def send_created_issue_channel_notification(
     if not policy.allow_discord_mutations:
         return False
 
-    routed_repo = next(
+    route_repo_key = next(
         (name for name in pr_open_channels if name.lower() == repo.lower()),
         None,
     )
-    if not routed_repo:
+    if not route_repo_key:
         logger.info(
             "Skipping created issue channel announcement: no mapped channel",
             extra={"repo": repo, "issue_number": issue_data.get("number")},
         )
         return False
-    channel_id = pr_open_channels[routed_repo]
+    channel_id = pr_open_channels[route_repo_key]
+
+    github_repo: str | None = None
+    html_url = issue_data.get("html_url")
+    if isinstance(html_url, str):
+        url_parts = [part for part in urlsplit(html_url).path.split("/") if part]
+        if len(url_parts) >= 4 and url_parts[-2] == "issues":
+            github_repo = url_parts[-3]
+    if not github_repo:
+        repository_url = issue_data.get("repository_url")
+        if isinstance(repository_url, str):
+            url_parts = [part for part in urlsplit(repository_url).path.split("/") if part]
+            if len(url_parts) >= 3 and url_parts[-3] == "repos":
+                github_repo = url_parts[-1]
+    github_repo = github_repo or repo
 
     issue_number = issue_data.get("number")
     if issue_number is None:
@@ -713,7 +728,7 @@ def send_created_issue_channel_notification(
     event = ContributionEvent(
         github_user=creator_github or "",
         event_type="issue_opened",
-        repo=routed_repo,
+        repo=github_repo,
         created_at=datetime.now(timezone.utc),
         payload={
             "issue_number": int(issue_number),
@@ -722,7 +737,7 @@ def send_created_issue_channel_notification(
             "created_at": issue_data.get("created_at") or datetime.now(timezone.utc).isoformat(),
         },
     )
-    dedupe_key = f"issue_opened_channel:{routed_repo}:{int(issue_number)}:{channel_id}"
+    dedupe_key = f"issue_opened_channel:{github_repo}:{int(issue_number)}:{channel_id}"
     try:
         claimed = _claim_notification_sent(
             storage,
@@ -744,7 +759,7 @@ def send_created_issue_channel_notification(
 
     message_built = _build_issue_channel_message(
         github_org=github_org,
-        repo=routed_repo,
+        repo=github_repo,
         issue_number=int(issue_number),
         title=event.payload["title"],
         author_github=creator_github or "",
@@ -786,7 +801,7 @@ def send_created_issue_channel_notification(
     save = getattr(storage, "save_issue_channel_announcement", None)
     if callable(save):
         save_kwargs = {
-            "repo": routed_repo,
+            "repo": github_repo,
             "issue_number": int(issue_number),
             "channel_id": channel_id,
             "message_id": str(message_id),
@@ -806,7 +821,7 @@ def send_created_issue_channel_notification(
                 logger.warning(
                     "Failed to track created issue channel message after retry",
                     exc_info=True,
-                    extra={"error": str(exc), "repo": routed_repo, "issue_number": issue_number},
+                    extra={"error": str(exc), "repo": github_repo, "issue_number": issue_number},
                 )
     return True
 

@@ -340,12 +340,16 @@ def test_created_issue_resolves_route_repo_case_insensitively() -> None:
     writer = _IssueCreationDiscordWriter()
 
     sent = send_created_issue_channel_notification(
-        issue_data={"number": 50, "title": "Canonical route"},
+        issue_data={
+            "number": 50,
+            "title": "Canonical route",
+            "html_url": "https://github.com/org/Repo/issues/50",
+        },
         repo="repo",
         storage=storage,
         discord_writer=writer,
         policy=_active_mutation_policy(),
-        pr_open_channels={"Repo": "12345"},
+        pr_open_channels={"REPO": "12345"},
         github_org="org",
         creator_github="alice",
         creator_discord_id="777",
@@ -355,6 +359,53 @@ def test_created_issue_resolves_route_repo_case_insensitively() -> None:
     assert writer.posts[0][0] == "12345"
     assert storage.announcement["repo"] == "Repo"
     assert "issue_opened_channel:Repo:50:12345" in storage.claims
+
+
+def test_created_issue_lifecycle_uses_github_repo_name(tmp_path) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    writer = _IssueCreationDiscordWriter()
+
+    sent = send_created_issue_channel_notification(
+        issue_data={
+            "number": 52,
+            "title": "Canonical lifecycle",
+            "html_url": "https://github.com/org/Repo/issues/52",
+            "created_at": "2026-12-18T00:00:00+00:00",
+        },
+        repo="repo",
+        storage=storage,
+        discord_writer=writer,
+        policy=_active_mutation_policy(),
+        pr_open_channels={"REPO": "12345"},
+        github_org="org",
+        creator_github="alice",
+        creator_discord_id="777",
+    )
+    event = ContributionEvent(
+        github_user="bob",
+        event_type="issue_assigned",
+        repo="Repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 52, "title": "Canonical lifecycle"},
+    )
+    updated = update_issue_channel_announcement_for_event(
+        event,
+        storage,
+        writer,
+        _active_mutation_policy(),
+        NotificationConfig(enabled=True, update_issue_channel_on_lifecycle=True),
+        "org",
+    )
+
+    tracked = storage.get_issue_channel_announcement("Repo", 52)
+    assert sent is True
+    assert updated is True
+    assert tracked is not None
+    assert tracked["author_github"] == "alice"
+    assert tracked["author_discord_id"] == "777"
+    assert len(writer.edits) == 1
+    assert writer.edits[0][1] == "9001"
 
 
 def test_created_issue_tracking_retries_with_same_message_id() -> None:
