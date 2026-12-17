@@ -1321,7 +1321,10 @@ class GitHubRestAdapter:
                         },
                     )
                 return []
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError:
+                return []
             if not isinstance(data, dict):
                 return []
             page_runs = data.get("check_runs")

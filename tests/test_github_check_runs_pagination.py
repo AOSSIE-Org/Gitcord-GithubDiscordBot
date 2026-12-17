@@ -79,6 +79,27 @@ def test_get_pull_request_check_runs_returns_empty_on_page_2_failure() -> None:
     assert runs == []
 
 
+def test_get_pull_request_check_runs_returns_empty_on_malformed_json() -> None:
+    page1_runs = [{"id": i, "status": "completed", "conclusion": "success"} for i in range(100)]
+    adapter, _ = _adapter_with_responses(
+        [
+            httpx.Response(
+                200,
+                json={"total_count": 101, "check_runs": page1_runs},
+                headers={
+                    "X-RateLimit-Remaining": "100",
+                    "Link": '<https://api.github.com/repos/org/repo/commits/abc/check-runs?per_page=100&page=2>; rel="next"',
+                },
+            ),
+            httpx.Response(200, content=b"{", headers={"X-RateLimit-Remaining": "99"}),
+        ]
+    )
+
+    runs = adapter.get_pull_request_check_runs("org", "repo", "abc")
+
+    assert runs == []
+
+
 def test_fetch_pr_health_and_context_detect_failure_on_page_2() -> None:
     pr_payload = {
         "number": 42,
