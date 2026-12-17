@@ -121,6 +121,29 @@ def main() -> None:
     export_p.add_argument("--from", dest="from_time", type=str, default=None, help="Filter from time (ISO-8601 UTC)")
     export_p.add_argument("--to", dest="to_time", type=str, default=None, help="Filter to time (ISO-8601 UTC)")
 
+    doctor_p = sub.add_parser("doctor", help="Inspect SQLite, config safety, routes, and optionally prune stale records")
+    doctor_p.add_argument(
+        "--prune",
+        action="store_true",
+        help="Prune expired claims and old non-replayable notifications (use --dry-run to preview; run SQLite VACUUM afterward if file size must shrink)",
+    )
+    doctor_p.add_argument(
+        "--dry-run",
+        dest="prune_dry_run",
+        action="store_true",
+        help="Preview --prune counts without deleting any database rows",
+    )
+    doctor_p.add_argument(
+        "--prune-contributions",
+        action="store_true",
+        help="Also prune non-merge contributions older than --retention-days when --prune is set (may affect /summary and role history)",
+    )
+    doctor_p.add_argument("--retention-days", type=int, default=365, help="Contribution retention window in days (default: 365)")
+    doctor_p.add_argument("--notification-retention-days", type=int, default=180, help="Notification dedupe key retention window in days (default: 180; cursor-replayable keys are preserved)")
+    doctor_p.add_argument("--claim-grace-days", type=int, default=7, help="Grace period in days before expired unverified claims are pruned (default: 7)")
+    doctor_p.add_argument("--check-network", action="store_true", help="Probe GitHub API /rate_limit headroom and remote config")
+    doctor_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
     args = parser.parse_args()
     orchestrator = None
     try:
@@ -233,6 +256,96 @@ def main() -> None:
                 Path(args.output).write_text(out, encoding="utf-8")
             else:
                 print(out)
+        elif args.command == "doctor":
+            from datetime import datetime, timezone
+
+            from ghdcbot.config.loader import (
+                OfflineRemoteConfigUnavailableError,
+                get_last_remote_fetch_warning,
+            )
+            from ghdcbot.engine.diagnostics import (
+                DiagnosticCheck,
+                DoctorReport,
+                format_doctor_report,
+                run_diagnostics,
+            )
+
+            try:
+                config = load_config(
+                    args.config,
+                    offline_remote_only=not bool(args.check_network),
+                )
+            except (OfflineRemoteConfigUnavailableError, ConfigError, RuntimeError, ValueError) as exc:
+                check_name = (
+                    "remote_config"
+                    if isinstance(exc, OfflineRemoteConfigUnavailableError)
+                    else "config"
+                )
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name=check_name,
+                            status="fail",
+                            detail=str(exc),
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+                print(format_doctor_report(report, as_json=bool(args.as_json)))
+                raise SystemExit(1)
+
+            configure_logging(config.runtime.log_level)
+            try:
+                storage_adapter = build_adapter(
+                    config.runtime.storage_adapter,
+                    data_dir=config.runtime.data_dir,
+                )
+            except Exception as exc:  # noqa: BLE001
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name="data_dir",
+                            status="fail",
+                            detail=f"Storage initialization failed at {config.runtime.data_dir}: {exc}",
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+            else:
+                report = run_diagnostics(
+                    config,
+                    storage_adapter,
+                    prune=bool(args.prune),
+                    prune_dry_run=bool(args.prune_dry_run),
+                    prune_contributions=bool(args.prune_contributions),
+                    contribution_retention_days=int(args.retention_days),
+                    notification_retention_days=int(args.notification_retention_days),
+                    expired_claim_grace_days=int(args.claim_grace_days),
+                    check_network=bool(args.check_network),
+                )
+                if args.check_network:
+                    remote_warn = get_last_remote_fetch_warning()
+                    if remote_warn:
+                        report = DoctorReport(
+                            checked_at=report.checked_at,
+                            checks=(
+                                DiagnosticCheck(
+                                    name="remote_config",
+                                    status="warn",
+                                    detail=remote_warn,
+                                ),
+                                *report.checks,
+                            ),
+                            storage_stats=report.storage_stats,
+                            prune_result=report.prune_result,
+                        )
+            print(format_doctor_report(report, as_json=bool(args.as_json)))
+            if report.has_failures:
+                raise SystemExit(1)
         elif args.command == "identity":
             config = load_config(args.config)
             configure_logging(config.runtime.log_level)

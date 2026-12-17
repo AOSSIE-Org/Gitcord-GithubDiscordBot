@@ -22,7 +22,17 @@ from ghdcbot.core.errors import ConfigError
 logger = logging.getLogger(__name__)
 
 _ACTIVE_CONFIG: BotConfig | None = None
+_LAST_REMOTE_FETCH_WARNING: str | None = None
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+def get_last_remote_fetch_warning() -> str | None:
+    """Return any remote-config fetch fallback warning from the last load_config call."""
+    return _LAST_REMOTE_FETCH_WARNING
+
+
+class OfflineRemoteConfigUnavailableError(ConfigError):
+    """Raised when offline config loading is requested and no cached remote config exists."""
 
 
 class _ConfigLoader(yaml.SafeLoader):
@@ -149,7 +159,43 @@ def _resolve_remote_settings(bootstrap: dict[str, Any]) -> RemoteConfigSettings 
         raise ConfigError(f"Invalid remote_config: {exc}") from exc
 
 
-def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
+def _normalize_remote_source_key(raw: str) -> tuple[str, str, str]:
+    """Normalize owner and repository case-insensitively while keeping path/ref case-sensitive."""
+    parts = raw.strip().split("/", 2)
+    if len(parts) < 3:
+        return (raw.strip(), "", "")
+    return (parts[0].lower(), parts[1].lower(), parts[2])
+
+
+def _ensure_matching_cache_source(
+    source: str | None,
+    expected_source: str,
+    data_dir: str,
+    *,
+    offline: bool,
+    cause: Exception | None = None,
+) -> None:
+    if (
+        source
+        and "/" in source.strip()
+        and _normalize_remote_source_key(source) != _normalize_remote_source_key(expected_source)
+    ):
+        msg = (
+            f"Cached remote config source {source!r} does not match configured "
+            f"{expected_source!r} under {data_dir}."
+        )
+        if offline:
+            raise OfflineRemoteConfigUnavailableError(msg)
+        if cause is not None:
+            raise ConfigError(f"{cause} {msg}") from cause
+        raise ConfigError(msg)
+
+
+def _merge_remote_into_bootstrap(
+    bootstrap: dict[str, Any], *, offline_remote_only: bool = False
+) -> dict[str, Any]:
+    global _LAST_REMOTE_FETCH_WARNING
+    _LAST_REMOTE_FETCH_WARNING = None
     settings = _resolve_remote_settings(bootstrap)
     if settings is None or not settings.enabled:
         return bootstrap
@@ -157,7 +203,29 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
     data_dir = ""
     runtime = bootstrap.get("runtime")
     if isinstance(runtime, dict):
-        data_dir = str(runtime.get("data_dir") or "")
+        raw_data_dir = runtime.get("data_dir")
+        if raw_data_dir:
+            data_dir = str(_expand_env_vars(str(raw_data_dir)))
+
+    expected_source = f"{settings.owner.strip()}/{settings.repo.strip()}/{settings.path.strip()}"
+    if settings.ref and settings.ref.strip():
+        expected_source = f"{expected_source}@{settings.ref.strip()}"
+
+    if offline_remote_only:
+        cached = _read_remote_cache(data_dir) if data_dir else None
+        if cached is None:
+            raise OfflineRemoteConfigUnavailableError(
+                f"Remote config is enabled, offline mode is active, and no local "
+                f"{CACHE_FILENAME} exists under {data_dir or '<unset>'}."
+            )
+        remote_data, source, sha = cached
+        _ensure_matching_cache_source(source, expected_source, data_dir, offline=True)
+        logger.info(
+            "Loaded cached remote config offline (source=%s%s)",
+            source,
+            f", sha={sha}" if sha else "",
+        )
+        return apply_bootstrap_overlays(remote_data, bootstrap)
 
     api_base = "https://api.github.com"
     github = bootstrap.get("github")
@@ -197,6 +265,10 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
                 f"{fetch_exc} No local remote_config_cache.yaml under {data_dir}."
             ) from fetch_exc
         remote_data, source, sha = cached
+        _ensure_matching_cache_source(source, expected_source, data_dir, offline=False, cause=fetch_exc)
+        _LAST_REMOTE_FETCH_WARNING = (
+            f"Remote config fetch failed ({fetch_exc}); using cached {source or CACHE_FILENAME}."
+        )
         logger.warning(
             "Remote config fetch failed; using cached config",
             extra={
@@ -209,14 +281,14 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
         return apply_bootstrap_overlays(remote_data, bootstrap)
 
 
-def load_config(path: str) -> BotConfig:
+def load_config(path: str, *, offline_remote_only: bool = False) -> BotConfig:
     load_dotenv()
     config_path = Path(path)
     if not config_path.exists() or not config_path.is_file():
         raise ConfigError(f"Config file does not exist: {path}")
 
     bootstrap = _load_yaml_mapping(config_path)
-    raw = _merge_remote_into_bootstrap(bootstrap)
+    raw = _merge_remote_into_bootstrap(bootstrap, offline_remote_only=offline_remote_only)
 
     try:
         expanded = _expand_env_vars(raw)

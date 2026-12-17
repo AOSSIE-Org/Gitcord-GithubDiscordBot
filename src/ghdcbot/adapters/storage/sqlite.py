@@ -5,7 +5,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -181,6 +181,12 @@ class SqliteStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_issue_channel_announcements_status
                     ON issue_channel_announcements (status);
+                CREATE INDEX IF NOT EXISTS idx_contributions_created_at
+                    ON contributions (created_at);
+                CREATE INDEX IF NOT EXISTS idx_notifications_sent_sent_at
+                    ON notifications_sent (sent_at);
+                CREATE INDEX IF NOT EXISTS idx_identity_links_verified_expires_at
+                    ON identity_links (verified, expires_at);
 
                 CREATE TABLE IF NOT EXISTS issue_inactivity_tracking (
                     repo TEXT NOT NULL,
@@ -1862,6 +1868,221 @@ class SqliteStorage:
                     """,
                     (status, now_str, repo, issue_number),
                 )
+
+    def get_storage_diagnostics(self, *, now: datetime | None = None) -> dict:
+        """Inspect SQLite health, journal mode, file size, and table row counts."""
+        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        db_exists = self._db_path.is_file()
+        if not db_exists:
+            return {
+                "db_path": str(self._db_path),
+                "db_exists": False,
+                "db_size_bytes": 0,
+                "journal_mode": None,
+                "integrity_ok": False,
+                "table_counts": {},
+                "expired_pending_claims": 0,
+            }
+        db_size = self._db_path.stat().st_size
+        tables = (
+            "contributions",
+            "identity_links",
+            "notifications_sent",
+            "pr_channel_announcements",
+            "issue_inactivity_tracking",
+            "repo_channel_routes",
+        )
+        table_counts: dict[str, int] = {}
+        with self._connect() as conn:
+            journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(journal_row[0]).lower() if journal_row else None
+            integrity_row = conn.execute("PRAGMA integrity_check").fetchone()
+            integrity_ok = bool(integrity_row and str(integrity_row[0]).lower() == "ok")
+            existing_tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in tables:
+                if tbl in existing_tables:
+                    cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                    table_counts[tbl] = int(cnt[0]) if cnt else 0
+            expired_claims = 0
+            if "identity_links" in existing_tables:
+                exp_row = conn.execute(
+                    "SELECT COUNT(*) FROM identity_links WHERE verified = 0 AND expires_at < ?",
+                    (ref,),
+                ).fetchone()
+                expired_claims = int(exp_row[0]) if exp_row else 0
+
+        return {
+            "db_path": str(self._db_path),
+            "db_exists": True,
+            "db_size_bytes": db_size,
+            "journal_mode": journal_mode,
+            "integrity_ok": integrity_ok,
+            "table_counts": table_counts,
+            "expired_pending_claims": expired_claims,
+        }
+
+    def prune_stale_records(
+        self,
+        *,
+        contribution_retention_days: int = 365,
+        notification_retention_days: int = 180,
+        expired_claim_grace_days: int = 7,
+        activity_period_days: int = 30,
+        prune_contributions: bool = False,
+        dry_run: bool = False,
+        batch_size: int = 1000,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Prune old notification dedupe keys, expired claims, and optional contributions.
+
+        Notes:
+        - ``prune_contributions`` defaults to ``False`` because ``/summary`` and role planning
+          rely on historical ``pr_opened``, review, and issue events; ``pr_merged`` rows are
+          always preserved.
+        - Persisted sync cursors clamp ``notification_retention_days`` so an old cursor keeps
+          dedupe keys for any still-replayable event.
+        - Deletes run in batches (``batch_size``). SQLite requires ``VACUUM`` afterward if
+          reclaimed pages must shrink the database file on disk.
+        """
+        for name, val in (
+            ("contribution_retention_days", contribution_retention_days),
+            ("notification_retention_days", notification_retention_days),
+            ("expired_claim_grace_days", expired_claim_grace_days),
+            ("activity_period_days", activity_period_days),
+            ("batch_size", batch_size),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"{name} must be a positive integer (>= 1).")
+
+        if not dry_run:
+            self.init_schema()
+        elif not self._db_path.is_file():
+            return {
+                "deleted_contributions": 0,
+                "deleted_notifications": 0,
+                "deleted_expired_claims": 0,
+            }
+        ref = _ensure_utc(now or datetime.now(timezone.utc))
+        contrib_cutoff = (ref - timedelta(days=contribution_retention_days)).isoformat()
+        claim_cutoff = (ref - timedelta(days=expired_claim_grace_days)).isoformat()
+
+        def _batched_delete(
+            conn: sqlite3.Connection,
+            table: str,
+            where_sql: str,
+            params: tuple[Any, ...],
+            existing_tables: set[str] | None,
+        ) -> int:
+            if existing_tables is not None and table not in existing_tables:
+                return 0
+            if dry_run:
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM {table} WHERE {where_sql}",
+                    params,
+                ).fetchone()
+                return int(row["cnt"]) if row else 0
+            deleted_total = 0
+            while True:
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE rowid IN "
+                    f"(SELECT rowid FROM {table} WHERE {where_sql} LIMIT ?)",
+                    (*params, batch_size),
+                )
+                deleted_total += cur.rowcount
+                if cur.rowcount < batch_size:
+                    break
+            return deleted_total
+
+        with self._connect() as conn:
+            existing_tables: set[str] | None = None
+            if dry_run:
+                existing_tables = {
+                    row["name"]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+            # Preserve notification dedupe keys for any event still replayable by a persisted sync cursor
+            # (or within the 30-day activity-window fallback when no global 'github' cursor exists).
+            cursor_rows = (
+                conn.execute("SELECT source, cursor FROM cursors").fetchall()
+                if existing_tables is None or "cursors" in existing_tables
+                else []
+            )
+            oldest_cursor: datetime | None = None
+            has_global_cursor = False
+            stale_inflight_sources: list[str] = []
+            inflight_expiry_epoch = int(ref.timestamp()) - (6 * 3600)
+            for row in cursor_rows:
+                source_name = str(row["source"] or "")
+                if source_name == "github":
+                    has_global_cursor = True
+                if source_name.startswith("github:inflight:"):
+                    parts = source_name.split(":")
+                    if len(parts) >= 3 and parts[2].isdigit() and int(parts[2]) < inflight_expiry_epoch:
+                        stale_inflight_sources.append(source_name)
+                        continue
+                raw_cursor = row["cursor"]
+                if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+                    continue
+                try:
+                    parsed_cursor = _parse_utc(raw_cursor)
+                except ValueError:
+                    continue
+                if oldest_cursor is None or parsed_cursor < oldest_cursor:
+                    oldest_cursor = parsed_cursor
+            if not dry_run and stale_inflight_sources:
+                for stale_src in stale_inflight_sources:
+                    conn.execute("DELETE FROM cursors WHERE source = ?", (stale_src,))
+            effective_notif_cutoff = ref - timedelta(days=notification_retention_days)
+            if not has_global_cursor:
+                fallback_cutoff = ref - timedelta(days=activity_period_days)
+                if fallback_cutoff < effective_notif_cutoff:
+                    effective_notif_cutoff = fallback_cutoff
+            if oldest_cursor is not None and oldest_cursor < effective_notif_cutoff:
+                effective_notif_cutoff = oldest_cursor
+            notif_cutoff = effective_notif_cutoff.isoformat()
+
+            # Preserve pr_merged events so persistent repo-contributor roles never lose merge evidence.
+            deleted_contributions = (
+                _batched_delete(
+                    conn,
+                    "contributions",
+                    "created_at < ? AND event_type != 'pr_merged'",
+                    (contrib_cutoff,),
+                    existing_tables,
+                )
+                if prune_contributions
+                else 0
+            )
+            # Preserve CodeRabbit reminder and pr_reviewed dedupe keys so open PRs do not receive duplicates.
+            deleted_notifications = _batched_delete(
+                conn,
+                "notifications_sent",
+                "sent_at < ? AND event_type NOT IN ('coderabbit_reminder', 'pr_reviewed') "
+                "AND dedupe_key NOT LIKE 'coderabbit_reminder:%' "
+                "AND dedupe_key NOT LIKE 'pr_reviewed:%'",
+                (notif_cutoff,),
+                existing_tables,
+            )
+            deleted_expired_claims = _batched_delete(
+                conn,
+                "identity_links",
+                "verified = 0 AND expires_at < ?",
+                (claim_cutoff,),
+                existing_tables,
+            )
+
+        return {
+            "deleted_contributions": deleted_contributions,
+            "deleted_notifications": deleted_notifications,
+            "deleted_expired_claims": deleted_expired_claims,
+        }
 
 
 def _pr_event_already_stored(conn: sqlite3.Connection, event: ContributionEvent) -> bool:

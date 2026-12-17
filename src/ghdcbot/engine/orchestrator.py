@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -129,6 +131,43 @@ class Orchestrator:
         identity_mappings = _resolve_identity_mappings(self.storage, self.config.identity_mappings)
 
         prior_cursor = self.storage.get_cursor("github") or period_start
+        inflight_key: str | None = None
+        set_cursor_fn = getattr(self.storage, "set_cursor", None)
+        delete_cursor_fn = getattr(self.storage, "delete_cursor", None)
+        list_cursors_fn = getattr(self.storage, "list_cursors", None)
+        if callable(set_cursor_fn) and callable(delete_cursor_fn):
+            now_epoch = int(time.time())
+            if callable(list_cursors_fn):
+                try:
+                    for existing_src in list(list_cursors_fn("github:inflight:")):
+                        parts = existing_src.split(":")
+                        if len(parts) >= 3 and parts[2].isdigit():
+                            if int(parts[2]) < now_epoch - (6 * 3600):
+                                delete_cursor_fn(existing_src)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Failed to reclaim stale in-flight watermarks", exc_info=True)
+            inflight_key = f"github:inflight:{now_epoch}:{uuid.uuid4().hex}"
+            set_cursor_fn(inflight_key, prior_cursor)
+        try:
+            self._run_once_with_cursor(
+                logger, sync, period_start, period_end, identity_mappings, prior_cursor
+            )
+        finally:
+            if inflight_key is not None and callable(delete_cursor_fn):
+                try:
+                    delete_cursor_fn(inflight_key)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Failed to clear in-flight sync watermark", exc_info=True)
+
+    def _run_once_with_cursor(
+        self,
+        logger: logging.Logger,
+        sync: SyncSession,
+        period_start: datetime,
+        period_end: datetime,
+        identity_mappings: Any,
+        prior_cursor: datetime,
+    ) -> None:
         peek_repos = getattr(self.github_reader, "peek_repos_for_sync", None)
         repos_total = peek_repos() if callable(peek_repos) else 0
         sync.log_started(prior_cursor, repos_total)
