@@ -905,7 +905,12 @@ def run_bot(config_path: str) -> None:
         if getattr(config, "identity", None) is not None:
             max_age_days = getattr(config.identity, "verified_max_age_days", None)
         try:
-            claim = service.create_claim(discord_user_id, github_username, max_age_days=max_age_days)
+            claim = await asyncio.to_thread(
+                service.create_claim,
+                discord_user_id,
+                github_username,
+                max_age_days=max_age_days,
+            )
         except ValueError as e:
             await interaction.followup.send(
                 f"Cannot create link: {e}",
