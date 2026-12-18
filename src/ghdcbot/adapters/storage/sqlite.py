@@ -475,11 +475,14 @@ class SqliteStorage:
             if row and row["discord_user_id"] != discord_user_id:
                 raise ValueError("github_user is already verified for another Discord user")
 
-            # Delete only expired pending rows for this github_user; active claims by other users stay
+            # Delete only expired pending rows for this github_user; active claims and unlinked history stay
             conn.execute(
                 """
                 DELETE FROM identity_links
-                WHERE github_user_normalized = ? AND verified = 0 AND (expires_at IS NULL OR expires_at <= ?)
+                WHERE github_user_normalized = ?
+                  AND verified = 0
+                  AND unlinked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at <= ?)
                 """,
                 (gh_norm, now.isoformat()),
             )
@@ -596,11 +599,15 @@ class SqliteStorage:
                 """,
                 (now, discord_user_id, gh_norm),
             )
-            # The owner proved control of the account: drop competing pending claims for it.
+            # The owner proved control of the account: drop competing pending claims for it,
+            # while preserving historical unlinked rows (unlinked_at IS NOT NULL).
             conn.execute(
                 """
                 DELETE FROM identity_links
-                WHERE github_user_normalized = ? AND verified = 0 AND discord_user_id != ?
+                WHERE github_user_normalized = ?
+                  AND verified = 0
+                  AND unlinked_at IS NULL
+                  AND discord_user_id != ?
                 """,
                 (gh_norm, discord_user_id),
             )
