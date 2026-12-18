@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import logging
 from pathlib import Path
 
-from ghdcbot.adapters.github.app_auth import resolve_github_token
-from ghdcbot.adapters.github.identity import GitHubIdentityReader
 from ghdcbot.config.loader import load_config
 from ghdcbot.config.sync_safety import assert_sync_safe, collect_sync_safety_violations
 from ghdcbot.core.errors import AdapterError, ConfigError
-from ghdcbot.engine.identity_linking import VERIFY_ERROR_MESSAGES, IdentityLinkService
+from ghdcbot.adapters.github.app_auth import resolve_github_token
+from ghdcbot.adapters.github.identity import GitHubIdentityReader
+from ghdcbot.engine.identity_linking import IdentityLinkService, verification_error_message
 from ghdcbot.engine.orchestrator import Orchestrator
 from ghdcbot.logging.setup import configure_logging
 from ghdcbot.plugins.registry import build_adapter
@@ -169,7 +171,6 @@ def main() -> None:
             )
         elif args.command == "export-audit":
             from datetime import datetime as dt
-
             from ghdcbot.engine.audit_export import (
                 filter_audit_events,
                 format_audit_csv,
@@ -324,16 +325,19 @@ def main() -> None:
                 if ok:
                     print(f"Verified: {args.github_user} ↔ {args.discord_user_id} (found in {location})")
                 else:
+                    error_text = verification_error_message(
+                        location or "", args.github_user, link_cmd="link", verify_cmd="verify-link"
+                    )
                     if location == "expired":
                         print("Verification code expired. Run link again to generate a new code.")
-                    elif location in VERIFY_ERROR_MESSAGES:
-                        print(VERIFY_ERROR_MESSAGES[location])
+                    elif error_text is not None:
+                        print(error_text)
                     else:
                         print("Not verified yet. Add the code to your bio or a public gist and try again.")
     except (ConfigError, AdapterError) as exc:
         logging.getLogger("CLI").error("Fatal error: %s", exc)
         raise SystemExit(1) from exc
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logging.getLogger("CLI").exception("Unhandled error")
         raise SystemExit(1) from exc
     finally:

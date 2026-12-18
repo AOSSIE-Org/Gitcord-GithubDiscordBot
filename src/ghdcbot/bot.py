@@ -13,7 +13,7 @@ from discord import app_commands
 
 from ghdcbot.adapters.discord.social_commands import register_social_commands
 from ghdcbot.adapters.github.app_auth import resolve_github_token
-from ghdcbot.adapters.github.identity import GitHubIdentityReader
+from ghdcbot.adapters.github.identity import ERROR_USER_NOT_FOUND, GitHubIdentityReader
 from ghdcbot.config.access import cfg_get
 from ghdcbot.config.loader import load_config
 from ghdcbot.core.errors import ConfigError
@@ -40,9 +40,9 @@ from ghdcbot.engine.channel_routes import (
     routing_base_for,
 )
 from ghdcbot.engine.identity_linking import (
-    VERIFY_ERROR_MESSAGES,
     IdentityLinkService,
     LinkClaim,
+    verification_error_message,
 )
 from ghdcbot.engine.issue_assignment import (
     resolve_discord_to_github,
@@ -64,6 +64,7 @@ from ghdcbot.engine.metrics import (
 )
 from ghdcbot.engine.open_prs import (
     format_open_prs_messages,
+    format_open_prs_report,
     list_open_prs_for_author,
 )
 from ghdcbot.engine.pr_context import (
@@ -462,14 +463,15 @@ class IdentityVerificationView(discord.ui.View):
             )
             return
 
-        if location in VERIFY_ERROR_MESSAGES:
+        error_text = verification_error_message(location or "", github_user)
+        if error_text is not None:
+            if location == ERROR_USER_NOT_FOUND:
+                # The claim names a missing account, so pressing the button again cannot help.
+                await self._edit_response(interaction, f"❌ {error_text}")
+                return
             await self._unlock_verification_ui(interaction)
-            await interaction.followup.send(
-                f"❌ {VERIFY_ERROR_MESSAGES[location]}",
-                ephemeral=True,
-            )
+            await interaction.followup.send(f"❌ {error_text}", ephemeral=True)
             return
-
         await self._unlock_verification_ui(interaction)
         await interaction.followup.send(
             (
@@ -968,16 +970,14 @@ def run_bot(config_path: str) -> None:
                     ephemeral=True,
                 )
         else:
+            error_text = verification_error_message(location or "", github_username)
             if location == "expired":
                 await interaction.followup.send(
                     "Verification code expired. Run `/link` again to get a new code.",
                     ephemeral=True,
                 )
-            elif location in VERIFY_ERROR_MESSAGES:
-                await interaction.followup.send(
-                    VERIFY_ERROR_MESSAGES[location],
-                    ephemeral=True,
-                )
+            elif error_text is not None:
+                await interaction.followup.send(error_text, ephemeral=True)
             else:
                 await interaction.followup.send(
                     "Code not found yet. Add the code to your GitHub bio or a public gist, then run `/verify-link` again.",
@@ -2324,10 +2324,7 @@ def run_bot(config_path: str) -> None:
             )
             return
 
-        from ghdcbot.engine.issue_assignment import (
-            build_assignment_confirmation_embed,
-            fetch_issue_context,
-        )
+        from ghdcbot.engine.issue_assignment import fetch_issue_context, build_assignment_confirmation_embed
         issue = await asyncio.to_thread(fetch_issue_context, github_adapter, owner, repo, issue_number)
         if not issue:
             await interaction.followup.send(f"❌ Could not find issue {owner}/{repo}#{issue_number}", ephemeral=True)
@@ -2411,9 +2408,9 @@ def run_bot(config_path: str) -> None:
         
         # 1. Verify user
         from ghdcbot.engine.issue_creation import (
+            validate_issue_params,
             build_issue_created_embed,
             format_issue_creation_audit_context,
-            validate_issue_params,
         )
         
         github_username = resolve_discord_to_github(storage, discord_user_id)
