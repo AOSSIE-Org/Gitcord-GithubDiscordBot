@@ -597,10 +597,6 @@ def test_issue_unassigned_emitted_from_timeline(monkeypatch) -> None:
 def test_pr_merged_with_failed_ci_ignores_null_check_run_conclusion():
     from ghdcbot.adapters.github.rest import _check_pr_ci_status
 
-    class _GetMockClient(_MockClient):
-        def get(self, path: str, **kwargs: object) -> httpx.Response:
-            return self.request("GET", path, **kwargs)
-
     routes = {
         "/repos/owner/repo/commits/sha-mixed/check-runs": {
             "check_runs": [
@@ -617,18 +613,18 @@ def test_pr_merged_with_failed_ci_ignores_null_check_run_conclusion():
             "state": "failure",
         },
     }
-    client = _GetMockClient(routes)
+    client = _MockClient(routes)
 
     assert _check_pr_ci_status(
         {"number": 10, "merged_at": "2024-01-10T00:00:00Z", "merge_commit_sha": "sha-mixed"},
         "owner",
         "repo",
-        client,
+        client.request,
     ) is True
     assert _check_pr_ci_status(
         {"number": 11, "merged_at": "2024-01-10T00:00:00Z", "merge_commit_sha": "sha-legacy"},
         "owner",
         "repo",
-        client,
+        client.request,
     ) is True
 
