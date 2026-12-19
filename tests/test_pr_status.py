@@ -2299,6 +2299,12 @@ def test_format_all_pr_status_escapes_masked_link_in_title() -> None:
 
 
 def test_format_all_pr_status_truncates_before_escaping() -> None:
-    health = _make_health(title="a" * 48 + "[x](https://evil.example)")
+    # _truncate(title, 50) must run before escaping. The markdown is positioned
+    # so the 50-char cut lands right after the bracket, leaving "...a[...". If
+    # truncation ran first, escaping that leftover "[" adds a backslash:
+    # "...a\[...". If escaping ran first, the backslash-lengthened text is cut
+    # one character earlier, dropping the bracket and leaving bare "...a...".
+    health = _make_health(title="a" * 46 + "[x](https://evil.example)")
     text = "\n".join(format_all_pr_status([health], "org", skip=0, total=1))
-    assert "](https://evil.example" not in text
+    assert "a" * 46 + r"\[..." in text
+    assert "evil.example" not in text

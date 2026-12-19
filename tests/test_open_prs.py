@@ -397,18 +397,23 @@ def test_format_open_prs_report_escapes_masked_link_in_title() -> None:
 
 
 def test_format_open_prs_report_truncates_before_escaping() -> None:
+    # The 80-char truncation cut is positioned to land right on the bracket,
+    # leaving "...a[" before the "...". If truncation ran first, escaping that
+    # leftover "[" adds a backslash: "...a\[...". If escaping ran first, the
+    # backslash-lengthened text is cut one character earlier, dropping the
+    # bracket entirely and leaving bare "...a...".
     prs = [
         _pr(
             repo="r",
             number=1,
             author="alice",
-            title="a" * 70 + "[x](https://evil.example)",
+            title="a" * 76 + "[x](https://evil.example)",
             created_at="2026-01-01T00:00:00Z",
         )
     ]
     report = format_open_prs_report(contributor_mention="<@1>", github_user="alice", prs=prs, org="o")
-    assert "a" * 70 + r"\[x\]" in report
-    assert "](https://evil.example" not in report
+    assert "a" * 76 + r"\[..." in report
+    assert "evil.example" not in report
 
 
 def test_format_open_prs_report_neutralizes_bare_url_in_title() -> None:
