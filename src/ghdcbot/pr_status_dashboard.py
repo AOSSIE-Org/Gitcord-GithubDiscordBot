@@ -581,10 +581,11 @@ class PRSelectDropdown(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         try:
-            idx = int(self.values[0])
-            if not 0 <= idx < len(self.pr_view.statuses):
+            raw = self.values[0]
+            repo, sep, num_str = raw.rpartition(":")
+            if not sep:
                 return
-            matched = self.pr_view.statuses[idx]   
+            selected_num = int(num_str)
         except (ValueError, IndexError):
             return
 
@@ -745,7 +746,7 @@ class PRStatusView(discord.ui.View):
             options = [
                 discord.SelectOption(
                     label=f"#{s.number}: {truncate_text(sanitize_discord_title(s.title), 40)}",
-                    value=str(self.statuses.index(s)),
+                    value=f"{s.repo}:{s.number}",
                     description=truncate_text(
                         f"{s.repo} · {REVIEW_LABEL.get(s.review_state, s.review_state)}",
                         50,
