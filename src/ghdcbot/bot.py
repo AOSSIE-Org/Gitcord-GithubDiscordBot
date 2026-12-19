@@ -917,7 +917,7 @@ def run_bot(config_path: str) -> None:
             service=service,
             storage=storage,
             discord_user_id=discord_user_id,
-            github_user=github_username,
+            github_user=claim.github_user,
             profile_settings_url=profile_settings_url,
         )
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
