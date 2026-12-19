@@ -514,9 +514,11 @@ class TestBlueskyProfileValidator:
         """Should accept valid ATProto DID handles directly and via bsky.app URL"""
         validator = BlueskyProfileValidator()
         did = "did:plc:z72i7hdynmk6r22z27h6tvur"
+        long_did = f"did:web:{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 30}.com"
 
         assert validator.validate(did)["normalized"] == did
         assert validator.validate(f"https://bsky.app/profile/{did}")["normalized"] == did
+        assert validator.validate(long_did)["normalized"] == long_did
 
     @pytest.mark.parametrize(
         "bad_input",
@@ -527,6 +529,9 @@ class TestBlueskyProfileValidator:
             "javascript:alert(1)//bsky.app/profile/user.bsky.social",
             "ftp://bsky.app/profile/user.bsky.social",
             "https://bsky.app/profile/user.bsky.social/post/3k2",
+            "https://bsky.app//profile/user.bsky.social",
+            "https://bsky.app/profile/user.bsky.social;extra",
+            "bsky.app/pro\nfile/user.bsky.social",
             "https://bsky.app/profile/",
             "https://bsky.app:99999/profile/user.bsky.social",
             "[click](https://evil.com)",
@@ -534,6 +539,10 @@ class TestBlueskyProfileValidator:
             "user name.bsky.social",
             "singleword",
             "-bad.bsky.social",
+            "alice.example-",
+            "did:web:example.com:",
+            "did:web:example.com%",
+            f"did:plc:{'a' * 2045}",
         ],
     )
     def test_reject_spoofed_malformed_or_markdown_bluesky_inputs(self, bad_input):
@@ -587,12 +596,18 @@ class TestMastodonProfileValidator:
             "https://attacker@mastodon.social/@alice",
             "https://mastodon.social/@alice/123456",
             "https://mastodon.social/users/@alice",
+            "https://mastodon.social//@alice",
+            "https://mastodon.social/@alice;extra",
+            "https://mastodon.social/@al\tice",
             "https://mastodon.social/@",
+            "https://mastodon.social:8443/@alice",
             "https://mastodon.social:99999/@alice",
             "https://localhost/@alice",
+            "https://foo.example-/@alice",
             "javascript://mastodon.social/@alice",
             "ftp://mastodon.social/@alice",
             "@[click](https://evil.com)@evil.com",
+            "@alice@foo.example-",
             "@alice@",
             "@@mastodon.social",
             "@a@b@c",

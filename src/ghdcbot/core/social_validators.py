@@ -16,17 +16,23 @@ from ghdcbot.core.social_models import (
     parse_linkedin_profile_url,
 )
 
-# Public DNS domain (at least two labels, valid TLD, no userinfo/path/Markdown chars).
+# Public DNS domain (>=2 labels, >=2-char TLD ending alnum, no userinfo/path/Markdown chars).
 _DOMAIN_NAME_RE = re.compile(
-    r"^(?=.{3,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{1,62}$"
+    r"^(?=.{3,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]$"
 )
 _SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:(?!\d)")
-_BLUESKY_DID_RE = re.compile(r"^did:[a-z]{1,32}:[A-Za-z0-9._:%-]{1,200}$")
+_BLUESKY_DID_RE = re.compile(
+    r"^(?=.{1,2048}$)did:[a-z]+:[A-Za-z0-9._:%-]*[A-Za-z0-9._-]$"
+)
 _MASTODON_USERNAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_])?$")
 
 
 def _parse_http_url(url: str, *, label: str) -> ParseResult:
-    """Parse a profile URL and enforce http(s), no userinfo, and a valid port."""
+    """Parse a profile URL and enforce http(s), valid port, and no control/userinfo/params."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"{label} profile URL contains control characters")
+
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -37,6 +43,9 @@ def _parse_http_url(url: str, *, label: str) -> ParseResult:
 
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{label} profile URL must not include userinfo")
+
+    if parsed.params:
+        raise ValueError(f"{label} profile URL must not include path parameters")
 
     try:
         _ = parsed.port
@@ -204,10 +213,13 @@ class BlueskyProfileValidator(PlatformValidator):
             if host != "bsky.app":
                 raise ValueError("Only Bluesky profile URLs on bsky.app are supported")
 
-            path_parts = [part for part in parsed.path.split("/") if part]
-            if len(path_parts) != 2 or path_parts[0].lower() != "profile":
+            normalized_path = parsed.path[:-1] if parsed.path.endswith("/") else parsed.path
+            if not normalized_path.lower().startswith("/profile/"):
                 raise ValueError("Only Bluesky profile URLs (bsky.app/profile/...) are supported")
-            return path_parts[1]
+            handle_part = normalized_path[len("/profile/") :]
+            if not handle_part or "/" in handle_part:
+                raise ValueError("Only Bluesky profile URLs (bsky.app/profile/...) are supported")
+            return handle_part
 
         return value
 
@@ -248,14 +260,16 @@ class MastodonProfileValidator(PlatformValidator):
 
         if "://" in value or _SCHEME_PREFIX_RE.match(value):
             parsed = _parse_http_url(value, label="Mastodon")
+            if parsed.port is not None:
+                raise ValueError("Mastodon profile URL must not include a port")
             instance = (parsed.hostname or "").lower()
             if not _DOMAIN_NAME_RE.fullmatch(instance):
                 raise ValueError("Invalid Mastodon instance domain")
 
-            path_parts = [part for part in parsed.path.split("/") if part]
-            if len(path_parts) != 1 or not path_parts[0].startswith("@"):
+            normalized_path = parsed.path[:-1] if parsed.path.endswith("/") else parsed.path
+            if not normalized_path.startswith("/@") or "/" in normalized_path[2:]:
                 raise ValueError("Invalid Mastodon URL format")
-            username = path_parts[0][1:]
+            username = normalized_path[2:]
         else:
             if not value.startswith("@"):
                 raise ValueError("Mastodon handle should be @username@instance")
