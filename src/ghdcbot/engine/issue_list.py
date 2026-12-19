@@ -100,6 +100,7 @@ def format_single_issue_entry(
 
     # Labels
     raw_labels = issue.get("labels") or []
+    # Filter out labels with a missing/empty name before str() turns None into "None".
     label_names = [
         _sanitize_discord_title(str(lbl.get("name")).replace("`", "'"), max_len=None)
         for lbl in raw_labels
