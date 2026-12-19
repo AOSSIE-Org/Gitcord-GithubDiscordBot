@@ -534,6 +534,7 @@ All persisted data now stays local in `data_dir`: SQLite (`state.db`, applicatio
 - `/summary` - Contribution metrics (self or another verified contributor)
 - `/open-prs` - List a contributor's open PRs
 - `/pr` - List a contributor's recent PRs grouped by closed / merged / open (`count` N, optional `skip` M)
+- `/reviews` - List open PRs awaiting review (self-lookup for verified users; optional `contributor`, `repo`, `page`; viewing another member's queue is gated via `discord.command_permissions.reviews`, falling back to `assignments.issue_assignees` when omitted)
 - `/unlink` - Remove verified link (cooldown applies)
 
 ### 4.2 Notifications (Verified-Only)
