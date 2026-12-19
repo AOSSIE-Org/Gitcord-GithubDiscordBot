@@ -673,3 +673,52 @@ async def test_batched_loading_marks_partial_until_complete() -> None:
     assert "All (27)" in labels
     assert "Blocked (1)" in labels
     assert "Draft (1)" in labels
+
+
+@pytest.mark.asyncio
+async def test_parent_timeout_while_detail_view_open_and_back_restores_live_view() -> None:
+    """Timeout on background dashboard must not clobber PRDetailView; Back restores a live view."""
+    statuses = [
+        _make_health(repo="repo-a", number=10, ci_status="failing"),
+        _make_health(repo="repo-a", number=20, review_state="approved"),
+    ]
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    view = PRStatusView(None, cfg, MagicMock())
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    view.message = msg
+    view.statuses = statuses
+    view.total = 2
+    view.active_filter = "blocked"
+    view._build_components()
+
+    # Open PRDetailView from dropdown -> parent no longer owns the message.
+    dropdown = next(c for c in view.children if isinstance(c, PRSelectDropdown))
+    dropdown._values = ["repo-a:10"]
+    open_interaction = MagicMock()
+    open_interaction.response.edit_message = AsyncMock()
+    await dropdown.callback(open_interaction)
+    detail_view = open_interaction.response.edit_message.call_args.kwargs["view"]
+    assert isinstance(detail_view, PRDetailView)
+    assert view._owns_message is False
+
+    # Parent dashboard expires while detail view is active -> must not edit message.
+    view.stop()
+    await view.on_timeout()
+    msg.edit.assert_not_awaited()
+
+    # Clicking Back restores a fresh live PRStatusView with preserved state.
+    back_interaction = MagicMock()
+    back_interaction.response.edit_message = AsyncMock()
+    await detail_view._on_back(back_interaction)
+
+    restored_view = back_interaction.response.edit_message.call_args.kwargs["view"]
+    assert isinstance(restored_view, PRStatusView)
+    assert restored_view is not view
+    assert restored_view.is_finished() is False
+    assert restored_view._owns_message is True
+    assert restored_view.active_filter == "blocked"
+    assert restored_view.statuses == statuses
+    buttons = [c for c in restored_view.children if isinstance(c, discord.ui.Button)]
+    assert any("All (2)" in (b.label or "") and not b.disabled for b in buttons)

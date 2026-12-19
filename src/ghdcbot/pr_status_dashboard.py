@@ -552,11 +552,15 @@ class PRDetailView(discord.ui.View):
         await self._on_back(interaction)
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
-        self.parent_view._build_components()
-        embeds, messages = self.parent_view._render_dashboard_payload()
+        target = self.parent_view
+        if target.is_finished():
+            target = target._clone_live()
+        target._owns_message = True
+        target._build_components()
+        embeds, messages = target._render_dashboard_payload()
         await _edit_interaction_with_fallback(
             interaction,
-            view=self.parent_view,
+            view=target,
             embeds=embeds,
             fallback_messages=messages,
         )
@@ -577,11 +581,10 @@ class PRSelectDropdown(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         try:
-            raw = self.values[0]
-            repo, sep, num_str = raw.rpartition(":")
-            if not sep:
+            idx = int(self.values[0])
+            if not 0 <= idx < len(self.pr_view.statuses):
                 return
-            selected_num = int(num_str)
+            matched = self.pr_view.statuses[idx]   
         except (ValueError, IndexError):
             return
 
@@ -599,6 +602,7 @@ class PRSelectDropdown(discord.ui.Select):
         embed = build_single_pr_embed(matched, org)
         detail_content = format_single_pr_status(matched, org)
         detail_view = PRDetailView(matched, self.pr_view)
+        self.pr_view._owns_message = False
         await _edit_interaction_with_fallback(
             interaction,
             view=detail_view,
@@ -636,6 +640,7 @@ class PRStatusView(discord.ui.View):
         self._is_loading_more = False
         self._load_generation = 0
         self._load_task: asyncio.Task[None] | None = None
+        self._owns_message = True
         self.message: discord.Message | None = None
         self._claim_fetch = claim_fetch or _default_claim_fetch
         self._release_fetch = release_fetch or _default_release_fetch
@@ -740,7 +745,7 @@ class PRStatusView(discord.ui.View):
             options = [
                 discord.SelectOption(
                     label=f"#{s.number}: {truncate_text(sanitize_discord_title(s.title), 40)}",
-                    value=f"{s.repo}:{s.number}",
+                    value=str(self.statuses.index(s)),
                     description=truncate_text(
                         f"{s.repo} · {REVIEW_LABEL.get(s.review_state, s.review_state)}",
                         50,
@@ -1045,9 +1050,33 @@ class PRStatusView(discord.ui.View):
                 if self._load_task is asyncio.current_task():
                     self._load_task = None
 
+    def _clone_live(self) -> PRStatusView:
+        """Return a fresh, non-expired copy preserving current dashboard state."""
+        cloned = PRStatusView(
+            self.repo,
+            self.config,
+            self.github_adapter,
+            timeout=self.timeout if self.timeout is not None else 300.0,
+            claim_fetch=self._claim_fetch,
+            release_fetch=self._release_fetch,
+            modal_factory=self._modal_factory,
+        )
+        cloned.skip = self.skip
+        cloned.total = self.total
+        cloned.statuses = list(self.statuses)
+        cloned.active_filter = self.active_filter
+        cloned.display_skip = self.display_skip
+        cloned._display_history = list(self._display_history)
+        cloned._fallback_continuations = list(self._fallback_continuations)
+        cloned._loaded_count = self._loaded_count
+        cloned._is_loading_more = False
+        cloned.message = self.message
+        cloned._owns_message = True
+        return cloned
+
     async def _refresh_rendered_message(self, interaction: discord.Interaction) -> None:
         """Best-effort edit of the dashboard message after a background batch completes."""
-        if self.message is None:
+        if not self._owns_message or self.message is None:
             return
         edit_fn = getattr(self.message, "edit", None)
         if not callable(edit_fn):
@@ -1183,7 +1212,7 @@ class PRStatusView(discord.ui.View):
         for item in self.children:
             if hasattr(item, "disabled"):
                 item.disabled = True
-        if self.message is None:
+        if not self._owns_message or self.message is None:
             return
         try:
             await self.message.edit(view=self)
