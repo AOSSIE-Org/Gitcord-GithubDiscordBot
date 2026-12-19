@@ -32,6 +32,29 @@ _GRAPHQL_MAX_REVIEW_THREADS_PAGES = 10
 _GRAPHQL_MAX_THREAD_COMMENTS_PAGES = 5
 
 
+def _extract_graphql_connection(payload: object, *path: str) -> dict | None:
+    """Return a GraphQL connection dict when errors are absent and nodes is a list."""
+    if not isinstance(payload, dict) or payload.get("errors"):
+        return None
+    node: object = payload.get("data")
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    if not isinstance(node, dict) or not isinstance(node.get("nodes"), list):
+        return None
+    return node
+
+
+def _extract_graphql_comment_authors(nodes: list) -> list[str]:
+    """Normalize non-null comment author logins from GraphQL comment nodes."""
+    return [
+        ((comment.get("author") or {}).get("login") or "").strip().lower()
+        for comment in nodes
+        if isinstance(comment, dict) and comment.get("author")
+    ]
+
+
 def _github_retry_sleep_seconds(failed_attempt: int) -> float:
     """Backoff before the next attempt after failed_attempt (1-indexed)."""
     if 1 <= failed_attempt <= len(_GITHUB_RETRY_BACKOFF_SECONDS):
@@ -1196,9 +1219,12 @@ class GitHubRestAdapter:
                     return None
 
                 data = response.json()
-                if not isinstance(data, dict) or "data" not in data or not data["data"]:
+                review_threads_data = _extract_graphql_connection(
+                    data, "repository", "pullRequest", "reviewThreads"
+                )
+                if review_threads_data is None:
                     self._logger.debug(
-                        "GraphQL reviewThreads response missing data",
+                        "GraphQL reviewThreads response unusable",
                         extra={
                             "owner": owner,
                             "repo": repo,
@@ -1208,24 +1234,35 @@ class GitHubRestAdapter:
                     )
                     return None
 
-                repo_data = data["data"].get("repository") or {}
-                pr_data = repo_data.get("pullRequest") or {}
-                review_threads_data = pr_data.get("reviewThreads") or {}
-                raw_threads = review_threads_data.get("nodes") or []
+                raw_threads = review_threads_data["nodes"]
 
                 for t in raw_threads:
                     if not isinstance(t, dict):
-                        continue
-                    comments_data = t.get("comments") or {}
-                    c_nodes = comments_data.get("nodes") or []
-                    authors = [
-                        ((c.get("author") or {}).get("login") or "").strip().lower()
-                        for c in c_nodes
-                        if isinstance(c, dict) and c.get("author")
-                    ]
+                        self._logger.debug(
+                            "GraphQL reviewThreads returned non-dict thread node",
+                            extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+                        )
+                        return None
+                    comments_data = t.get("comments")
+                    if not isinstance(comments_data, dict) or not isinstance(
+                        comments_data.get("nodes"), list
+                    ):
+                        self._logger.debug(
+                            "GraphQL reviewThreads thread missing comments nodes",
+                            extra={
+                                "owner": owner,
+                                "repo": repo,
+                                "pr_number": pr_number,
+                                "thread_id": t.get("id"),
+                            },
+                        )
+                        return None
+                    authors = _extract_graphql_comment_authors(comments_data["nodes"])
 
                     thread_id = t.get("id")
-                    comments_page_info = comments_data.get("pageInfo") or {}
+                    comments_page_info = comments_data.get("pageInfo")
+                    if not isinstance(comments_page_info, dict):
+                        comments_page_info = {}
                     has_next_comments = bool(comments_page_info.get("hasNextPage"))
                     comments_cursor = comments_page_info.get("endCursor")
                     comments_pages = 1
@@ -1249,19 +1286,43 @@ class GitHubRestAdapter:
                             timeout=15.0,
                         )
                         if comm_resp.status_code != 200:
+                            self._logger.debug(
+                                "GraphQL thread comments request failed with non-200 status",
+                                extra={
+                                    "owner": owner,
+                                    "repo": repo,
+                                    "pr_number": pr_number,
+                                    "thread_id": thread_id,
+                                    "status_code": comm_resp.status_code,
+                                },
+                            )
                             return None
                         comm_data = comm_resp.json()
-                        if not isinstance(comm_data, dict) or "data" not in comm_data or not comm_data["data"]:
+                        more_comments_data = _extract_graphql_connection(
+                            comm_data, "node", "comments"
+                        )
+                        if more_comments_data is None:
+                            self._logger.debug(
+                                "GraphQL thread comments response unusable",
+                                extra={
+                                    "owner": owner,
+                                    "repo": repo,
+                                    "pr_number": pr_number,
+                                    "thread_id": thread_id,
+                                    "errors": (
+                                        comm_data.get("errors")
+                                        if isinstance(comm_data, dict)
+                                        else None
+                                    ),
+                                },
+                            )
                             return None
-                        node_data = comm_data["data"].get("node") or {}
-                        more_comments_data = node_data.get("comments") or {}
-                        more_nodes = more_comments_data.get("nodes") or []
-                        for c in more_nodes:
-                            if isinstance(c, dict) and c.get("author"):
-                                authors.append(
-                                    ((c.get("author") or {}).get("login") or "").strip().lower()
-                                )
-                        more_page_info = more_comments_data.get("pageInfo") or {}
+                        authors.extend(
+                            _extract_graphql_comment_authors(more_comments_data["nodes"])
+                        )
+                        more_page_info = more_comments_data.get("pageInfo")
+                        if not isinstance(more_page_info, dict):
+                            more_page_info = {}
                         has_next_comments = bool(more_page_info.get("hasNextPage"))
                         next_comm_cursor = more_page_info.get("endCursor")
                         if not next_comm_cursor or next_comm_cursor == comments_cursor:
@@ -1276,7 +1337,9 @@ class GitHubRestAdapter:
                         }
                     )
 
-                page_info = review_threads_data.get("pageInfo") or {}
+                page_info = review_threads_data.get("pageInfo")
+                if not isinstance(page_info, dict):
+                    page_info = {}
                 has_next_threads = bool(page_info.get("hasNextPage"))
                 next_threads_cursor = page_info.get("endCursor")
                 if not next_threads_cursor or next_threads_cursor == threads_cursor:
