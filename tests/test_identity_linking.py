@@ -128,6 +128,24 @@ def test_mark_identity_verified_rejects_github_user_verified_by_another(tmp_path
         storage.mark_identity_verified("attacker", "shubham5080")
 
 
+def test_mark_identity_verified_rejects_second_github_user_for_same_discord_user(tmp_path: Path) -> None:
+    """Two pending claims by one Discord user must not both become verified."""
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+
+    svc.create_claim("d1", "alice")
+    svc.create_claim("d1", "alice-alt")
+    svc.verify_claim("d1", "alice")
+
+    with pytest.raises(ValueError, match="already verified for another GitHub user"):
+        svc.verify_claim("d1", "alice-alt")
+
+    assert storage.list_verified_identity_mappings() == [
+        IdentityMapping(github_user="alice", discord_user_id="d1")
+    ]
+
+
 def test_create_claim_rejects_already_verified_same_pair(tmp_path: Path) -> None:
     """Verified (discord_user_id, github_user) must not be overwritten by create_claim."""
     storage = SqliteStorage(data_dir=str(tmp_path))
