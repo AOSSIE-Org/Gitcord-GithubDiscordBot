@@ -495,6 +495,54 @@ class TestBlueskyProfileValidator:
         with pytest.raises(ValueError):
             validator.validate("")
 
+    def test_validate_url_normalization(self):
+        """Should accept http(s), www, bare bsky.app URLs and strip trailing slash/query/fragment"""
+        validator = BlueskyProfileValidator()
+
+        for raw in (
+            "https://bsky.app/profile/user.bsky.social/",
+            "http://www.bsky.app/profile/user.bsky.social?ref=1#bio",
+            "bsky.app/profile/user.bsky.social",
+            "alice.example.com",
+        ):
+            result = validator.validate(raw)
+            expected = "alice.example.com" if raw == "alice.example.com" else "user.bsky.social"
+            assert result["normalized"] == expected
+            assert result["display"] == f"https://bsky.app/profile/{expected}"
+
+    def test_validate_did_handle(self):
+        """Should accept valid ATProto DID handles directly and via bsky.app URL"""
+        validator = BlueskyProfileValidator()
+        did = "did:plc:z72i7hdynmk6r22z27h6tvur"
+
+        assert validator.validate(did)["normalized"] == did
+        assert validator.validate(f"https://bsky.app/profile/{did}")["normalized"] == did
+
+    @pytest.mark.parametrize(
+        "bad_input",
+        [
+            "https://evil.com/bsky.app/profile/user.bsky.social",
+            "https://bsky.app.evil.com/profile/user.bsky.social",
+            "https://bsky.app@evil.com/profile/user.bsky.social",
+            "javascript:alert(1)//bsky.app/profile/user.bsky.social",
+            "ftp://bsky.app/profile/user.bsky.social",
+            "https://bsky.app/profile/user.bsky.social/post/3k2",
+            "https://bsky.app/profile/",
+            "https://bsky.app:99999/profile/user.bsky.social",
+            "[click](https://evil.com)",
+            "<https://evil.com>",
+            "user name.bsky.social",
+            "singleword",
+            "-bad.bsky.social",
+        ],
+    )
+    def test_reject_spoofed_malformed_or_markdown_bluesky_inputs(self, bad_input):
+        """Should reject spoofed hosts, non-http schemes, post URLs, and Markdown payloads."""
+        validator = BlueskyProfileValidator()
+
+        with pytest.raises(ValueError):
+            validator.validate(bad_input)
+
 
 class TestMastodonProfileValidator:
     """Tests for Mastodon profile validator"""
@@ -521,6 +569,42 @@ class TestMastodonProfileValidator:
         
         with pytest.raises(ValueError):
             validator.validate("just_username")
+
+    def test_validate_mastodon_url_and_instance_normalization(self):
+        """Should normalize instance casing and strip trailing slash, query, and fragment."""
+        validator = MastodonProfileValidator()
+
+        url_res = validator.validate("https://Mastodon.Social/@Alice_1/?ref=1#bio")
+        assert url_res["normalized"] == "Alice_1@mastodon.social"
+        assert url_res["display"] == "Mastodon: Alice_1@mastodon.social"
+
+        handle_res = validator.validate("@Alice_1@FOSSTODON.ORG")
+        assert handle_res["normalized"] == "Alice_1@fosstodon.org"
+
+    @pytest.mark.parametrize(
+        "bad_input",
+        [
+            "https://attacker@mastodon.social/@alice",
+            "https://mastodon.social/@alice/123456",
+            "https://mastodon.social/users/@alice",
+            "https://mastodon.social/@",
+            "https://mastodon.social:99999/@alice",
+            "https://localhost/@alice",
+            "javascript://mastodon.social/@alice",
+            "ftp://mastodon.social/@alice",
+            "@[click](https://evil.com)@evil.com",
+            "@alice@",
+            "@@mastodon.social",
+            "@a@b@c",
+            "@alice@mastodon.social/extra",
+        ],
+    )
+    def test_reject_spoofed_malformed_or_markdown_mastodon_inputs(self, bad_input):
+        """Should reject userinfo phishing, status/nested paths, bad schemes, and Markdown."""
+        validator = MastodonProfileValidator()
+
+        with pytest.raises(ValueError):
+            validator.validate(bad_input)
 
 
 class TestGetValidator:

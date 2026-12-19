@@ -6,14 +6,44 @@ Validators for different social media platforms with normalization
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 from ghdcbot.core.social_models import (
     LinkedInProfile,
     XProfile,
     parse_linkedin_profile_url,
 )
+
+# Public DNS domain (at least two labels, valid TLD, no userinfo/path/Markdown chars).
+_DOMAIN_NAME_RE = re.compile(
+    r"^(?=.{3,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z][A-Za-z0-9-]{1,62}$"
+)
+_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:(?!\d)")
+_BLUESKY_DID_RE = re.compile(r"^did:[a-z]{1,32}:[A-Za-z0-9._:%-]{1,200}$")
+_MASTODON_USERNAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_])?$")
+
+
+def _parse_http_url(url: str, *, label: str) -> ParseResult:
+    """Parse a profile URL and enforce http(s), no userinfo, and a valid port."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        raise ValueError(f"{label} profile URL is malformed") from None
+
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        raise ValueError(f"{label} profile URL must use http or https scheme")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{label} profile URL must not include userinfo")
+
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(f"{label} profile URL has an invalid port") from None
+
+    return parsed
 
 
 class PlatformValidator(ABC):
@@ -149,31 +179,53 @@ class LinkedInProfileValidator(PlatformValidator):
 
 
 class BlueskyProfileValidator(PlatformValidator):
-    """Validator for Bluesky profiles"""
-    
+    """Validator for Bluesky profiles."""
+
+    @staticmethod
+    def _extract_handle(input_value: str) -> str:
+        """Extract and validate a Bluesky handle or DID from handle or bsky.app URL input."""
+        value = input_value.strip().removeprefix("@")
+        if not value:
+            raise ValueError("Bluesky handle cannot be empty")
+
+        lowered = value.lower()
+        if lowered.startswith("did:"):
+            return value
+
+        url_candidate = value
+        if "://" not in url_candidate and lowered.startswith(
+            ("bsky.app/", "www.bsky.app/", "bsky.app:", "www.bsky.app:")
+        ):
+            url_candidate = f"https://{url_candidate}"
+
+        if "://" in url_candidate or _SCHEME_PREFIX_RE.match(url_candidate):
+            parsed = _parse_http_url(url_candidate, label="Bluesky")
+            host = (parsed.hostname or "").lower().removeprefix("www.")
+            if host != "bsky.app":
+                raise ValueError("Only Bluesky profile URLs on bsky.app are supported")
+
+            path_parts = [part for part in parsed.path.split("/") if part]
+            if len(path_parts) != 2 or path_parts[0].lower() != "profile":
+                raise ValueError("Only Bluesky profile URLs (bsky.app/profile/...) are supported")
+            return path_parts[1]
+
+        return value
+
     def validate(self, input_value: str) -> dict:
         """
         Accept:
-        - https://bsky.app/profile/handle
-        - handle
+        - https://bsky.app/profile/handle (or www.bsky.app / bare domain)
+        - handle (ATProto domain handle or DID)
         - @handle
         """
-        value = input_value.strip()
-        
-        # Remove @mention prefix
-        if value.startswith("@"):
-            value = value[1:]
-        
-        # Extract handle from URL
-        if "bsky.app/profile/" in value:
-            handle = value.split("bsky.app/profile/")[1].split("?")[0]
-        else:
-            handle = value
-        
-        # Basic validation
-        if not handle or len(handle) < 1:
-            raise ValueError("Bluesky handle cannot be empty")
-        
+        handle = self._extract_handle(input_value)
+
+        if handle.lower().startswith("did:"):
+            if not _BLUESKY_DID_RE.fullmatch(handle):
+                raise ValueError("Invalid Bluesky DID format")
+        elif not _DOMAIN_NAME_RE.fullmatch(handle):
+            raise ValueError("Invalid Bluesky handle format")
+
         return {
             "normalized": handle,
             "display": f"https://bsky.app/profile/{handle}",
@@ -182,8 +234,8 @@ class BlueskyProfileValidator(PlatformValidator):
 
 
 class MastodonProfileValidator(PlatformValidator):
-    """Validator for Mastodon profiles"""
-    
+    """Validator for Mastodon profiles."""
+
     def validate(self, input_value: str) -> dict:
         """
         Accept:
@@ -191,26 +243,34 @@ class MastodonProfileValidator(PlatformValidator):
         - @username@instance.social
         """
         value = input_value.strip()
-        
-        # URL format
-        if value.startswith("https://") or value.startswith("http://"):
-            # Extract username from URL
-            if "/@" in value:
-                parts = value.split("/@")
-                instance = parts[0].replace("https://", "").replace("http://", "")
-                username = parts[1].split("?")[0]
-                handle = f"{username}@{instance}"
-            else:
+        if not value:
+            raise ValueError("Mastodon handle cannot be empty")
+
+        if "://" in value or _SCHEME_PREFIX_RE.match(value):
+            parsed = _parse_http_url(value, label="Mastodon")
+            instance = (parsed.hostname or "").lower()
+            if not _DOMAIN_NAME_RE.fullmatch(instance):
+                raise ValueError("Invalid Mastodon instance domain")
+
+            path_parts = [part for part in parsed.path.split("/") if part]
+            if len(path_parts) != 1 or not path_parts[0].startswith("@"):
                 raise ValueError("Invalid Mastodon URL format")
+            username = path_parts[0][1:]
         else:
-            # Already in @username@instance format
             if not value.startswith("@"):
                 raise ValueError("Mastodon handle should be @username@instance")
-            handle = value[1:]  # Remove leading @
-        
-        if not handle or "@" not in handle:
-            raise ValueError("Mastodon handle must be in @username@instance format")
-        
+            parts = value[1:].split("@")
+            if len(parts) != 2:
+                raise ValueError("Mastodon handle must be in @username@instance format")
+            username, instance_raw = parts
+            instance = instance_raw.lower()
+            if not _DOMAIN_NAME_RE.fullmatch(instance):
+                raise ValueError("Invalid Mastodon instance domain")
+
+        if not _MASTODON_USERNAME_RE.fullmatch(username) or ".." in username:
+            raise ValueError("Invalid Mastodon username")
+
+        handle = f"{username}@{instance}"
         return {
             "normalized": handle,
             "display": f"Mastodon: {handle}",
