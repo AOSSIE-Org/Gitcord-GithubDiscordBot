@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
+
+from ghdcbot.engine.notifications import _sanitize_discord_title
 
 # Discord embeds enforce a hard aggregate maximum of 6000 characters across all text fields.
 # We reserve 200 characters for safety and Discord-internal formatting overhead.
@@ -75,6 +78,7 @@ def build_review_queue_embed(
     max_items: int = 15,
     page: int = 1,
     incomplete: bool = False,
+    api_base: str | None = None,
 ) -> dict[str, Any]:
     """Build a rich Discord embed dictionary for pending review requests.
 
@@ -155,6 +159,8 @@ def build_review_queue_embed(
     title = f"📋 Pending Review Requests ({total})"
     base_overhead = len(title) + len(description)
 
+    web_origin = _derive_github_web_origin(api_base)
+
     # Budget-aware partitioning: group items into pages such that every item appears
     # on exactly one page and no page exceeds the character budget or max_items cap.
     pages = _partition_into_pages(
@@ -163,6 +169,7 @@ def build_review_queue_embed(
         base_overhead=base_overhead,
         max_items=max_items,
         budget=EMBED_SAFE_BUDGET,
+        web_origin=web_origin,
     )
 
     total_pages = max(1, len(pages))
@@ -190,14 +197,75 @@ def build_review_queue_embed(
     }
 
 
-def _format_item_field(pr: dict, emoji: str, wait_str: str, org: str) -> tuple[str, str]:
+def _derive_github_web_origin(api_base: str | None) -> str:
+    """Derive the GitHub web origin from an API base URL."""
+    if not isinstance(api_base, str) or not api_base.strip():
+        return "https://github.com"
+    parsed = urlparse(api_base.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return "https://github.com"
+    if (parsed.hostname or "").lower() == "api.github.com":
+        return "https://github.com"
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _safe_pr_url(
+    raw_url: Any,
+    *,
+    org: str,
+    repo: Any,
+    number: Any,
+    web_origin: str = "https://github.com",
+) -> str:
+    """Validate that a PR html_url matches the configured GitHub web origin and PR path."""
+    fallback = f"{web_origin.rstrip('/')}/{org}/{repo}/pull/{number}"
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return fallback
+    parsed = urlparse(raw_url.strip())
+    expected = urlparse(web_origin)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.scheme != expected.scheme
+        or parsed.netloc.lower() != expected.netloc.lower()
+        or parsed.query
+        or parsed.fragment
+    ):
+        return fallback
+    parts = [seg for seg in parsed.path.split("/") if seg]
+    if (
+        len(parts) != 4
+        or parts[0].lower() != str(org).lower()
+        or parts[1].lower() != str(repo).lower()
+        or parts[2] != "pull"
+        or parts[3] != str(number)
+    ):
+        return fallback
+    return f"{expected.scheme}://{expected.netloc}/{parts[0]}/{parts[1]}/pull/{parts[3]}"
+
+
+def _format_item_field(
+    pr: dict,
+    emoji: str,
+    wait_str: str,
+    org: str,
+    *,
+    web_origin: str = "https://github.com",
+) -> tuple[str, str]:
     repo = pr.get("repo", "?")
     number = pr.get("number", "?")
-    title_text = (pr.get("title") or "No title").strip()
+    raw_title = " ".join((pr.get("title") or "No title").split())
+    title_text = _sanitize_discord_title(raw_title)
     if len(title_text) > 65:
-        title_text = f"{title_text[:62]}..."
+        prefix = title_text[:62].rstrip("\\")
+        title_text = f"{prefix}..."
     author = pr.get("author", "unknown")
-    url = pr.get("html_url") or f"https://github.com/{org}/{repo}/pull/{number}"
+    url = _safe_pr_url(
+        pr.get("html_url"),
+        org=org,
+        repo=repo,
+        number=number,
+        web_origin=web_origin,
+    )
     files_url = f"{url}/files"
     draft_badge = " `[Draft]`" if pr.get("draft") else ""
 
@@ -221,6 +289,7 @@ def _partition_into_pages(
     base_overhead: int,
     max_items: int = 15,
     budget: int = EMBED_SAFE_BUDGET,
+    web_origin: str = "https://github.com",
 ) -> list[list[dict[str, Any]]]:
     """Partition items into pages accounting for item count cap and character budget.
 
@@ -237,7 +306,9 @@ def _partition_into_pages(
     current_page_chars = 0
 
     for pr, _tier, emoji, wait_str in classified:
-        field_name, field_value = _format_item_field(pr, emoji, wait_str, org)
+        field_name, field_value = _format_item_field(
+            pr, emoji, wait_str, org, web_origin=web_origin
+        )
         field_chars = len(field_name) + len(field_value)
 
         if current_page_fields and (

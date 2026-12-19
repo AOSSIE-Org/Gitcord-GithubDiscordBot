@@ -373,3 +373,66 @@ def test_build_review_queue_embed_incomplete_results() -> None:
     )
     assert "Search limit reached; results may be partial" in embed_partial["description"]
     assert "⚠️ Partial results" in embed_partial["footer"]["text"]
+
+
+def test_build_review_queue_embed_sanitizes_untrusted_html_url() -> None:
+    now = datetime(2026, 6, 10, 12, 0, 0, tzinfo=UTC)
+    reviews = [
+        {
+            "repo": "Gitcord",
+            "number": 10,
+            "title": "Spoofed host",
+            "author": "bob",
+            "created_at": (now - timedelta(hours=1)).isoformat(),
+            "html_url": "https://evil.example.com/AOSSIE-Org/Gitcord/pull/10",
+        },
+        {
+            "repo": "Gitcord",
+            "number": 11,
+            "title": "Wrong path",
+            "author": "bob",
+            "created_at": (now - timedelta(hours=2)).isoformat(),
+            "html_url": "https://github.com/Other-Org/Gitcord/pull/11",
+        },
+        {
+            "repo": "Gitcord",
+            "number": 12,
+            "title": "Injected markdown/query",
+            "author": "bob",
+            "created_at": (now - timedelta(hours=3)).isoformat(),
+            "html_url": "https://github.com/AOSSIE-Org/Gitcord/pull/12?foo=bar)([x](https://evil.com",
+        },
+        {
+            "repo": "Gitcord",
+            "number": 13,
+            "title": "Valid GHE URL",
+            "author": "bob",
+            "created_at": (now - timedelta(hours=4)).isoformat(),
+            "html_url": "https://ghe.example.com/AOSSIE-Org/Gitcord/pull/13",
+        },
+    ]
+
+    embed_default = build_review_queue_embed(
+        reviews=reviews[:3],
+        github_user="alice",
+        target_mention="<@123>",
+        org="AOSSIE-Org",
+        now=now,
+    )
+    vals = [f["value"] for f in embed_default["fields"]]
+    assert "evil.com" not in vals[0]
+    assert "https://github.com/AOSSIE-Org/Gitcord/pull/12" in vals[0]
+    assert "Other-Org" not in vals[1]
+    assert "https://github.com/AOSSIE-Org/Gitcord/pull/11" in vals[1]
+    assert "evil.example.com" not in vals[2]
+    assert "https://github.com/AOSSIE-Org/Gitcord/pull/10" in vals[2]
+
+    embed_ghe = build_review_queue_embed(
+        reviews=[reviews[3]],
+        github_user="alice",
+        target_mention="<@123>",
+        org="AOSSIE-Org",
+        now=now,
+        api_base="https://ghe.example.com/api/v3",
+    )
+    assert "https://ghe.example.com/AOSSIE-Org/Gitcord/pull/13" in embed_ghe["fields"][0]["value"]
