@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import random
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -129,6 +130,7 @@ class GitHubRestAdapter:
         self._sync_incomplete_repos: set[str] = set()
         # True when the org repo listing was cut short, so some repos were never ingested.
         self._repo_listing_incomplete = False
+        self._pr_listing_incomplete = False
         self._ingesting_repo: str | None = None
         self._successful_issue_listing_repos: set[str] = set()
         self._failed_issue_listing_repos: set[str] = set()
@@ -160,6 +162,11 @@ class GitHubRestAdapter:
     def sync_repo_listing_incomplete(self) -> bool:
         """Whether the repo listing for the last sync could not be read in full."""
         return self._repo_listing_incomplete
+
+    @property
+    def pr_listing_incomplete(self) -> bool:
+        """Whether the last open PR listing could not be read in full."""
+        return bool(getattr(self, "_pr_listing_incomplete", False))
 
     def peek_repos_for_sync(self) -> int:
         self._ensure_sync_repos_cached()
@@ -257,9 +264,39 @@ class GitHubRestAdapter:
             if isinstance(r, dict) and r.get("name") and not r.get("archived")
         ]
 
+    def list_open_pull_requests_with_status(self) -> tuple[list[dict], bool, frozenset[str]]:
+        """List open PRs and return (prs, incomplete, incomplete_repos) using request-local state."""
+        lock = getattr(self, "_pr_listing_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._pr_listing_lock = lock
+        with lock:
+            incomplete = False
+            incomplete_repos: set[str] = set()
+            prev_repo_incomplete = self._repo_listing_incomplete
+            self._repo_listing_incomplete = False
+            try:
+                repos = list(self._list_repos())
+                if self._repo_listing_incomplete:
+                    incomplete = True
+                    incomplete_repos.add("*")
+            finally:
+                self._repo_listing_incomplete = prev_repo_incomplete
+            all_prs: list[dict] = []
+            for repo in repos:
+                repo_prs, repo_incomplete = self._list_repo_open_prs_with_status(repo)
+                all_prs.extend(repo_prs)
+                if repo_incomplete:
+                    incomplete = True
+                    repo_name = str(repo.get("name") or "").strip().lower()
+                    if repo_name:
+                        incomplete_repos.add(repo_name)
+            return all_prs, incomplete, frozenset(incomplete_repos)
+
     def list_open_pull_requests(self) -> Iterable[dict]:
-        for repo in self._list_repos():
-            yield from self._list_repo_open_prs(repo)
+        prs, incomplete, _ = self.list_open_pull_requests_with_status()
+        self._pr_listing_incomplete = incomplete
+        return prs
 
     def list_open_pull_requests_for_author(self, github_user: str) -> list[dict]:
         """List open PRs by one author via Search API (avoids scanning every repo).
@@ -2141,22 +2178,55 @@ class GitHubRestAdapter:
             if hasattr(self, "_failed_issue_listing_repos"):
                 self._failed_issue_listing_repos.add(repo_name)
 
-    def _list_repo_open_prs(self, repo: dict) -> Iterable[dict]:
+    def _list_repo_open_prs_with_status(self, repo: dict) -> tuple[list[dict], bool]:
         owner = repo["owner"]["login"]
         repo_name = repo["name"]
         params = {"state": "open", "per_page": 100}
-        for page in self._paginate(f"/repos/{owner}/{repo_name}/pulls", params=params):
-            for pr in page:
-                author = (pr.get("user") or {}).get("login") if pr.get("user") else None
-                yield {
-                    "repo": repo["name"],
-                    "number": pr["number"],
-                    "author": author,
-                    "title": pr.get("title"),
-                    "html_url": pr.get("html_url"),
-                    "created_at": pr.get("created_at"),
-                    "head_sha": (pr.get("head") or {}).get("sha"),
-                }
+        prs: list[dict] = []
+        incomplete = False
+        try:
+            for page in self._paginate(
+                f"/repos/{owner}/{repo_name}/pulls", params=params, raise_on_error=True
+            ):
+                for pr in page:
+                    author = (pr.get("user") or {}).get("login") if pr.get("user") else None
+                    requested_reviewers = [
+                        r["login"]
+                        for r in (pr.get("requested_reviewers") or [])
+                        if isinstance(r, dict) and isinstance(r.get("login"), str) and r["login"].strip()
+                    ]
+                    requested_teams = [
+                        t["slug"]
+                        for t in (pr.get("requested_teams") or [])
+                        if isinstance(t, dict) and isinstance(t.get("slug"), str) and t["slug"].strip()
+                    ]
+                    prs.append({
+                        "repo": repo["name"],
+                        "number": pr["number"],
+                        "author": author,
+                        "title": pr.get("title"),
+                        "html_url": pr.get("html_url"),
+                        "created_at": pr.get("created_at"),
+                        "head_sha": (pr.get("head") or {}).get("sha"),
+                        "draft": bool(pr.get("draft", False)),
+                        "requested_reviewers": requested_reviewers,
+                        "requested_teams": requested_teams,
+                        "has_requested_teams": bool(pr.get("requested_teams")),
+                    })
+        except Exception:
+            incomplete = True
+            self._logger.warning(
+                "Failed to list open pull requests for repository; workload snapshot incomplete",
+                extra={"repo": repo_name, "owner": owner},
+                exc_info=True,
+            )
+        return prs, incomplete
+
+    def _list_repo_open_prs(self, repo: dict) -> Iterable[dict]:
+        prs, incomplete = self._list_repo_open_prs_with_status(repo)
+        if incomplete:
+            self._pr_listing_incomplete = True
+        return prs
 
     def _paginate(
         self,
@@ -2185,7 +2255,14 @@ class GitHubRestAdapter:
                 )
                 return
             data = response.json()
-            if not isinstance(data, list) or not data:
+            if not isinstance(data, list):
+                if raise_on_error:
+                    raise GitHubPaginationError(
+                        f"Expected JSON array from {path}, got {type(data).__name__}"
+                    )
+                self._mark_ingestion_incomplete(path)
+                return
+            if not data:
                 return
             yield data
             if not _has_next_page(response.headers.get("Link")):
@@ -2215,8 +2292,10 @@ class GitHubRestAdapter:
             self._repo_listing_incomplete = True
             return [], response.status_code
         data = response.json()
-        if isinstance(data, list):
-            repos.extend(data)
+        if not isinstance(data, list):
+            self._repo_listing_incomplete = True
+            return [], response.status_code
+        repos.extend(data)
         if _has_next_page(response.headers.get("Link")):
             for page in self._paginate_from_page(path, {"per_page": 100}, start_page=2):
                 repos.extend(page)
@@ -2250,7 +2329,14 @@ class GitHubRestAdapter:
                 )
                 return
             data = response.json()
-            if not isinstance(data, list) or not data:
+            if not isinstance(data, list):
+                if raise_on_error:
+                    raise GitHubPaginationError(
+                        f"Expected JSON array from {path}, got {type(data).__name__}"
+                    )
+                self._repo_listing_incomplete = True
+                return
+            if not data:
                 return
             yield data
             if not _has_next_page(response.headers.get("Link")):

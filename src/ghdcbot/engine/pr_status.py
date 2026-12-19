@@ -451,7 +451,29 @@ def fetch_all_open_pr_health(
 
     Returns (health_list, total_open_count).
     """
-    all_open_prs = list(github_adapter.list_open_pull_requests())
+    incomplete_repos: frozenset[str] | None = None
+    with_status = getattr(github_adapter, "list_open_pull_requests_with_status", None)
+    if callable(with_status):
+        res = with_status()
+        if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], bool):
+            all_open_prs, incomplete, incomplete_repos = list(res[0]), res[1], frozenset(res[2])
+        elif isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], bool):
+            all_open_prs, incomplete = list(res[0]), res[1]
+        else:
+            all_open_prs = list(github_adapter.list_open_pull_requests())
+            incomplete = getattr(github_adapter, "pr_listing_incomplete", False) is True
+    else:
+        all_open_prs = list(github_adapter.list_open_pull_requests())
+        incomplete = getattr(github_adapter, "pr_listing_incomplete", False) is True
+    if repo:
+        clean_repo = repo.strip().lower()
+        if incomplete_repos is not None:
+            if "*" in incomplete_repos or clean_repo in incomplete_repos:
+                raise RuntimeError("Open pull request listing is incomplete; please retry.")
+        elif incomplete:
+            raise RuntimeError("Open pull request listing is incomplete; please retry.")
+    elif incomplete:
+        raise RuntimeError("Open pull request listing is incomplete; please retry.")
     if repo:
         clean_repo = repo.strip().lower()
         all_open_prs = [
