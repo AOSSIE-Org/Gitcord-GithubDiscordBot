@@ -1019,6 +1019,17 @@ class TestFormatAllPRStatus:
         assert len(msgs) == 1
         assert "No open PRs" in msgs[0]
 
+        msgs_zero_all = format_all_pr_status([], "org", skip=0, total=0, total_all=0)
+        assert len(msgs_zero_all) == 1
+        assert "No open PRs" in msgs_zero_all[0]
+
+    def test_empty_health_load_failure_with_positive_total_all(self) -> None:
+        msgs = format_all_pr_status([], "org", skip=0, total=0, total_all=5)
+        assert len(msgs) == 1
+        assert "5 open PRs" in msgs[0]
+        assert "could not be loaded" in msgs[0]
+        assert "retry" in msgs[0].lower()
+
     def test_empty_out_of_range(self) -> None:
         msgs = format_all_pr_status([], "org", skip=50, total=30)
         assert len(msgs) == 1

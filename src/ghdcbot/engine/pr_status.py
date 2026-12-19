@@ -654,6 +654,8 @@ def format_all_pr_status(
     *,
     all_counts: dict[str, int] | None = None,
     total_all: int | None = None,
+    omitted_on_page: int = 0,
+    partial_loaded: int | None = None,
 ) -> list[str]:
     """Format a triage-priority sorted summary for multiple PRs.
 
@@ -670,8 +672,18 @@ def format_all_pr_status(
                     f"*No PRs currently matching filter '{filter_label}'.*"
                 )
             ]
-        if total == 0:
+        overall_total = total_all if total_all is not None else total
+        if overall_total == 0:
             return ["📋 **PR Status Dashboard**\n\nNo open PRs found in configured repos."]
+        if total == 0 and total_all is not None and total_all > 0:
+            return [
+                (
+                    f"📋 **PR Status Dashboard**\n\n"
+                    f"Found {total_all} open PR{'s' if total_all != 1 else ''}, "
+                    "but PR health could not be loaded. "
+                    "Use **Refresh** or **Show All Open PRs** to retry."
+                )
+            ]
         return [
             (
                 f"📋 **PR Status Dashboard**\n\n"
@@ -726,6 +738,11 @@ def format_all_pr_status(
         summary_parts.append(f"⬜ {counts['draft']} draft")
     if summary_parts:
         header_lines.append(" · ".join(summary_parts))
+    if partial_loaded is not None and overall_total > partial_loaded:
+        header_lines.append(
+            f"⏳ Loaded {partial_loaded} of {overall_total} open PRs — "
+            "counts and filters are partial until loading completes."
+        )
     header_lines.append("")
 
     header = "\n".join(header_lines)
@@ -775,7 +792,13 @@ def format_all_pr_status(
     # Pagination footer
     footer_lines: list[str] = []
     shown_end = skip + len(statuses)
-    if shown_end < total:
+    if omitted_on_page > 0:
+        footer_lines.append("")
+        footer_lines.append(
+            f"*…{omitted_on_page} more PR(s) on this page not shown. "
+            "Use **More ▶** below to view them.*"
+        )
+    elif shown_end < total:
         footer_lines.append("")
         footer_lines.append(
             f"*…and {total - shown_end} more. "

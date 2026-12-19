@@ -119,6 +119,8 @@ def test_build_pr_status_embeds_respects_combined_6000_char_limit() -> None:
 
     all_descriptions = "\n".join(e.description or "" for e in embeds)
     assert "More ▶" in all_descriptions
+    shown_count = sum(1 for s in statuses if f"{s.repo}#{s.number}" in all_descriptions)
+    assert f"Showing **1–{shown_count}** of **50**" in embeds[0].description
 
 
 def test_embed_kwargs_helper() -> None:
@@ -239,6 +241,12 @@ async def test_display_pagination_forward_and_back_round_trip() -> None:
     all_second = "\n".join(e.description or "" for e in fwd_embeds)
     hidden_before = [s for s in statuses if f"{s.repo}#{s.number}" not in shown_first]
     assert any(f"{s.repo}#{s.number}" in all_second for s in hidden_before)
+    shown_second_count = sum(1 for s in statuses if f"{s.repo}#{s.number}" in all_second)
+    expected_start = len(shown_first) + 1
+    expected_end = len(shown_first) + shown_second_count
+    assert f"Showing **{expected_start}–{expected_end}** of **25**" in (
+        fwd_embeds[0].description or ""
+    )
 
     # Dropdown on page 2 should reflect page 2 entries
     dropdown_p2 = next(c for c in view.children if isinstance(c, PRSelectDropdown))
@@ -338,8 +346,8 @@ async def test_org_wide_filtering_and_pagination_across_more_than_25_prs() -> No
     ) as mock_fetch:
         await view._fetch_and_send_dashboard(dash_interaction, skip=0)
 
-    # Dashboard fetch must request all PRs (max_prs=None) rather than capping at 25.
-    assert mock_fetch.call_args.args[3] is None
+    # Dashboard fetch must request a bounded initial batch (25), not max_prs=None.
+    assert mock_fetch.call_args.args[3] == 25
 
     # Filter button counts reflect all 30 PRs.
     buttons = [c for c in view.children if isinstance(c, discord.ui.Button)]
@@ -479,3 +487,189 @@ async def test_filtered_empty_state_accurate_in_embed_and_text_fallback() -> Non
     text_call = dash_interaction.followup.send.call_args_list[1]
     assert text_call.kwargs["suppress_embeds"] is True
     assert "No PRs currently matching filter" in text_call.args[0]
+
+
+@pytest.mark.asyncio
+async def test_fallback_continuation_messages_synced_on_filter_or_page_change() -> None:
+    """Stale overflow fallback chunks must be edited or deleted across filter/refresh changes."""
+    from unittest.mock import patch
+
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    cfg.discord.notifications = None
+
+    # Enough verbose PRs so format_all_pr_status splits into >= 2 text chunks, plus 1 safe PR.
+    statuses = _verbose_statuses(20)
+    statuses.append(_make_health(repo="safe-only", number=998, review_state="approved"))
+
+    cont_1 = MagicMock()
+    cont_1.edit = AsyncMock()
+    cont_1.delete = AsyncMock()
+    cont_2 = MagicMock()
+    cont_2.edit = AsyncMock()
+    cont_2.delete = AsyncMock()
+    cont_3 = MagicMock()
+    cont_3.edit = AsyncMock()
+    cont_3.delete = AsyncMock()
+
+    view = PRStatusView(None, cfg, MagicMock())
+
+    # 1. Dashboard fetch falls back to multi-chunk text and tracks continuation messages.
+    dash_interaction = MagicMock()
+    dash_interaction.edit_original_response = None
+    dash_interaction.original_response = None
+    dash_interaction.followup.send = AsyncMock(
+        side_effect=[RuntimeError("embed failed"), MagicMock(), cont_1, cont_2, cont_3]
+    )
+
+    with patch(
+        "ghdcbot.pr_status_dashboard.fetch_all_open_pr_health",
+        return_value=(statuses, len(statuses)),
+    ):
+        await view._fetch_and_send_dashboard(dash_interaction, skip=0)
+
+    assert len(view._fallback_continuations) >= 1
+    tracked_initial = list(view._fallback_continuations)
+
+    # 2. Switching to Safe filter (fewer chunks or 1 chunk) via fallback edits/deletes stale chunks.
+    safe_btn = next(
+        c for c in view.children if isinstance(c, discord.ui.Button) and "Safe" in (c.label or "")
+    )
+    filter_interaction = MagicMock()
+    filter_interaction.response.edit_message = AsyncMock(
+        side_effect=[RuntimeError("embed failed"), None]
+    )
+    filter_interaction.followup.send = AsyncMock()
+    await safe_btn.callback(filter_interaction)
+
+    # If Safe produced 0 extra chunks, all initial tracked continuations were deleted.
+    _, messages_safe = view._render_dashboard_payload()
+    if len(messages_safe) == 1:
+        for msg in tracked_initial:
+            msg.delete.assert_awaited_once()
+        assert view._fallback_continuations == []
+    else:
+        tracked_initial[0].edit.assert_awaited_once()
+
+    # 3. Simulate a 2-chunk fallback on _edit_interaction_with_fallback, then a 1-chunk filter,
+    #    verifying leftover stale continuation is deleted.
+    stale_extra = MagicMock()
+    stale_extra.edit = AsyncMock()
+    stale_extra.delete = AsyncMock()
+    view._fallback_continuations = [stale_extra]
+
+    all_btn = next(
+        c for c in view.children if isinstance(c, discord.ui.Button) and "All" in (c.label or "")
+    )
+    embed_ok_interaction = MagicMock()
+    embed_ok_interaction.response.edit_message = AsyncMock()
+    await all_btn.callback(embed_ok_interaction)
+
+    stale_extra.delete.assert_awaited_once()
+    assert view._fallback_continuations == []
+
+
+@pytest.mark.asyncio
+async def test_text_fallback_matches_dropdown_display_window_after_more() -> None:
+    """Text fallback after More ▶ must render the exact same PR window as the dropdown."""
+    statuses = _verbose_statuses(25)
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    view = PRStatusView(None, cfg, MagicMock())
+    view.statuses = statuses
+    view.total = 25
+    view._build_components()
+
+    # Advance display_skip via More ▶ while forcing embed edit to fall back to plain text.
+    more_btn = next(
+        c for c in view.children if isinstance(c, discord.ui.Button) and "More ▶" in (c.label or "")
+    )
+    interaction = MagicMock()
+    interaction.response.edit_message = AsyncMock(
+        side_effect=[RuntimeError("embed failed"), None]
+    )
+    interaction.followup.send = AsyncMock(return_value=None)
+    await more_btn.callback(interaction)
+
+    assert view.display_skip > 0
+
+    dropdown = next(c for c in view.children if isinstance(c, PRSelectDropdown))
+    dropdown_prs = {opt.value.replace(":", "#") for opt in dropdown.options}
+    assert dropdown_prs
+
+    fallback_kwargs = interaction.response.edit_message.call_args_list[1].kwargs
+    fallback_texts = [fallback_kwargs["content"]] + [
+        call.args[0] for call in interaction.followup.send.call_args_list
+    ]
+    combined_fallback = "\n".join(fallback_texts)
+
+    # Every PR in the dropdown appears in the text fallback; PRs from page 1 do not.
+    for pr_ref in dropdown_prs:
+        assert pr_ref in combined_fallback
+    for s in statuses:
+        pr_ref = f"{s.repo}#{s.number}"
+        if pr_ref not in dropdown_prs:
+            assert pr_ref not in combined_fallback
+
+    expected_start = view.display_skip + 1
+    expected_end = view.display_skip + len(dropdown_prs)
+    assert f"Showing {expected_start}–{expected_end} of 25" in combined_fallback
+    assert any(
+        isinstance(c, discord.ui.Button) and "Prev (page)" in (c.label or "")
+        for c in view.children
+    )
+
+
+@pytest.mark.asyncio
+async def test_batched_loading_marks_partial_until_complete() -> None:
+    """Initial Show All returns the first 25 PRs promptly, marks partial, then loads the rest."""
+    from unittest.mock import patch
+
+    batch_1 = [_make_health(repo="repo-a", number=i, review_state="approved") for i in range(1, 26)]
+    batch_2 = [
+        _make_health(repo="repo-b", number=101, ci_status="failing"),
+        _make_health(repo="repo-b", number=102, is_draft=True),
+    ]
+    all_total = len(batch_1) + len(batch_2)
+
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    cfg.discord.notifications = None
+
+    view = PRStatusView(None, cfg, MagicMock())
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    dash_interaction = MagicMock()
+    dash_interaction.edit_original_response = AsyncMock()
+    dash_interaction.original_response = AsyncMock(return_value=msg)
+
+    with patch(
+        "ghdcbot.pr_status_dashboard.fetch_all_open_pr_health",
+        side_effect=[(batch_1, all_total), (batch_2, all_total)],
+    ) as mock_fetch:
+        await view._fetch_and_send_dashboard(dash_interaction, skip=0)
+
+        # Initial render happens immediately with partial notice before batch 2 runs.
+        init_embed = dash_interaction.edit_original_response.call_args.kwargs["embed"]
+        assert "Loaded **25** of **27**" in (init_embed.description or "")
+        assert "partial" in (init_embed.description or "").lower()
+        assert view._is_loading_more is True
+        assert view._load_task is not None
+
+        # Wait for background batch 2 to finish.
+        await view._load_task
+
+    assert mock_fetch.call_count == 2
+    assert mock_fetch.call_args_list[0].args[3:5] == (25, 0)
+    assert mock_fetch.call_args_list[1].args[3:5] == (25, 25)
+    assert view._is_loading_more is False
+    assert len(view.statuses) == 27
+
+    # Final edit removes partial notice and exposes PRs from batch 2.
+    final_embed = msg.edit.call_args.kwargs["embed"]
+    assert "partial" not in (final_embed.description or "").lower()
+    buttons = [c for c in view.children if isinstance(c, discord.ui.Button)]
+    labels = [b.label for b in buttons if b.label]
+    assert "All (27)" in labels
+    assert "Blocked (1)" in labels
+    assert "Draft (1)" in labels

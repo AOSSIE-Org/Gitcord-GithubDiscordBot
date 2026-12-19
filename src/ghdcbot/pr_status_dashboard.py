@@ -121,6 +121,48 @@ def _format_embed_entry_block(status: PRHealthStatus) -> list[str]:
     ]
 
 
+def _format_showing_line(
+    org: str,
+    *,
+    total: int,
+    overall_total: int,
+    filter_health: str | None,
+    has_all_counts: bool,
+    visible_start: int,
+    visible_end: int,
+    visible_count: int,
+    force_range: bool = False,
+) -> str:
+    """Build the dashboard header line reflecting the actually rendered PR slice."""
+    if visible_count == 0 and not force_range:
+        return f"Showing **0** of **{overall_total}** open pull requests across **{org}**"
+
+    is_partial = force_range or visible_count < total or visible_start > 1
+    if has_all_counts and filter_health:
+        if is_partial:
+            return (
+                f"Showing **{visible_start}–{visible_end}** of **{total}** matching "
+                f"(**{overall_total}** total open) across **{org}**"
+            )
+        return (
+            f"Showing **{visible_count}** matching "
+            f"(**{overall_total}** total open) across **{org}**"
+        )
+    if filter_health:
+        if is_partial:
+            return (
+                f"Showing **{visible_start}–{visible_end}** of **{total}** matching "
+                f"across **{org}**"
+            )
+        return f"Showing **{visible_count}** of **{total}** open pull requests across **{org}**"
+    if is_partial:
+        return (
+            f"Showing **{visible_start}–{visible_end}** of **{total}** "
+            f"open pull requests across **{org}**"
+        )
+    return f"Showing **{visible_count}** of **{total}** open pull requests across **{org}**"
+
+
 def _build_pr_status_embeds_full(
     statuses: list[PRHealthStatus],
     org: str,
@@ -131,6 +173,7 @@ def _build_pr_status_embeds_full(
     *,
     all_counts: dict[str, int] | None = None,
     total_all: int | None = None,
+    partial_loaded: int | None = None,
 ) -> tuple[list[discord.Embed], int, int]:
     """Build dashboard embeds honoring Discord's per-embed and combined char limits.
 
@@ -148,32 +191,19 @@ def _build_pr_status_embeds_full(
         label = HEALTH_LABEL.get(filter_health, filter_health)
         title += f" • Filtered: {label}"
 
-    if not filtered:
-        showing_line = (
-            f"Showing **0** of **{overall_total}** open pull requests across **{org}**"
-        )
-    elif all_counts is not None and filter_health:
-        if total > len(filtered) or skip > 0:
-            showing_line = (
-                f"Showing **{skip + 1}–{skip + len(filtered)}** of **{total}** matching "
-                f"(**{overall_total}** total open) across **{org}**"
-            )
-        else:
-            showing_line = (
-                f"Showing **{len(filtered)}** matching "
-                f"(**{overall_total}** total open) across **{org}**"
-            )
-    elif all_counts is not None and (total > len(filtered) or skip > 0):
-        showing_line = (
-            f"Showing **{skip + 1}–{skip + len(filtered)}** of **{total}** "
-            f"open pull requests across **{org}**"
-        )
-    else:
-        showing_line = (
-            f"Showing **{len(filtered)}** of **{total}** open pull requests across **{org}**"
-        )
+    probe_showing_line = _format_showing_line(
+        org,
+        total=total,
+        overall_total=overall_total,
+        filter_health=filter_health,
+        has_all_counts=(all_counts is not None),
+        visible_start=skip + display_skip + 1,
+        visible_end=max(skip + display_skip + 1, skip + len(filtered)),
+        visible_count=len(filtered),
+        force_range=bool(filtered),
+    )
 
-    desc_lines = [showing_line]
+    desc_lines = [probe_showing_line]
     summary_parts = []
     if counts["blocked"] > 0:
         summary_parts.append(f"🔴 **{counts['blocked']}** blocked")
@@ -185,6 +215,11 @@ def _build_pr_status_embeds_full(
         summary_parts.append(f"⬜ **{counts['draft']}** draft")
     if summary_parts:
         desc_lines.append(" • ".join(summary_parts))
+    if partial_loaded is not None and overall_total > partial_loaded:
+        desc_lines.append(
+            f"⏳ *Loaded **{partial_loaded}** of **{overall_total}** open PRs — "
+            "counts and filters are partial until loading completes.*"
+        )
     desc_lines.append("")
 
     if not filtered:
@@ -273,6 +308,19 @@ def _build_pr_status_embeds_full(
         embed_descs.append("\n".join(current_lines))
     if not embed_descs:
         embed_descs = ["\n".join(desc_lines)]
+
+    actual_showing_line = _format_showing_line(
+        org,
+        total=total,
+        overall_total=overall_total,
+        filter_health=filter_health,
+        has_all_counts=(all_counts is not None),
+        visible_start=skip + display_skip + 1,
+        visible_end=skip + display_skip + entries_shown,
+        visible_count=entries_shown,
+    )
+    if embed_descs[0].startswith(probe_showing_line):
+        embed_descs[0] = actual_showing_line + embed_descs[0][len(probe_showing_line) :]
 
     embeds: list[discord.Embed] = []
     total_parts = len(embed_descs)
@@ -428,19 +476,34 @@ async def _edit_interaction_with_fallback(
     view: discord.ui.View,
     embeds: list[discord.Embed],
     fallback_messages: list[str],
+    continuation_owner: PRStatusView | None = None,
 ) -> None:
     """Edit an interaction message with embeds, falling back to plain text on failure."""
+    owner = continuation_owner
+    if owner is None:
+        if isinstance(view, PRStatusView):
+            owner = view
+        elif isinstance(view, PRDetailView):
+            owner = view.parent_view
+
     embed_kwargs = _pr_status_embed_kwargs(embeds)
     try:
         await interaction.response.edit_message(content="", view=view, **embed_kwargs)
     except Exception:
         first_msg = fallback_messages[0] if fallback_messages else ""
         await interaction.response.edit_message(content=first_msg, embeds=[], view=view)
-        for extra in fallback_messages[1:]:
-            try:
-                await interaction.followup.send(extra, ephemeral=True, suppress_embeds=True)
-            except Exception:
-                logger.debug("Failed to send overflow text fallback chunk", exc_info=True)
+        if owner is not None:
+            await owner._sync_fallback_continuations(interaction, fallback_messages[1:])
+        else:
+            for extra in fallback_messages[1:]:
+                try:
+                    await interaction.followup.send(extra, ephemeral=True, suppress_embeds=True)
+                except Exception:
+                    logger.debug("Failed to send overflow text fallback chunk", exc_info=True)
+        return
+
+    if owner is not None and owner._fallback_continuations:
+        await owner._sync_fallback_continuations(interaction, [])
 
 
 def _default_claim_fetch(user_id: Any) -> str | None:
@@ -568,6 +631,11 @@ class PRStatusView(discord.ui.View):
         self.active_filter: str | None = None
         self.display_skip = 0
         self._display_history: list[int] = []
+        self._fallback_continuations: list[Any] = []
+        self._loaded_count = 0
+        self._is_loading_more = False
+        self._load_generation = 0
+        self._load_task: asyncio.Task[None] | None = None
         self.message: discord.Message | None = None
         self._claim_fetch = claim_fetch or _default_claim_fetch
         self._release_fetch = release_fetch or _default_release_fetch
@@ -610,6 +678,17 @@ class PRStatusView(discord.ui.View):
             self.skip = ((filtered_total - 1) // PR_STATUS_MAX_PRS) * PR_STATUS_MAX_PRS
         page_slice = filtered[self.skip : self.skip + PR_STATUS_MAX_PRS]
         return counts, filtered, page_slice, max(self.total, len(self.statuses))
+
+    def _get_display_slice(
+        self, page_statuses: list[PRHealthStatus], entries_shown: int
+    ) -> list[PRHealthStatus]:
+        """Slice ``page_statuses`` to the window rendered on the current display page."""
+        display_slice = (
+            page_statuses[self.display_skip :] if self.display_skip > 0 else page_statuses
+        )
+        if entries_shown > 0:
+            display_slice = display_slice[:entries_shown]
+        return display_slice
 
     def _build_components(self) -> None:
         self.clear_items()
@@ -655,11 +734,7 @@ class PRStatusView(discord.ui.View):
         )
 
         # Align dropdown options with the entries rendered on the current display page.
-        display_slice = (
-            page_statuses[self.display_skip :] if self.display_skip > 0 else page_statuses
-        )
-        if entries_shown > 0:
-            display_slice = display_slice[:entries_shown]
+        display_slice = self._get_display_slice(page_statuses, entries_shown)
         dropdown_items = display_slice[:_MAX_DROPDOWN_OPTIONS]
         if dropdown_items:
             options = [
@@ -759,7 +834,8 @@ class PRStatusView(discord.ui.View):
         org = self.config.github.org
         counts, filtered, page_statuses, total_all = self._get_page_context()
         filtered_total = len(filtered)
-        embeds = build_pr_status_embeds(
+        partial_loaded = self._loaded_count if self._is_loading_more else None
+        embeds, entries_shown, omitted_this_page = _build_pr_status_embeds_full(
             page_statuses,
             org,
             skip=self.skip,
@@ -768,15 +844,19 @@ class PRStatusView(discord.ui.View):
             display_skip=self.display_skip,
             all_counts=counts,
             total_all=total_all,
+            partial_loaded=partial_loaded,
         )
+        display_statuses = self._get_display_slice(page_statuses, entries_shown)
         messages = format_all_pr_status(
-            page_statuses,
+            display_statuses,
             org,
-            skip=self.skip,
+            skip=self.skip + self.display_skip,
             total=filtered_total,
             filter_health=self.active_filter,
             all_counts=counts,
             total_all=total_all,
+            omitted_on_page=omitted_this_page,
+            partial_loaded=partial_loaded,
         )
         if not messages:
             messages = ["📋 **PR Status Dashboard**\n\nNo open PRs found."]
@@ -823,6 +903,60 @@ class PRStatusView(discord.ui.View):
         )
         await self._show_display_page(interaction, prev_skip)
 
+    async def _sync_fallback_continuations(
+        self,
+        interaction: discord.Interaction,
+        extras: list[str],
+    ) -> None:
+        """Update, prune, or append overflow fallback messages to avoid stale chunks."""
+        existing = self._fallback_continuations
+        new_tracked: list[Any] = []
+
+        for idx, chunk in enumerate(extras):
+            if idx < len(existing):
+                msg = existing[idx]
+                edit_fn = getattr(msg, "edit", None)
+                if callable(edit_fn):
+                    try:
+                        await edit_fn(content=chunk)
+                        new_tracked.append(msg)
+                        continue
+                    except Exception:
+                        logger.debug(
+                            "Failed to edit continuation fallback message", exc_info=True
+                        )
+            try:
+                sent = await interaction.followup.send(
+                    chunk, ephemeral=True, suppress_embeds=True, wait=True
+                )
+                if sent is not None:
+                    new_tracked.append(sent)
+            except Exception:
+                logger.debug("Failed to send overflow text fallback chunk", exc_info=True)
+
+        for stale in existing[len(extras) :]:
+            delete_fn = getattr(stale, "delete", None)
+            deleted = False
+            if callable(delete_fn):
+                try:
+                    await delete_fn()
+                    deleted = True
+                except Exception:
+                    logger.debug(
+                        "Could not delete stale continuation fallback message", exc_info=True
+                    )
+            if not deleted:
+                edit_fn = getattr(stale, "edit", None)
+                if callable(edit_fn):
+                    try:
+                        await edit_fn(content="*(Superseded by updated PR status view.)*")
+                    except Exception:
+                        logger.debug(
+                            "Could not clear stale continuation fallback message", exc_info=True
+                        )
+
+        self._fallback_continuations = new_tracked
+
     async def _show_display_page(
         self, interaction: discord.Interaction, new_display_skip: int
     ) -> None:
@@ -846,9 +980,98 @@ class PRStatusView(discord.ui.View):
         finally:
             self._release_fetch(user_id)
 
+    def _cancel_background_load(self) -> None:
+        self._load_generation += 1
+        task = self._load_task
+        self._load_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _load_remaining_batches(
+        self,
+        interaction: discord.Interaction,
+        *,
+        generation: int,
+        start_skip: int,
+        coderabbit_logins: list[str] | None,
+    ) -> None:
+        """Fetch remaining PR health batches and update the dashboard with progress."""
+        next_skip = start_skip
+        seen = {(s.repo, s.number) for s in self.statuses}
+        try:
+            while generation == self._load_generation and next_skip < self.total:
+                try:
+                    batch, total = await asyncio.to_thread(
+                        fetch_all_open_pr_health,
+                        self.github_adapter,
+                        self.config.github.org,
+                        coderabbit_logins,
+                        PR_STATUS_MAX_PRS,
+                        next_skip,
+                        self.repo,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to load PR health batch",
+                        extra={"skip": next_skip, "repo": self.repo},
+                        exc_info=True,
+                    )
+                    break
+
+                if generation != self._load_generation:
+                    return
+
+                self.total = max(self.total, total)
+                for status in batch:
+                    key = (status.repo, status.number)
+                    if key not in seen:
+                        seen.add(key)
+                        self.statuses.append(status)
+
+                if len(self.statuses) >= self.total:
+                    next_skip = self.total
+                else:
+                    next_skip = min(self.total, next_skip + PR_STATUS_MAX_PRS)
+
+                self._loaded_count = next_skip
+                self._is_loading_more = next_skip < self.total
+                self._build_components()
+                await self._refresh_rendered_message(interaction)
+        except asyncio.CancelledError:
+            return
+        finally:
+            if generation == self._load_generation:
+                self._is_loading_more = False
+                if self._load_task is asyncio.current_task():
+                    self._load_task = None
+
+    async def _refresh_rendered_message(self, interaction: discord.Interaction) -> None:
+        """Best-effort edit of the dashboard message after a background batch completes."""
+        if self.message is None:
+            return
+        edit_fn = getattr(self.message, "edit", None)
+        if not callable(edit_fn):
+            return
+        embeds, messages = self._render_dashboard_payload()
+        embed_kwargs = _pr_status_embed_kwargs(embeds)
+        try:
+            await edit_fn(content="", view=self, **embed_kwargs)
+            if self._fallback_continuations:
+                await self._sync_fallback_continuations(interaction, [])
+        except Exception:
+            first_msg = messages[0] if messages else ""
+            try:
+                await edit_fn(content=first_msg, embeds=[], view=self)
+                await self._sync_fallback_continuations(interaction, messages[1:])
+            except Exception:
+                logger.debug("Could not update dashboard during batch load", exc_info=True)
+
     async def _fetch_and_send_dashboard(
         self, interaction: discord.Interaction, *, skip: int
     ) -> None:
+        self._cancel_background_load()
+        generation = self._load_generation
+
         notification_config = getattr(self.config.discord, "notifications", None)
         coderabbit_logins = (
             getattr(notification_config, "coderabbit_bot_logins", None)
@@ -862,21 +1085,27 @@ class PRStatusView(discord.ui.View):
                 self.github_adapter,
                 self.config.github.org,
                 coderabbit_logins,
-                None,
+                PR_STATUS_MAX_PRS,
                 0,
                 self.repo,
             )
         except Exception:
-            logger.exception("Failed to fetch all open PR health")
+            logger.exception("Failed to fetch initial open PR health batch")
             await interaction.followup.send(
                 "❌ Error fetching PR dashboard. Please try again later.",
                 ephemeral=True,
             )
             return
 
+        if generation != self._load_generation:
+            return
+
+        initial_loaded = total if len(statuses) >= total else min(total, PR_STATUS_MAX_PRS)
         self.skip = skip
         self.total = total
-        self.statuses = statuses
+        self.statuses = list(statuses)
+        self._loaded_count = initial_loaded
+        self._is_loading_more = initial_loaded < total
         self.display_skip = 0
         self._display_history.clear()
         self._build_components()
@@ -914,11 +1143,19 @@ class PRStatusView(discord.ui.View):
                 logger.debug("Could not capture PRStatusView original_response", exc_info=True)
 
         if used_text_fallback:
-            for extra in messages[1:]:
-                try:
-                    await interaction.followup.send(extra, ephemeral=True, suppress_embeds=True)
-                except Exception:
-                    logger.debug("Failed to send overflow dashboard text chunk", exc_info=True)
+            await self._sync_fallback_continuations(interaction, messages[1:])
+        elif self._fallback_continuations:
+            await self._sync_fallback_continuations(interaction, [])
+
+        if self._is_loading_more:
+            self._load_task = asyncio.create_task(
+                self._load_remaining_batches(
+                    interaction,
+                    generation=generation,
+                    start_skip=initial_loaded,
+                    coderabbit_logins=coderabbit_logins,
+                )
+            )
 
     async def show_all(
         self, interaction: discord.Interaction, button: discord.ui.Button | None = None
@@ -942,6 +1179,7 @@ class PRStatusView(discord.ui.View):
         )
 
     async def on_timeout(self) -> None:
+        self._cancel_background_load()
         for item in self.children:
             if hasattr(item, "disabled"):
                 item.disabled = True
