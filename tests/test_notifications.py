@@ -1677,8 +1677,6 @@ def test_update_pr_channel_announcement_releases_claim_when_status_mark_fails() 
 
 def test_update_pr_channel_announcement_releases_claim_when_audit_fails() -> None:
     """If audit appending fails, release claim for the closed event so reopen can still happen."""
-    import pytest
-
     storage = MockStorage()
     discord_writer = MockDiscordWriter()
     storage.save_pr_channel_announcement(
@@ -1869,7 +1867,6 @@ def test_issue_opened_channel_notification_includes_labels() -> None:
     assert result is True
     desc = discord_writer.message_embeds[0][0]["description"]
     assert "Labels: `enhancement`, `good first issue`" in desc
-
 
 
 def test_issue_opened_channel_notification_includes_existing_assignee() -> None:
