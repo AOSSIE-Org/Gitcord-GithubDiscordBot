@@ -3190,8 +3190,6 @@ class TestSqliteInactivityCaseInsensitivity:
     """SqliteStorage issue inactivity methods match github_user case-insensitively."""
 
     def test_case_variant_operations_do_not_duplicate_or_miss_records(self, tmp_path) -> None:
-        from ghdcbot.adapters.storage.sqlite import SqliteStorage
-
         storage = SqliteStorage(str(tmp_path))
         storage.init_schema()
         t0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -3237,8 +3235,6 @@ class TestSqliteInactivityCaseInsensitivity:
         assert storage.list_active_issue_inactivity_trackers("Gitcord") == []
 
     def test_preexisting_mixed_case_row_is_found_and_updated(self, tmp_path) -> None:
-        from ghdcbot.adapters.storage.sqlite import SqliteStorage
-
         storage = SqliteStorage(str(tmp_path))
         storage.init_schema()
         t0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -3266,8 +3262,6 @@ class TestSqliteInactivityCaseInsensitivity:
         assert len(storage.list_active_issue_inactivity_trackers("Gitcord")) == 1
 
     def test_legacy_duplicate_rows_select_canonical_lifecycle_consistently(self, tmp_path) -> None:
-        from ghdcbot.adapters.storage.sqlite import SqliteStorage
-
         storage = SqliteStorage(str(tmp_path))
         storage.init_schema()
         jan1 = datetime(2026, 1, 1, tzinfo=UTC)
