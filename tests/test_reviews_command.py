@@ -642,3 +642,125 @@ def test_list_review_requests_short_response_with_incomplete_flag(
     prs = adapter.list_review_requests_for_user("alice")
     assert len(prs) == 2
     assert getattr(prs, "incomplete", False) is True
+
+
+@pytest.mark.asyncio
+async def test_reviews_command_rejects_disallowed_repo() -> None:
+    config = _build_test_bot_config()
+    config = config.model_copy(
+        update={
+            "github": config.github.model_copy(
+                update={"repos": RepoFilterConfig(mode="allow", names=["Gitcord"])}
+            )
+        }
+    )
+    mock_github = MagicMock()
+    mock_storage = MagicMock()
+    mock_storage.list_verified_identity_mappings.return_value = [
+        SimpleNamespace(discord_user_id="111", github_user="alice"),
+    ]
+
+    commands = _setup_commands(config, mock_github, mock_storage)
+    cmd = commands["reviews"]
+
+    interaction = MagicMock()
+    interaction.user.id = 111
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+
+    await cmd.callback(interaction, contributor=None, repo="secret-repo")
+
+    mock_github.list_review_requests_for_user.assert_not_called()
+    interaction.followup.send.assert_awaited_once()
+    msg = interaction.followup.send.call_args[0][0]
+    assert "Repository **secret-repo** is not allowed by Gitcord configuration." in msg
+
+
+def test_fetch_active_review_requested_at_supports_team_review_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    monkeypatch.setattr(
+        adapter,
+        "_fetch_issue_timeline",
+        lambda *args, **kwargs: [
+            {
+                "event": "review_requested",
+                "created_at": "2026-07-08T15:30:00Z",
+                "requested_reviewer": None,
+                "requested_team": {"slug": "core-reviewers", "name": "Core Reviewers"},
+            }
+        ],
+    )
+    ts = adapter._fetch_active_review_requested_at("AOSSIE-Org", "Gitcord", 42, "alice")
+    assert ts == "2026-07-08T15:30:00Z"
+
+
+@pytest.mark.asyncio
+async def test_reviews_command_unsupported_adapter_and_repo_unaware_fallback_and_autocomplete() -> None:
+    config = _build_test_bot_config()
+    config = config.model_copy(
+        update={
+            "github": config.github.model_copy(
+                update={"repos": RepoFilterConfig(mode="deny", names=["DeniedRepo"])}
+            ),
+            "discord": config.discord.model_copy(
+                update={"pr_open_channels": {"AllowedRepo": "1", "DeniedRepo": "2"}}
+            ),
+        }
+    )
+    mock_storage = MagicMock()
+    mock_storage.list_verified_identity_mappings.return_value = [
+        SimpleNamespace(discord_user_id="111", github_user="alice"),
+    ]
+
+    # 1. Unsupported adapter returns explicit error instead of "All caught up!"
+    unsupported_github = SimpleNamespace()
+    commands = _setup_commands(config, unsupported_github, mock_storage)
+    cmd = commands["reviews"]
+
+    interaction = MagicMock()
+    interaction.user.id = 111
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    await cmd.callback(interaction, contributor=None)
+    assert "cannot list review requests" in interaction.followup.send.call_args[0][0]
+
+    # 2. Autocomplete excludes denied repositories even when present in pr_open_channels
+    choices = await cmd._params["repo"].autocomplete(interaction, "")
+    assert [c.value for c in choices] == ["AllowedRepo"]
+
+    # 3. Repo-unaware adapter fallback filters locally by repo_name and allows page > 50
+    class _RepoUnawareAdapter:
+        def list_review_requests_for_user(self, github_user: str):
+            return [
+                {
+                    "repo": "AllowedRepo",
+                    "number": 1,
+                    "title": "PR 1",
+                    "html_url": "https://github.com/AOSSIE-Org/AllowedRepo/pull/1",
+                    "created_at": "2026-07-01T10:00:00Z",
+                    "requested_at": "2026-07-01T10:00:00Z",
+                    "author": "bob",
+                },
+                {
+                    "repo": "OtherRepo",
+                    "number": 2,
+                    "title": "PR 2",
+                    "html_url": "https://github.com/AOSSIE-Org/OtherRepo/pull/2",
+                    "created_at": "2026-07-01T10:00:00Z",
+                    "requested_at": "2026-07-01T10:00:00Z",
+                    "author": "carol",
+                },
+            ]
+
+    commands2 = _setup_commands(config, _RepoUnawareAdapter(), mock_storage)
+    cmd2 = commands2["reviews"]
+    inter2 = MagicMock()
+    inter2.user.id = 111
+    inter2.response.defer = AsyncMock()
+    inter2.followup.send = AsyncMock()
+    await cmd2.callback(inter2, contributor=None, repo="AllowedRepo", page=55)
+    embed = inter2.followup.send.call_args[1]["embed"]
+    assert len(embed.fields) == 1
+    assert "AllowedRepo#1" in embed.fields[0].name

@@ -1430,7 +1430,7 @@ def run_bot(config_path: str) -> None:
         interaction: discord.Interaction,
         contributor: discord.Member | None = None,
         repo: str | None = None,
-        page: app_commands.Range[int, 1, 50] = 1,
+        page: app_commands.Range[int, 1, None] = 1,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
 
@@ -1456,6 +1456,14 @@ def run_bot(config_path: str) -> None:
             return
 
         repo_name = (repo or "").strip() or None
+        if repo_name:
+            repo_filter = getattr(getattr(config, "github", None), "repos", None)
+            if not is_repo_allowed(repo_filter, repo_name):
+                await interaction.followup.send(
+                    f"❌ Repository **{repo_name}** is not allowed by Gitcord configuration.",
+                    ephemeral=True,
+                )
+                return
         page_num = int(page) if page is not None else 1
         logger.info(
             "/reviews requested",
@@ -1469,13 +1477,23 @@ def run_bot(config_path: str) -> None:
 
         try:
             list_reviews = getattr(github_adapter, "list_review_requests_for_user", None)
-            if callable(list_reviews):
-                try:
-                    review_prs = await asyncio.to_thread(list_reviews, github_user, repo=repo_name)
-                except TypeError:
-                    review_prs = await asyncio.to_thread(list_reviews, github_user)
-            else:
-                review_prs = []
+            if not callable(list_reviews):
+                await interaction.followup.send(
+                    "❌ This GitHub adapter cannot list review requests.",
+                    ephemeral=True,
+                )
+                return
+            try:
+                review_prs = await asyncio.to_thread(list_reviews, github_user, repo=repo_name)
+            except TypeError:
+                from ghdcbot.adapters.github.rest import ReviewRequestList
+
+                unscoped = await asyncio.to_thread(list_reviews, github_user)
+                filtered = filter_prs_by_repo(unscoped, repo_name) if repo_name else list(unscoped)
+                review_prs = ReviewRequestList(
+                    filtered,
+                    incomplete=bool(getattr(unscoped, "incomplete", False)),
+                )
         except Exception:
             logger.exception(
                 "Failed to list review requests for /reviews",
@@ -1508,7 +1526,10 @@ def run_bot(config_path: str) -> None:
         interaction: discord.Interaction,
         current: str,
     ) -> list[app_commands.Choice[str]]:
-        configured_repos = get_configured_repo_names(config)
+        repo_filter = getattr(getattr(config, "github", None), "repos", None)
+        configured_repos = [
+            r for r in get_configured_repo_names(config) if is_repo_allowed(repo_filter, r)
+        ]
         suggestions = filter_repo_suggestions(configured_repos, current)
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 

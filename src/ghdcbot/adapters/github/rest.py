@@ -454,17 +454,21 @@ class GitHubRestAdapter:
     def _fetch_active_review_requested_at(
         self, owner: str, repo: str, pr_number: int, user: str
     ) -> str | None:
-        """Find the latest review_requested event timestamp for user on a PR."""
+        """Find the latest review_requested event timestamp for user (or a requested_team) on a PR."""
         target = user.strip().lower()
         try:
             events = self._fetch_issue_timeline(owner, repo, pr_number, raise_on_error=True)
-            latest_at: str | None = None
+            latest_user_at: str | None = None
+            latest_team_at: str | None = None
             for ev in events:
                 if ev.get("event") == "review_requested":
-                    reviewer = ev.get("requested_reviewer") or {}
-                    if (reviewer.get("login") or "").strip().lower() == target:
-                        latest_at = ev.get("created_at")
-            return latest_at
+                    reviewer = ev.get("requested_reviewer")
+                    if isinstance(reviewer, dict):
+                        if (reviewer.get("login") or "").strip().lower() == target:
+                            latest_user_at = ev.get("created_at")
+                    elif isinstance(ev.get("requested_team"), dict):
+                        latest_team_at = ev.get("created_at")
+            return latest_user_at or latest_team_at
         except Exception:  # noqa: BLE001
             return None
 
