@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Self
 
 import httpx
 
@@ -13,6 +14,32 @@ from ghdcbot.adapters.github.app_auth import build_github_httpx_client
 class VerificationMatch:
     found: bool
     location: str | None = None  # e.g. "bio", "gist:<id>", "gist:<id>:<filename>"
+    error: str | None = None  # e.g. "user-not-found", "rate-limited", "unavailable"
+
+
+def _is_rate_limited(response: httpx.Response) -> bool:
+    if response.status_code == 429:
+        return True
+    if response.status_code != 403:
+        return False
+    remaining = str(response.headers.get("X-RateLimit-Remaining") or "").strip()
+    if remaining == "0":
+        return True
+    if str(response.headers.get("Retry-After") or "").strip():
+        return True
+    if "rate limit" in response.text.lower():
+        return True
+    return not remaining
+
+
+def _classify_failure(response: httpx.Response | None, *, allow_not_found: bool = False) -> str:
+    if response is None:
+        return "unavailable"
+    if allow_not_found and response.status_code == 404:
+        return "user-not-found"
+    if _is_rate_limited(response):
+        return "rate-limited"
+    return "unavailable"
 
 
 class GitHubIdentityReader:
@@ -23,16 +50,29 @@ class GitHubIdentityReader:
     """
 
     def __init__(
-        self, token: str | Callable[[], str], api_base: str = "https://api.github.com"
+        self,
+        token: str | Callable[[], str],
+        api_base: str = "https://api.github.com",
+        *,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._logger = logging.getLogger(self.__class__.__name__)
         self._token = token
-        self._client = build_github_httpx_client(token, api_base=api_base, timeout=20.0)
+        self._transport = transport
+        if transport is None:
+            self._client = build_github_httpx_client(token, api_base=api_base, timeout=20.0)
+        else:
+            self._client = httpx.Client(
+                base_url=api_base,
+                headers={"Accept": "application/vnd.github+json"},
+                transport=transport,
+                timeout=20.0,
+            )
 
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> "GitHubIdentityReader":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -40,47 +80,74 @@ class GitHubIdentityReader:
 
     def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
         """Search for code in GitHub bio or public gists."""
-        bio = self._fetch_bio(github_user)
+        bio, bio_error = self._fetch_bio(github_user)
+        if bio_error is not None:
+            return VerificationMatch(found=False, error=bio_error)
         if bio and code in bio:
             return VerificationMatch(found=True, location="bio")
 
-        for match in self._search_public_gists(github_user, code):
-            return match
+        return self._search_public_gists(github_user, code)
 
-        return VerificationMatch(found=False, location=None)
-
-    def _fetch_bio(self, github_user: str) -> str | None:
+    def _fetch_bio(self, github_user: str) -> tuple[str | None, str | None]:
         response = self._request("GET", f"/users/{github_user}", params={})
         if response is None or response.status_code != 200:
-            return None
-        data = response.json()
+            return None, _classify_failure(response, allow_not_found=True)
+        try:
+            data = response.json()
+        except ValueError:
+            return None, "unavailable"
+        if not isinstance(data, dict):
+            return None, "unavailable"
         bio = data.get("bio")
-        return bio if isinstance(bio, str) else None
+        return (bio if isinstance(bio, str) else None), None
 
-    def _search_public_gists(self, github_user: str, code: str) -> Iterable[VerificationMatch]:
+    def _search_public_gists(self, github_user: str, code: str) -> VerificationMatch:
         # List public gists for the user.
-        response = self._request("GET", f"/users/{github_user}/gists", params={"per_page": 20, "page": 1})
+        response = self._request(
+            "GET", f"/users/{github_user}/gists", params={"per_page": 20, "page": 1}
+        )
         if response is None or response.status_code != 200:
-            return []
+            return VerificationMatch(found=False, error=_classify_failure(response))
 
-        gists = response.json()
+        try:
+            gists = response.json()
+        except ValueError:
+            return VerificationMatch(found=False, error="unavailable")
         if not isinstance(gists, list):
-            return []
+            return VerificationMatch(found=False, error="unavailable")
 
+        gist_ids: list[str] = []
         for gist in gists[:20]:
+            if not isinstance(gist, dict):
+                continue
             gist_id = gist.get("id")
             if not gist_id:
                 continue
             description = gist.get("description") or ""
             if isinstance(description, str) and code in description:
-                yield VerificationMatch(found=True, location=f"gist:{gist_id}:description")
-                return
+                return VerificationMatch(found=True, location=f"gist:{gist_id}:description")
+            gist_ids.append(str(gist_id))
 
+        lookup_error: str | None = None
+        for gist_id in gist_ids:
             # Fetch gist details to get file raw URLs.
             gist_resp = self._request("GET", f"/gists/{gist_id}", params={})
             if gist_resp is None or gist_resp.status_code != 200:
+                if gist_resp is not None and gist_resp.status_code == 404:
+                    continue
+                err = _classify_failure(gist_resp)
+                if err == "rate-limited":
+                    return VerificationMatch(found=False, error="rate-limited")
+                lookup_error = lookup_error or err
                 continue
-            gist_data = gist_resp.json()
+            try:
+                gist_data = gist_resp.json()
+            except ValueError:
+                lookup_error = lookup_error or "unavailable"
+                continue
+            if not isinstance(gist_data, dict):
+                lookup_error = lookup_error or "unavailable"
+                continue
             files = gist_data.get("files") or {}
             if not isinstance(files, dict):
                 continue
@@ -90,36 +157,43 @@ class GitHubIdentityReader:
                 raw_url = meta.get("raw_url")
                 if not raw_url or not isinstance(raw_url, str):
                     continue
-                if self._raw_contains_code(raw_url, code):
-                    yield VerificationMatch(found=True, location=f"gist:{gist_id}:{filename}")
-                    return
-        return []
+                matched, raw_err = self._raw_contains_code(raw_url, code)
+                if matched:
+                    return VerificationMatch(found=True, location=f"gist:{gist_id}:{filename}")
+                if raw_err == "rate-limited":
+                    return VerificationMatch(found=False, error="rate-limited")
+                if raw_err is not None:
+                    lookup_error = lookup_error or raw_err
+        return VerificationMatch(found=False, location=None, error=lookup_error)
 
-    def _raw_contains_code(self, raw_url: str, code: str) -> bool:
+    def _raw_contains_code(self, raw_url: str, code: str) -> tuple[bool, str | None]:
         # Absolute raw gist URLs must not use the authenticated API client.
         try:
-            with httpx.Client(timeout=20.0) as raw_client:
+            with httpx.Client(timeout=20.0, transport=self._transport) as raw_client:
                 resp = raw_client.get(raw_url, headers={"Accept": "text/plain"})
         except httpx.HTTPError as exc:
-            self._logger.warning("GitHub raw fetch failed", extra={"url": raw_url, "error": str(exc)})
-            return False
-        if resp.status_code != 200:
-            return False
-        text = resp.text
-        # Keep this simple; searching is deterministic.
-        return code in text
+            self._logger.warning(
+                "GitHub raw fetch failed", extra={"url": raw_url, "error": str(exc)}
+            )
+            return False, "unavailable"
+        if resp.status_code == 200:
+            return code in resp.text, None
+        if resp.status_code == 404:
+            return False, None
+        return False, _classify_failure(resp)
 
     def _request(self, method: str, path: str, params: dict | None = None) -> httpx.Response | None:
         try:
             response = self._client.request(method, path, params=params)
         except httpx.HTTPError as exc:
-            self._logger.warning("GitHub identity request failed", extra={"path": path, "error": str(exc)})
-            return None
-        if response.status_code in {401, 403, 404}:
             self._logger.warning(
-                "GitHub identity request denied",
-                extra={"path": path, "status_code": response.status_code},
+                "GitHub identity request failed", extra={"path": path, "error": str(exc)}
             )
             return None
+        if response.status_code != 200:
+            self._logger.warning(
+                "GitHub identity request returned error status",
+                extra={"path": path, "status_code": response.status_code},
+            )
         return response
 

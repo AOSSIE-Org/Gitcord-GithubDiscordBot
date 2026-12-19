@@ -327,16 +327,30 @@ async def verify_link_cmd(interaction: discord.Interaction, github_username: str
                 ephemeral=True,
             )
     else:
+        display_login = github_username.removeprefix("@")
         if location == "expired":
-            await interaction.followup.send(
-                "Verification code expired. Run `/link` again to get a new code.",
-                ephemeral=True,
+            msg = "Verification code expired. Run `/link` again to get a new code."
+        elif location == "user-not-found":
+            msg = (
+                f"GitHub user **{display_login}** was not found. "
+                "Check the username and run `/link` again if needed."
+            )
+        elif location == "rate-limited":
+            msg = (
+                "GitHub is rate-limiting verification requests right now. "
+                "Please wait a few minutes and run `/verify-link` again."
+            )
+        elif location == "unavailable":
+            msg = (
+                "Could not reach GitHub to complete verification right now. "
+                "Please try `/verify-link` again shortly."
             )
         else:
-            await interaction.followup.send(
-                "Code not found yet. Add the code to your GitHub bio or a public gist, then run `/verify-link` again.",
-                ephemeral=True,
+            msg = (
+                "Code not found yet. Add the code to your GitHub bio or a public gist, "
+                "then run `/verify-link` again."
             )
+        await interaction.followup.send(msg, ephemeral=True)
 ```
 
 Possible outcomes:
@@ -348,7 +362,10 @@ Possible outcomes:
 | `True, "gist:<id>:description"` | The code was found in a public gist description. | Verified. |
 | `True, "gist:<id>:<filename>"` | The code was found in a public gist file. | Verified. |
 | `False, "expired"` | The pending claim expired. | Run `/link` again. |
-| `False, None` | The code was not found yet. | Add the code and retry. |
+| `False, "user-not-found"` | GitHub returned `404` for the username. | Check the username and run `/link` again. |
+| `False, "rate-limited"` | GitHub returned `403` (rate limit) or `429`. | Wait and retry verification. |
+| `False, "unavailable"` | GitHub returned an API error or could not be reached. | Retry verification shortly. |
+| `False, None` | GitHub was checked and the code was not found yet. | Add the code and retry. |
 | `ValueError` | There is no matching claim or the claim data is invalid. | Verification failed. |
 
 ## Verification Logic
@@ -378,6 +395,8 @@ def verify_claim(self, discord_user_id: str, github_user: str) -> tuple[bool, st
         return False, "expired"
 
     match: VerificationMatch = self._github.search_verification_code(github_user, code)
+    if match.error is not None:
+        return False, match.error
     if not match.found:
         return False, None
 
@@ -388,6 +407,7 @@ def verify_claim(self, discord_user_id: str, github_user: str) -> tuple[bool, st
 The full implementation also writes audit events for these cases:
 
 - `identity_verification_expired`
+- `identity_verification_failed` (with `reason` set to `user-not-found`, `rate-limited`, or `unavailable`)
 - `identity_verification_not_found`
 - `identity_verified`
 
@@ -400,19 +420,19 @@ The full implementation also writes audit events for these cases:
 class VerificationMatch:
     found: bool
     location: str | None = None
+    error: str | None = None
 ```
 
 ```python
 def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
     """Search for code in GitHub bio or public gists."""
-    bio = self._fetch_bio(github_user)
+    bio, bio_error = self._fetch_bio(github_user)
+    if bio_error is not None:
+        return VerificationMatch(found=False, error=bio_error)
     if bio and code in bio:
         return VerificationMatch(found=True, location="bio")
 
-    for match in self._search_public_gists(github_user, code):
-        return match
-
-    return VerificationMatch(found=False, location=None)
+    return self._search_public_gists(github_user, code)
 ```
 
 The lookup order is:
@@ -423,7 +443,7 @@ The lookup order is:
 4. Fetch gist details with `GET /gists/{gist_id}`.
 5. Fetch each file `raw_url` and search the raw text for the code.
 
-If GitHub returns `401`, `403`, or `404`, the adapter logs a warning and returns no match for that request.
+If `GET /users/{github_user}` returns `404`, the adapter returns `error="user-not-found"`. Rate-limited responses (`429`, or `403` rate-limit replies) return `error="rate-limited"`, and network errors or other non-`200` API responses return `error="unavailable"`. `error=None` with `found=False` is returned only when GitHub was checked successfully and the code was absent.
 
 ## Marking a Link Verified
 
@@ -609,6 +629,7 @@ Events used by this system include:
 
 - `identity_claim_created`
 - `identity_verification_expired`
+- `identity_verification_failed`
 - `identity_verification_not_found`
 - `identity_verified`
 - `identity_unlinked`
