@@ -256,6 +256,7 @@ class PRHealthStatus:
     coderabbit_comment_count: int
     is_draft: bool
     state: str = "open"  # "open" | "merged" | "closed"
+    ci_incomplete: bool = False
 
     @property
     def health_indicator(self) -> str:
@@ -273,9 +274,10 @@ class PRHealthStatus:
             return "blocked"
         if self.review_state == "changes_requested":
             return "blocked"
-        # Safe to merge: CI passing/unknown, approved, mergeable, no CodeRabbit
+        # Safe to merge: CI passing/unknown (when fetch completed), approved, mergeable, no CodeRabbit
         if (
             self.review_state == "approved"
+            and not self.ci_incomplete
             and self.ci_status in ("passing", "unknown")
             and self.mergeable is not False
             and not self.has_coderabbit_comments
@@ -365,11 +367,20 @@ def fetch_pr_health(
     # CI status from check runs
     head_sha = (pr.get("head") or {}).get("sha")
     ci_status = "unknown"
+    ci_incomplete = False
     if head_sha:
         check_runs = github_adapter.get_pull_request_check_runs(
             owner, repo, head_sha
         )
-        ci_status = _compute_ci_status(check_runs)
+        if check_runs is None:
+            ci_incomplete = True
+        else:
+            ci_incomplete = bool(getattr(check_runs, "is_incomplete", False))
+            computed_ci = _compute_ci_status(check_runs)
+            if ci_incomplete and computed_ci != "failing":
+                ci_status = "unknown"
+            else:
+                ci_status = computed_ci
 
     # Check if latest CodeRabbit review is APPROVED
     coderabbit_approved = False
@@ -436,6 +447,7 @@ def fetch_pr_health(
         coderabbit_comment_count=coderabbit_count,
         is_draft=bool(pr.get("draft", False)),
         state="open",
+        ci_incomplete=ci_incomplete,
     )
 
 

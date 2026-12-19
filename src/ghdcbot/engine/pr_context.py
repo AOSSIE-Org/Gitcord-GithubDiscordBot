@@ -158,6 +158,8 @@ def determine_mentor_signal(
     # Check CI status
     if ci_status == "failing":
         return "Blocked by CI"
+    if ci_status == "incomplete":
+        return "Waiting on reviewer"
     
     # Check review state
     states = current_review_states(reviews)
@@ -347,7 +349,10 @@ def fetch_pr_context(
     
     if head_sha:
         check_runs = github_adapter.get_pull_request_check_runs(owner, repo, head_sha)
-        if check_runs:
+        if check_runs is None:
+            ci_status = "incomplete"
+        elif check_runs:
+            is_incomplete = bool(getattr(check_runs, "is_incomplete", False))
             # Determine CI status from check runs
             statuses = [cr.get("status", "").lower() for cr in check_runs]
             conclusions = [
@@ -356,6 +361,8 @@ def fetch_pr_context(
             
             if any(c == "failure" for c in conclusions):
                 ci_status = "failing"
+            elif is_incomplete:
+                ci_status = "incomplete"
             elif any(c == "success" for c in conclusions) and not any(c == "failure" for c in conclusions):
                 ci_status = "success"
             elif any(s == "in_progress" or s == "queued" for s in statuses):
