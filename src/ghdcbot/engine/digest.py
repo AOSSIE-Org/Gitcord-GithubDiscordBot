@@ -129,13 +129,13 @@ def build_digest_pulse(events: Sequence[ContributionEvent]) -> DigestPulse:
     for e in events:
         if e.event_type == "pr_merged":
             prs_merged += 1
-            repos.add(e.repo)
+            repos.add(e.repo.lower())
         elif e.event_type == "issue_closed":
             issues_closed += 1
-            repos.add(e.repo)
+            repos.add(e.repo.lower())
         elif e.event_type == "issue_opened":
             issues_opened += 1
-            repos.add(e.repo)
+            repos.add(e.repo.lower())
     return DigestPulse(
         prs_merged=prs_merged,
         issues_closed=issues_closed,
@@ -171,7 +171,7 @@ def count_new_prs_still_open(events: Sequence[ContributionEvent]) -> int:
             num = int(raw)
         except (TypeError, ValueError):
             continue
-        key = (e.repo, num)
+        key = (e.repo.lower(), num)
         if e.event_type == "pr_opened":
             opened.add(key)
         elif e.event_type in {"pr_merged", "pr_closed"}:
