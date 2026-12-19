@@ -1017,3 +1017,37 @@ def test_leading_at_and_whitespace_are_stripped(tmp_path: Path) -> None:
     assert storage.get_identity_link("d1", "octocat") is not None
     assert svc.verify_claim("d1", "@octocat") == (True, "bio")
     assert github.calls == ["octocat"]
+
+
+def test_creating_or_verifying_claim_preserves_other_users_unlinked_history(
+    tmp_path: Path,
+) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    # 1. Discord user 111 links, verifies, and then unlinks octocat.
+    storage.create_identity_claim("111", "octocat", "CODE111111", expires)
+    storage.mark_identity_verified("111", "octocat")
+    unlink_info = storage.unlink_identity("111", cooldown_hours=0)
+    assert unlink_info is not None
+
+    original_row = storage.get_identity_link("111", "octocat")
+    assert original_row is not None
+    assert original_row["verified"] == 0
+    assert original_row["unlinked_at"] is not None
+    original_unlinked_at = original_row["unlinked_at"]
+
+    # 2. Discord user 222 creates a new claim for octocat; user 111's row must remain.
+    storage.create_identity_claim("222", "octocat", "CODE222222", expires)
+    after_create = storage.get_identity_link("111", "octocat")
+    assert after_create is not None
+    assert after_create["verified"] == 0
+    assert after_create["unlinked_at"] == original_unlinked_at
+
+    # 3. Discord user 222 verifies their claim; user 111's unlinked row must still remain.
+    storage.mark_identity_verified("222", "octocat")
+    after_verify = storage.get_identity_link("111", "octocat")
+    assert after_verify is not None
+    assert after_verify["verified"] == 0
+    assert after_verify["unlinked_at"] == original_unlinked_at
