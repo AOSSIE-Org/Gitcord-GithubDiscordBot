@@ -22,15 +22,36 @@ def test_parse_issue_url_valid() -> None:
     assert parse_issue_url("https://github.com/owner/repo/issues/123/") == ("owner", "repo", 123)
     assert parse_issue_url("github.com/owner/repo/issues/456") == ("owner", "repo", 456)
     assert parse_issue_url("http://github.com/owner/repo/issues/789") == ("owner", "repo", 789)
+    assert parse_issue_url("https://www.github.com/AOSSIE-Org/Gitcord-Bot/issues/42#issuecomment-1") == (
+        "AOSSIE-Org",
+        "Gitcord-Bot",
+        42,
+    )
 
 
 def test_parse_issue_url_invalid() -> None:
-    """Test parsing invalid URLs returns None."""
+    """Test parsing invalid or spoofed URLs returns None."""
     assert parse_issue_url("not a url") is None
     assert parse_issue_url("https://github.com/owner/repo") is None
     assert parse_issue_url("https://github.com/owner/repo/pull/123") is None
     assert parse_issue_url("https://gitlab.com/owner/repo/issues/123") is None
     assert parse_issue_url("") is None
+    assert parse_issue_url("https://evil.example/?next=github.com/owner/repo/issues/123") is None
+    assert parse_issue_url("https://notgithub.com/owner/repo/issues/123") is None
+    assert parse_issue_url("https://github.com@evil.example/owner/repo/issues/123") is None
+    assert parse_issue_url("https://github.com/../repo/issues/123") is None
+    assert parse_issue_url("https://github.com/owner/repo/issues/0") is None
+    assert parse_issue_url("ftp://github.com/owner/repo/issues/123") is None
+    assert parse_issue_url("https://@github.com/owner/repo/issues/123") is None
+    assert parse_issue_url("https://:@github.com/owner/repo/issues/123") is None
+    assert parse_issue_url("https://github.com:abc/owner/repo/issues/123") is None
+    assert parse_issue_url("https://github.com:65536/owner/repo/issues/123") is None
+    assert parse_issue_url("https://github.com/owner//repo/issues/123") is None
+    assert parse_issue_url("https://github.com/owner/repo/issues/123//") is None
+    assert parse_issue_url("https://github.com/owner/repo/issues/²") is None
+    assert parse_issue_url("https://github.com/owner/repo/issues/123;garbage") is None
+    assert parse_issue_url("https://github.com/owner/repo/issues/123;") is None
+    assert parse_issue_url(None) is None  # type: ignore[arg-type]
 
 
 def test_fetch_issue_context_success() -> None:

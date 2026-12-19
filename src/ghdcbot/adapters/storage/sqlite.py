@@ -221,7 +221,7 @@ class SqliteStorage:
         stored = 0
         with self._connect() as conn:
             for event in events:
-                if _merge_already_stored(conn, event):
+                if _pr_event_already_stored(conn, event):
                     continue
                 created_at = _ensure_utc(event.created_at).isoformat()
                 payload_json = json.dumps(event.payload, separators=(",", ":"))
@@ -293,35 +293,63 @@ class SqliteStorage:
                 (start_utc.isoformat(), end_utc.isoformat()),
             ).fetchall()
 
-        summaries: dict[str, dict[str, int]] = {}
-        for row in rows:
-            user = row["github_user"]
-            event_type = row["event_type"]
-            bucket = summaries.setdefault(
-                user,
-                {
-                    "issues_opened": 0,
-                    "prs_opened": 0,
-                    "prs_merged": 0,
-                    "prs_reviewed": 0,
-                    "comments": 0,
-                    "total_score": 0,
-                },
-            )
-            if event_type == "issue_opened":
-                bucket["issues_opened"] += 1
-            elif event_type == "pr_opened":
-                bucket["prs_opened"] += 1
-            elif event_type == "pr_merged":
-                bucket["prs_merged"] += 1
-            elif event_type == "pr_reviewed":
-                bucket["prs_reviewed"] += 1
-            elif event_type == "comment":
-                bucket["comments"] += 1
+            display_users: dict[str, str] = {}
+            summaries: dict[str, dict[str, int]] = {}
+            for row in rows:
+                raw_user = (row["github_user"] or "").strip()
+                user_key = raw_user.lower()
+                if not user_key:
+                    continue
+                if user_key not in display_users or (
+                    raw_user != user_key and display_users[user_key] == user_key
+                ):
+                    display_users[user_key] = raw_user
+
+                event_type = row["event_type"]
+                bucket = summaries.setdefault(
+                    user_key,
+                    {
+                        "issues_opened": 0,
+                        "prs_opened": 0,
+                        "prs_merged": 0,
+                        "prs_reviewed": 0,
+                        "comments": 0,
+                        "total_score": 0,
+                    },
+                )
+                if event_type == "issue_opened":
+                    bucket["issues_opened"] += 1
+                elif event_type == "pr_opened":
+                    bucket["prs_opened"] += 1
+                elif event_type == "pr_merged":
+                    bucket["prs_merged"] += 1
+                elif event_type == "pr_reviewed":
+                    bucket["prs_reviewed"] += 1
+                elif event_type == "comment":
+                    bucket["comments"] += 1
+
+            if display_users:
+                placeholders = ",".join("?" for _ in display_users)
+                try:
+                    id_rows = conn.execute(
+                        f"""
+                        SELECT github_user, github_user_normalized
+                        FROM identity_links
+                        WHERE github_user_normalized IN ({placeholders}) AND verified = 1
+                        """,
+                        list(display_users.keys()),
+                    ).fetchall()
+                    for id_row in id_rows:
+                        canon = (id_row["github_user"] or "").strip()
+                        norm = (id_row["github_user_normalized"] or "").strip().lower()
+                        if canon and norm in display_users:
+                            display_users[norm] = canon
+                except (sqlite3.OperationalError, sqlite3.DatabaseError):
+                    pass
 
         return [
             ContributionSummary(
-                github_user=user,
+                github_user=display_users.get(user_key, user_key),
                 issues_opened=counts["issues_opened"],
                 prs_opened=counts["prs_opened"],
                 prs_merged=counts["prs_merged"],
@@ -331,7 +359,7 @@ class SqliteStorage:
                 period_start=start_utc,
                 period_end=end_utc,
             )
-            for user, counts in sorted(summaries.items(), key=lambda item: item[0])
+            for user_key, counts in sorted(summaries.items(), key=lambda item: item[0])
         ]
 
     def upsert_scores(self, scores: Sequence[Score]) -> None:
@@ -1182,6 +1210,46 @@ class SqliteStorage:
             "updated_at": row[9],
         }
 
+    def get_issue_author(self, repo: str, issue_number: int) -> str | None:
+        """Return cached GitHub author login for an issue from local storage, or None."""
+        target = int(issue_number)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT author_github
+                FROM issue_channel_announcements
+                WHERE repo = ? AND issue_number = ?
+                """,
+                (repo, target),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0]).strip() or None
+
+            rows = conn.execute(
+                """
+                SELECT github_user, payload_json
+                FROM contributions
+                WHERE repo = ? AND event_type = 'issue_opened'
+                ORDER BY id DESC
+                """,
+                (repo,),
+            ).fetchall()
+        for contrib_row in rows:
+            try:
+                payload = json.loads(contrib_row[1])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_num = payload.get("issue_number")
+            try:
+                if raw_num is not None and int(raw_num) == target:
+                    author = str(contrib_row[0] or "").strip()
+                    return author or None
+            except (TypeError, ValueError):
+                continue
+        return None
+
     def update_issue_channel_announcement(
         self,
         repo: str,
@@ -1365,7 +1433,8 @@ class SqliteStorage:
         verified_int = 1 if verified else 0
         
         with self._connect() as conn:
-            # Preserve existing verified=1 on update unless caller sets verified=True.
+            # Preserve existing verified=1 only when the handle is unchanged
+            # (case-insensitive) or caller explicitly sets verified=True.
             conn.execute(
                 """
                 INSERT INTO social_profiles
@@ -1377,7 +1446,9 @@ class SqliteStorage:
                     display_value = excluded.display_value,
                     verified = CASE
                         WHEN excluded.verified = 1 THEN 1
-                        ELSE social_profiles.verified
+                        WHEN LOWER(social_profiles.profile_handle) = LOWER(excluded.profile_handle)
+                            THEN social_profiles.verified
+                        ELSE 0
                     END,
                     updated_at = excluded.updated_at
                 """,
@@ -1510,6 +1581,30 @@ class SqliteStorage:
         
         return dict(row) if row else None
 
+    def _select_canonical_inactivity_row(
+        self,
+        conn: sqlite3.Connection,
+        repo: str,
+        issue_number: int,
+        clean_user: str,
+    ) -> sqlite3.Row | None:
+        """Select the canonical inactivity row across any legacy case-variant rows."""
+        return conn.execute(
+            """
+            SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
+                   last_checked_at, reminder_sent_at, escalated_at, status
+            FROM issue_inactivity_tracking
+            WHERE repo = ? AND issue_number = ? AND LOWER(github_user) = ?
+            ORDER BY assigned_at DESC,
+                     last_activity_at DESC,
+                     last_checked_at DESC,
+                     CASE WHEN github_user = LOWER(github_user) THEN 0 ELSE 1 END ASC,
+                     github_user ASC
+            LIMIT 1
+            """,
+            (repo, issue_number, clean_user),
+        ).fetchone()
+
     def track_issue_assignment(
         self,
         repo: str,
@@ -1518,25 +1613,50 @@ class SqliteStorage:
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
     ) -> None:
-        """Upsert an issue assignment for inactivity tracking."""
+        """Upsert an issue assignment for inactivity tracking (case-insensitive on github_user)."""
+        clean_user = (github_user or "").strip().lower()
         assigned_str = _ensure_utc(assigned_at).isoformat()
         act_str = _ensure_utc(last_activity_at or assigned_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is not None:
+                stored_user = existing["github_user"]
+                if existing["status"] in ("unassigned", "resolved"):
+                    conn.execute(
+                        """
+                        UPDATE issue_inactivity_tracking
+                        SET assigned_at = ?,
+                            last_activity_at = ?,
+                            last_checked_at = ?,
+                            reminder_sent_at = NULL,
+                            escalated_at = NULL,
+                            status = 'assigned'
+                        WHERE repo = ? AND issue_number = ? AND github_user = ?
+                        """,
+                        (assigned_str, act_str, now_str, repo, issue_number, stored_user),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE issue_inactivity_tracking
+                        SET last_checked_at = ?
+                        WHERE repo = ? AND issue_number = ? AND github_user = ?
+                        """,
+                        (now_str, repo, issue_number, stored_user),
+                    )
+                return
+
             conn.execute(
                 """
                 INSERT INTO issue_inactivity_tracking
                     (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
                 VALUES (?, ?, ?, ?, ?, ?, 'assigned')
-                ON CONFLICT(repo, issue_number, github_user) DO UPDATE SET
-                    last_checked_at = excluded.last_checked_at,
-                    assigned_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN excluded.assigned_at ELSE issue_inactivity_tracking.assigned_at END,
-                    last_activity_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN excluded.last_activity_at ELSE issue_inactivity_tracking.last_activity_at END,
-                    reminder_sent_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN NULL ELSE issue_inactivity_tracking.reminder_sent_at END,
-                    escalated_at = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN NULL ELSE issue_inactivity_tracking.escalated_at END,
-                    status = CASE WHEN issue_inactivity_tracking.status IN ('unassigned', 'resolved') THEN 'assigned' ELSE issue_inactivity_tracking.status END
                 """,
-                (repo, issue_number, github_user, assigned_str, act_str, now_str),
+                (repo, issue_number, clean_user, assigned_str, act_str, now_str),
             )
 
     def reset_issue_inactivity_tracking(
@@ -1547,26 +1667,39 @@ class SqliteStorage:
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
     ) -> None:
-        """Reset tracking for a re-assigned contributor."""
+        """Reset tracking for a re-assigned contributor (case-insensitive on github_user)."""
+        clean_user = (github_user or "").strip().lower()
         assigned_str = _ensure_utc(assigned_at).isoformat()
         act_str = _ensure_utc(last_activity_at or assigned_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO issue_inactivity_tracking
-                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned')
-                ON CONFLICT(repo, issue_number, github_user) DO UPDATE SET
-                    assigned_at = excluded.assigned_at,
-                    last_activity_at = excluded.last_activity_at,
-                    last_checked_at = excluded.last_checked_at,
-                    reminder_sent_at = NULL,
-                    escalated_at = NULL,
-                    status = 'assigned'
-                """,
-                (repo, issue_number, github_user, assigned_str, act_str, now_str),
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
             )
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE issue_inactivity_tracking
+                    SET assigned_at = ?,
+                        last_activity_at = ?,
+                        last_checked_at = ?,
+                        reminder_sent_at = NULL,
+                        escalated_at = NULL,
+                        status = 'assigned'
+                    WHERE repo = ? AND issue_number = ? AND github_user = ?
+                    """,
+                    (assigned_str, act_str, now_str, repo, issue_number, existing["github_user"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO issue_inactivity_tracking
+                        (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned')
+                    """,
+                    (repo, issue_number, clean_user, assigned_str, act_str, now_str),
+                )
 
     def update_issue_inactivity_activity(
         self,
@@ -1576,9 +1709,16 @@ class SqliteStorage:
         activity_at: datetime,
     ) -> None:
         """Update last_activity_at when contributor activity is detected, resetting status to 'assigned'."""
+        clean_user = (github_user or "").strip().lower()
         act_str = _ensure_utc(activity_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is None:
+                return
             conn.execute(
                 """
                 UPDATE issue_inactivity_tracking
@@ -1588,7 +1728,7 @@ class SqliteStorage:
                     reminder_sent_at = NULL
                 WHERE repo = ? AND issue_number = ? AND github_user = ?
                 """,
-                (act_str, now_str, repo, issue_number, github_user),
+                (act_str, now_str, repo, issue_number, existing["github_user"]),
             )
 
     def record_issue_inactivity_reminder(
@@ -1599,9 +1739,16 @@ class SqliteStorage:
         reminder_sent_at: datetime,
     ) -> None:
         """Record that a reminder DM has been sent."""
+        clean_user = (github_user or "").strip().lower()
         rem_str = _ensure_utc(reminder_sent_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is None:
+                return
             conn.execute(
                 """
                 UPDATE issue_inactivity_tracking
@@ -1610,7 +1757,7 @@ class SqliteStorage:
                     status = 'reminded'
                 WHERE repo = ? AND issue_number = ? AND github_user = ?
                 """,
-                (rem_str, now_str, repo, issue_number, github_user),
+                (rem_str, now_str, repo, issue_number, existing["github_user"]),
             )
 
     def record_issue_inactivity_escalation(
@@ -1622,9 +1769,16 @@ class SqliteStorage:
         status: str = "unassigned",
     ) -> None:
         """Record that an issue has been escalated / unassigned."""
+        clean_user = (github_user or "").strip().lower()
         esc_str = _ensure_utc(escalated_at).isoformat()
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
+            if existing is None:
+                return
             conn.execute(
                 """
                 UPDATE issue_inactivity_tracking
@@ -1633,7 +1787,7 @@ class SqliteStorage:
                     status = ?
                 WHERE repo = ? AND issue_number = ? AND github_user = ?
                 """,
-                (esc_str, now_str, status, repo, issue_number, github_user),
+                (esc_str, now_str, status, repo, issue_number, existing["github_user"]),
             )
 
     def get_issue_inactivity_record(
@@ -1642,17 +1796,12 @@ class SqliteStorage:
         issue_number: int,
         github_user: str,
     ) -> dict | None:
-        """Get tracking record for a specific assignment."""
+        """Get tracking record for a specific assignment (case-insensitive on github_user)."""
+        clean_user = (github_user or "").strip().lower()
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                       last_checked_at, reminder_sent_at, escalated_at, status
-                FROM issue_inactivity_tracking
-                WHERE repo = ? AND issue_number = ? AND github_user = ?
-                """,
-                (repo, issue_number, github_user),
-            ).fetchone()
+            row = self._select_canonical_inactivity_row(
+                conn, repo, issue_number, clean_user
+            )
             return dict(row) if row else None
 
     def list_active_issue_inactivity_trackers(
@@ -1695,13 +1844,14 @@ class SqliteStorage:
         now_str = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             if github_user:
+                clean_user = github_user.strip().lower()
                 conn.execute(
                     """
                     UPDATE issue_inactivity_tracking
                     SET status = ?, last_checked_at = ?
-                    WHERE repo = ? AND issue_number = ? AND github_user = ?
+                    WHERE repo = ? AND issue_number = ? AND LOWER(github_user) = ?
                     """,
-                    (status, now_str, repo, issue_number, github_user),
+                    (status, now_str, repo, issue_number, clean_user),
                 )
             else:
                 conn.execute(
@@ -1714,14 +1864,15 @@ class SqliteStorage:
                 )
 
 
-def _merge_already_stored(conn: sqlite3.Connection, event: ContributionEvent) -> bool:
-    """Whether this ``pr_merged`` event repeats a merge that is already stored.
+def _pr_event_already_stored(conn: sqlite3.Connection, event: ContributionEvent) -> bool:
+    """Whether this ``pr_opened`` or ``pr_merged`` event repeats one already stored.
 
-    A pull request merges once, but re-reading it (for example when a repo is retried after
-    an incomplete sync) can yield a different payload, such as an edited title, so the
-    payload-based dedupe key alone would store the merge twice and double count it.
+    A pull request opens and merges once, but re-reading it (for example when a repo is
+    retried after an incomplete sync, or after its title/body is edited) can yield a
+    different payload, so the payload-based dedupe key alone would store it twice and
+    double count it.
     """
-    if event.event_type != "pr_merged":
+    if event.event_type not in {"pr_opened", "pr_merged"}:
         return False
     pr_number = event.payload.get("pr_number")
     if pr_number is None:
@@ -1729,11 +1880,11 @@ def _merge_already_stored(conn: sqlite3.Connection, event: ContributionEvent) ->
     row = conn.execute(
         """
         SELECT 1 FROM contributions
-        WHERE event_type = 'pr_merged' AND repo = ?
+        WHERE event_type = ? AND repo = ?
           AND json_extract(payload_json, '$.pr_number') = ?
         LIMIT 1
         """,
-        (event.repo, pr_number),
+        (event.event_type, event.repo, pr_number),
     ).fetchone()
     return row is not None
 

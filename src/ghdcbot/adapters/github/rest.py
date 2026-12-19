@@ -1439,17 +1439,21 @@ class GitHubRestAdapter:
                 if created_at and created_at >= since:
                     pr_author = pr.get("user") or {}
                     pr_author_login = pr_author.get("login") or "<deleted>"
+                    linked_issue_numbers = _extract_linked_issue_numbers(pr.get("body") or "")
+                    pr_opened_payload: dict = {
+                        "pr_number": pr["number"],
+                        "title": pr.get("title"),
+                        "created_at": pr.get("created_at"),
+                    }
+                    if linked_issue_numbers:
+                        pr_opened_payload["linked_issue_numbers"] = linked_issue_numbers
                     pr_events.append(
                         ContributionEvent(
                             github_user=pr_author_login,
                             event_type="pr_opened",
                             repo=repo,
                             created_at=created_at,
-                            payload={
-                                "pr_number": pr["number"],
-                                "title": pr.get("title"),
-                                "created_at": pr.get("created_at"),
-                            },
+                            payload=pr_opened_payload,
                         )
                     )
                     pr_opened_count += 1
@@ -2799,13 +2803,15 @@ def _apply_repo_filter(
         return []
 
     names = {name.strip() for name in repo_filter.names}
-    repo_names = {repo["name"] for repo in repos}
+    # GitHub repository names are case-insensitive, so match them the same way
+    # as is_repo_allowed does (e.g. "gitcord" in the config matches "Gitcord").
+    names_lower = {name.lower() for name in names}
     if repo_filter.mode == "allow":
-        allowed = [repo for repo in repos if repo["name"] in names]
-        skipped = sorted(repo_names - names)
+        allowed = [repo for repo in repos if repo["name"].lower() in names_lower]
     else:
-        allowed = [repo for repo in repos if repo["name"] not in names]
-        skipped = sorted(repo_names & names)
+        allowed = [repo for repo in repos if repo["name"].lower() not in names_lower]
+    allowed_names = {repo["name"] for repo in allowed}
+    skipped = sorted(repo["name"] for repo in repos if repo["name"] not in allowed_names)
 
     logger.info(
         "Applied repo filter",

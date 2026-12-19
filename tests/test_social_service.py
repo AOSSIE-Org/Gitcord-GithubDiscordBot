@@ -124,6 +124,46 @@ class TestSetProfile:
         assert profile2.profile_handle == "new_user"
         assert profile1.created_at == profile2.created_at  # Same creation time
 
+    @pytest.mark.asyncio
+    async def test_changing_handle_resets_verified_status(self, service):
+        """Should reset verified=False when updating to a different handle"""
+        service.storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="alice",
+            display_value="https://x.com/alice",
+            verified=True,
+        )
+
+        updated = await service.set_profile(
+            discord_user_id="123456",
+            platform="x",
+            input_value="bob",
+        )
+
+        assert updated.profile_handle == "bob"
+        assert updated.verified is False
+
+    @pytest.mark.asyncio
+    async def test_same_handle_preserves_verified_status(self, service):
+        """Should preserve verified=True when updating with the same handle"""
+        service.storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="alice",
+            display_value="https://x.com/alice",
+            verified=True,
+        )
+
+        updated = await service.set_profile(
+            discord_user_id="123456",
+            platform="x",
+            input_value="https://x.com/alice",
+        )
+
+        assert updated.profile_handle == "alice"
+        assert updated.verified is True
+
 
 class TestGetProfile:
     """Tests for get_profile method"""
