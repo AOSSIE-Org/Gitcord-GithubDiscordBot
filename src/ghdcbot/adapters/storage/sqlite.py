@@ -563,6 +563,7 @@ class SqliteStorage:
         now = datetime.now(timezone.utc).isoformat()
         gh_norm = github_user.strip().lower()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT discord_user_id
