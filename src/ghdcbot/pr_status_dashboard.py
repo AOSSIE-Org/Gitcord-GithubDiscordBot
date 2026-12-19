@@ -21,6 +21,7 @@ from ghdcbot.engine.pr_status import (
     fetch_all_open_pr_health,
     format_all_pr_status,
     format_single_pr_status,
+    sanitize_discord_title,
     sort_and_count_pr_statuses,
     truncate_text,
 )
@@ -109,7 +110,7 @@ def _format_embed_entry_block(status: PRHealthStatus) -> list[str]:
     if status.is_draft:
         detail_chips.append("`Draft`")
 
-    title_text = truncate_text(status.title, 60)
+    title_text = truncate_text(sanitize_discord_title(status.title), 60)
     repo_pr = f"{status.repo}#{status.number}"
     link_md = f"[{repo_pr}](<{status.html_url}>)" if status.html_url else repo_pr
     author_chip = f"`@{status.author}` • " if status.author else ""
@@ -127,12 +128,19 @@ def _build_pr_status_embeds_full(
     total: int = 0,
     filter_health: str | None = None,
     display_skip: int = 0,
+    *,
+    all_counts: dict[str, int] | None = None,
+    total_all: int | None = None,
 ) -> tuple[list[discord.Embed], int, int]:
     """Build dashboard embeds honoring Discord's per-embed and combined char limits.
 
+    When ``all_counts`` and ``total_all`` are provided, summary counts and headers
+    reflect the complete open-PR set while ``statuses`` holds the current page slice.
     Returns ``(embeds, entries_shown, omitted_this_page)``.
     """
-    _, counts, filtered = sort_and_count_pr_statuses(statuses, filter_health=filter_health)
+    _, page_counts, filtered = sort_and_count_pr_statuses(statuses, filter_health=filter_health)
+    counts = all_counts if all_counts is not None else page_counts
+    overall_total = total_all if total_all is not None else total
     color = _health_color(counts)
 
     title = "📊 PR Status Dashboard"
@@ -140,9 +148,32 @@ def _build_pr_status_embeds_full(
         label = HEALTH_LABEL.get(filter_health, filter_health)
         title += f" • Filtered: {label}"
 
-    desc_lines = [
-        f"Showing **{len(filtered)}** of **{total}** open pull requests across **{org}**",
-    ]
+    if not filtered:
+        showing_line = (
+            f"Showing **0** of **{overall_total}** open pull requests across **{org}**"
+        )
+    elif all_counts is not None and filter_health:
+        if total > len(filtered) or skip > 0:
+            showing_line = (
+                f"Showing **{skip + 1}–{skip + len(filtered)}** of **{total}** matching "
+                f"(**{overall_total}** total open) across **{org}**"
+            )
+        else:
+            showing_line = (
+                f"Showing **{len(filtered)}** matching "
+                f"(**{overall_total}** total open) across **{org}**"
+            )
+    elif all_counts is not None and (total > len(filtered) or skip > 0):
+        showing_line = (
+            f"Showing **{skip + 1}–{skip + len(filtered)}** of **{total}** "
+            f"open pull requests across **{org}**"
+        )
+    else:
+        showing_line = (
+            f"Showing **{len(filtered)}** of **{total}** open pull requests across **{org}**"
+        )
+
+    desc_lines = [showing_line]
     summary_parts = []
     if counts["blocked"] > 0:
         summary_parts.append(f"🔴 **{counts['blocked']}** blocked")
@@ -158,7 +189,7 @@ def _build_pr_status_embeds_full(
 
     if not filtered:
         filter_label = HEALTH_LABEL.get(filter_health, filter_health) if filter_health else ""
-        if total == 0:
+        if overall_total == 0:
             desc_lines.append("*No open pull requests found.*")
         elif filter_health:
             desc_lines.append(f"*No open PRs currently matching filter '{filter_label}'.*")
@@ -262,6 +293,9 @@ def build_pr_status_embeds(
     total: int = 0,
     filter_health: str | None = None,
     display_skip: int = 0,
+    *,
+    all_counts: dict[str, int] | None = None,
+    total_all: int | None = None,
 ) -> list[discord.Embed]:
     """Build dashboard embeds for the current server and display page."""
     embeds, _, _ = _build_pr_status_embeds_full(
@@ -271,6 +305,8 @@ def build_pr_status_embeds(
         total=total,
         filter_health=filter_health,
         display_skip=display_skip,
+        all_counts=all_counts,
+        total_all=total_all,
     )
     return embeds
 
@@ -288,15 +324,21 @@ def build_pr_status_embed(
     )[0]
 
 
-def build_single_pr_embed(status: PRHealthStatus, org: str) -> discord.Embed:
+def build_single_pr_embed(
+    status: PRHealthStatus,
+    org: str,
+    *,
+    footer_text: str = "Gitcord • Use 'Back to Dashboard' to return",
+) -> discord.Embed:
     """Build a detailed health card embed for a single pull request."""
     color = _HEALTH_COLORS.get(status.health_indicator, _DEFAULT_COLOR)
     health_label = HEALTH_LABEL.get(status.health_indicator, "Unknown")
+    safe_title = sanitize_discord_title(status.title)
 
     embed = discord.Embed(
         title=f"📋 PR Health: {status.repo}#{status.number}",
         url=status.html_url if status.html_url else None,
-        description=f"**{truncate_text(status.title, 80)}**",
+        description=f"**{truncate_text(safe_title, 80)}**",
         color=color,
     )
     if status.repo:
@@ -348,8 +390,36 @@ def build_single_pr_embed(status: PRHealthStatus, org: str) -> discord.Embed:
         if status.is_draft:
             embed.add_field(name="Draft", value="📝 Yes", inline=True)
 
-    embed.set_footer(text="Gitcord • Use 'Back to Dashboard' to return")
+    embed.set_footer(text=footer_text)
     return embed
+
+
+async def send_single_pr_status(
+    interaction: discord.Interaction,
+    status: PRHealthStatus,
+    org: str,
+) -> None:
+    """Send a single-PR embed response, falling back to plain text on failure."""
+    embed = build_single_pr_embed(status, org, footer_text="Gitcord • PR Health")
+    view = discord.ui.View()
+    if status.html_url:
+        view.add_item(
+            discord.ui.Button(
+                label="Open on GitHub",
+                url=status.html_url,
+                style=discord.ButtonStyle.link,
+                emoji="🔗",
+            )
+        )
+    try:
+        kwargs: dict[str, Any] = {"embed": embed, "ephemeral": True}
+        if view.children:
+            kwargs["view"] = view
+        await interaction.followup.send(**kwargs)
+    except Exception:
+        logger.debug("Single-PR embed send failed; falling back to plain text", exc_info=True)
+        message = format_single_pr_status(status, org)
+        await interaction.followup.send(message, ephemeral=True, suppress_embeds=True)
 
 
 async def _edit_interaction_with_fallback(
@@ -526,6 +596,21 @@ class PRStatusView(discord.ui.View):
         btn.callback = callback  # type: ignore[method-assign]
         self.add_item(btn)
 
+    def _get_page_context(
+        self,
+    ) -> tuple[dict[str, int], list[PRHealthStatus], list[PRHealthStatus], int]:
+        """Compute full-set counts, filtered PRs, current page slice, and overall total."""
+        _, counts, filtered = sort_and_count_pr_statuses(
+            self.statuses, filter_health=self.active_filter
+        )
+        filtered_total = len(filtered)
+        if filtered_total == 0:
+            self.skip = 0
+        elif self.skip >= filtered_total:
+            self.skip = ((filtered_total - 1) // PR_STATUS_MAX_PRS) * PR_STATUS_MAX_PRS
+        page_slice = filtered[self.skip : self.skip + PR_STATUS_MAX_PRS]
+        return counts, filtered, page_slice, max(self.total, len(self.statuses))
+
     def _build_components(self) -> None:
         self.clear_items()
 
@@ -556,27 +641,30 @@ class PRStatusView(discord.ui.View):
             return
 
         org = self.config.github.org
-        _, counts, filtered = sort_and_count_pr_statuses(
-            self.statuses, filter_health=self.active_filter
-        )
+        counts, filtered, page_statuses, total_all = self._get_page_context()
+        filtered_total = len(filtered)
         _, entries_shown, omitted_this_page = _build_pr_status_embeds_full(
-            self.statuses,
+            page_statuses,
             org,
             skip=self.skip,
-            total=self.total,
+            total=filtered_total,
             filter_health=self.active_filter,
             display_skip=self.display_skip,
+            all_counts=counts,
+            total_all=total_all,
         )
 
         # Align dropdown options with the entries rendered on the current display page.
-        page_slice = filtered[self.display_skip :] if self.display_skip > 0 else filtered
+        display_slice = (
+            page_statuses[self.display_skip :] if self.display_skip > 0 else page_statuses
+        )
         if entries_shown > 0:
-            page_slice = page_slice[:entries_shown]
-        dropdown_items = page_slice[:_MAX_DROPDOWN_OPTIONS]
+            display_slice = display_slice[:entries_shown]
+        dropdown_items = display_slice[:_MAX_DROPDOWN_OPTIONS]
         if dropdown_items:
             options = [
                 discord.SelectOption(
-                    label=f"#{s.number}: {truncate_text(s.title, 40)}",
+                    label=f"#{s.number}: {truncate_text(sanitize_discord_title(s.title), 40)}",
                     value=f"{s.repo}:{s.number}",
                     description=truncate_text(
                         f"{s.repo} · {REVIEW_LABEL.get(s.review_state, s.review_state)}",
@@ -588,7 +676,7 @@ class PRStatusView(discord.ui.View):
             ]
             self.add_item(PRSelectDropdown(self, options))
 
-        # Row 1: Health filter buttons
+        # Row 1: Health filter buttons (max 5 per Discord ActionRow)
         filter_specs: list[tuple[str, str | None, str, discord.ButtonStyle, int]] = [
             ("All", None, "📋", discord.ButtonStyle.primary, len(self.statuses)),
             ("Blocked", "blocked", "🔴", discord.ButtonStyle.danger, counts["blocked"]),
@@ -600,6 +688,7 @@ class PRStatusView(discord.ui.View):
                 counts["needs_attention"],
             ),
             ("Safe", "safe_to_merge", "🟢", discord.ButtonStyle.success, counts["safe_to_merge"]),
+            ("Draft", "draft", "⬜", discord.ButtonStyle.primary, counts["draft"]),
         ]
         for label_prefix, health_key, emoji, active_style, count in filter_specs:
             if health_key is not None and count <= 0:
@@ -613,7 +702,7 @@ class PRStatusView(discord.ui.View):
                 callback=lambda i, hk=health_key: self._apply_filter(i, hk),
             )
 
-        # Row 2: Action & server-page navigation buttons
+        # Row 2: Action & filtered-set pagination buttons
         self._add_action_button(
             label="Refresh",
             style=discord.ButtonStyle.secondary,
@@ -634,14 +723,18 @@ class PRStatusView(discord.ui.View):
             emoji="⬅️",
             disabled=(self.skip <= 0),
             row=2,
-            callback=lambda i: self._send_dashboard(i, skip=max(0, self.skip - PR_STATUS_MAX_PRS)),
+            callback=lambda i: self._show_page(
+                i, skip=max(0, self.skip - PR_STATUS_MAX_PRS)
+            ),
         )
         self._add_action_button(
             label="Next",
             style=discord.ButtonStyle.secondary,
             emoji="➡️",
             custom_id="pr_status_next_page",
-            disabled=(self.total <= 0 or (self.skip + PR_STATUS_MAX_PRS) >= self.total),
+            disabled=(
+                filtered_total <= 0 or (self.skip + PR_STATUS_MAX_PRS) >= filtered_total
+            ),
             row=2,
             callback=lambda i: self.next_page(i),
         )
@@ -664,30 +757,48 @@ class PRStatusView(discord.ui.View):
 
     def _render_dashboard_payload(self) -> tuple[list[discord.Embed], list[str]]:
         org = self.config.github.org
+        counts, filtered, page_statuses, total_all = self._get_page_context()
+        filtered_total = len(filtered)
         embeds = build_pr_status_embeds(
-            self.statuses,
+            page_statuses,
             org,
             skip=self.skip,
-            total=self.total,
+            total=filtered_total,
             filter_health=self.active_filter,
             display_skip=self.display_skip,
+            all_counts=counts,
+            total_all=total_all,
         )
         messages = format_all_pr_status(
-            self.statuses,
+            page_statuses,
             org,
             skip=self.skip,
-            total=self.total,
+            total=filtered_total,
             filter_health=self.active_filter,
+            all_counts=counts,
+            total_all=total_all,
         )
         if not messages:
             messages = ["📋 **PR Status Dashboard**\n\nNo open PRs found."]
         return embeds, messages
+
+    async def _show_page(self, interaction: discord.Interaction, *, skip: int) -> None:
+        """Paginate across the already-fetched filtered PR set without re-fetching."""
+        self.skip = max(0, skip)
+        self.display_skip = 0
+        self._display_history.clear()
+        self._build_components()
+        embeds, messages = self._render_dashboard_payload()
+        await _edit_interaction_with_fallback(
+            interaction, view=self, embeds=embeds, fallback_messages=messages
+        )
 
     async def _apply_filter(self, interaction: discord.Interaction, health_key: str | None) -> None:
         if health_key is None:
             self.active_filter = None
         else:
             self.active_filter = None if self.active_filter == health_key else health_key
+        self.skip = 0
         self.display_skip = 0
         self._display_history.clear()
         self._build_components()
@@ -751,8 +862,8 @@ class PRStatusView(discord.ui.View):
                 self.github_adapter,
                 self.config.github.org,
                 coderabbit_logins,
-                PR_STATUS_MAX_PRS,
-                skip,
+                None,
+                0,
                 self.repo,
             )
         except Exception:
@@ -818,7 +929,10 @@ class PRStatusView(discord.ui.View):
     async def next_page(
         self, interaction: discord.Interaction, button: discord.ui.Button | None = None
     ) -> None:
-        await self._send_dashboard(interaction, skip=self.skip + PR_STATUS_MAX_PRS)
+        if self.statuses:
+            await self._show_page(interaction, skip=self.skip + PR_STATUS_MAX_PRS)
+        else:
+            await self._send_dashboard(interaction, skip=self.skip + PR_STATUS_MAX_PRS)
 
     async def specific_pr(
         self, interaction: discord.Interaction, button: discord.ui.Button | None = None

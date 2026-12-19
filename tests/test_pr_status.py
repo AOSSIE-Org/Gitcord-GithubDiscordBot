@@ -2578,5 +2578,171 @@ class TestPRStatusUINavigation:
 
         with patch("ghdcbot.bot.PRStatusModal._lookup", new_callable=AsyncMock) as mock_lookup:
             await pr_status_cmd.callback(interaction, repo="test-repo", pr_number=141)
-            mock_lookup.assert_awaited_once_with(interaction, 141)
+            mock_lookup.assert_awaited_once_with(interaction, 141, use_embed=True)
         assert pr_status_guard._pr_status_in_flight == set()
+
+    @pytest.mark.asyncio
+    async def test_pr_status_cmd_landing_rejects_disallowed_repo(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import discord
+
+        from ghdcbot.bot import run_bot
+        from ghdcbot.config.models import (
+            BotConfig,
+            DiscordConfig,
+            GitHubConfig,
+            RepoFilterConfig,
+            RuntimeConfig,
+        )
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                repos=RepoFilterConfig(mode="allow", names=["allowed-repo"]),
+            ),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        captured = []
+        orig_tree_init = discord.app_commands.CommandTree.__init__
+
+        def mock_tree_init(tree_self: Any, client: Any) -> None:
+            captured.append(tree_self)
+            orig_tree_init(tree_self, client)
+
+        with (
+            patch("ghdcbot.bot.load_config", return_value=cfg),
+            patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+            patch("ghdcbot.bot.build_adapter"),
+            patch("ghdcbot.bot.GitHubIdentityReader"),
+            patch("ghdcbot.bot.IdentityLinkService"),
+            patch("ghdcbot.bot.SocialProfileService"),
+            patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+            patch("discord.Client.run", side_effect=SystemExit(0)),
+        ):
+            try:
+                run_bot("dummy.yaml")
+            except SystemExit:
+                pass
+
+        pr_status_cmd = next(
+            c for c in captured[0].get_commands(guild=discord.Object(id=123)) if c.name == "pr-status"
+        )
+
+        interaction = MagicMock()
+        interaction.response.send_message = AsyncMock()
+
+        await pr_status_cmd.callback(interaction, repo="secret-repo", pr_number=None)
+        interaction.response.send_message.assert_awaited_once()
+        msg = interaction.response.send_message.call_args.args[0]
+        assert "not allowed" in msg
+        assert "secret-repo" in msg
+        assert interaction.response.send_message.call_args.kwargs["ephemeral"] is True
+
+    @pytest.mark.asyncio
+    async def test_pr_status_cmd_with_pr_number_sends_single_pr_embed_and_fallback(
+        self, pr_status_guard
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import discord
+
+        from ghdcbot.bot import run_bot
+        from ghdcbot.config.models import (
+            BotConfig,
+            DiscordConfig,
+            GitHubConfig,
+            RepoFilterConfig,
+            RuntimeConfig,
+        )
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                repos=RepoFilterConfig(mode="allow", names=["test-repo"]),
+            ),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        captured = []
+        orig_tree_init = discord.app_commands.CommandTree.__init__
+
+        def mock_tree_init(tree_self: Any, client: Any) -> None:
+            captured.append(tree_self)
+            orig_tree_init(tree_self, client)
+
+        with (
+            patch("ghdcbot.bot.load_config", return_value=cfg),
+            patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+            patch("ghdcbot.bot.build_adapter"),
+            patch("ghdcbot.bot.GitHubIdentityReader"),
+            patch("ghdcbot.bot.IdentityLinkService"),
+            patch("ghdcbot.bot.SocialProfileService"),
+            patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+            patch("discord.Client.run", side_effect=SystemExit(0)),
+        ):
+            try:
+                run_bot("dummy.yaml")
+            except SystemExit:
+                pass
+
+        pr_status_cmd = next(
+            c for c in captured[0].get_commands(guild=discord.Object(id=123)) if c.name == "pr-status"
+        )
+
+        health = _make_health(
+            repo="test-repo",
+            number=141,
+            title="Fix [link](https://evil.example) @everyone",
+            ci_status="passing",
+            review_state="approved",
+        )
+
+        # Primary path: sends single-PR embed
+        interaction = MagicMock()
+        interaction.user.id = 1001
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+
+        with patch("ghdcbot.bot.fetch_pr_health", return_value=health):
+            await pr_status_cmd.callback(interaction, repo="test-repo", pr_number=141)
+
+        interaction.followup.send.assert_awaited_once()
+        kwargs = interaction.followup.send.call_args.kwargs
+        embed = kwargs["embed"]
+        assert isinstance(embed, discord.Embed)
+        assert "test-repo#141" in embed.title
+        assert "@everyone" not in embed.description
+        assert "@\u200beveryone" in embed.description
+        assert "](https://evil.example)" not in embed.description
+        assert kwargs["ephemeral"] is True
+
+        # Fallback path: embed send fails -> plain text with suppress_embeds=True
+        pr_status_guard._pr_status_last_fetch.clear()
+        interaction_fb = MagicMock()
+        interaction_fb.user.id = 1001
+        interaction_fb.response.defer = AsyncMock()
+        interaction_fb.followup.send = AsyncMock(side_effect=[RuntimeError("embed fail"), None])
+
+        with patch("ghdcbot.bot.fetch_pr_health", return_value=health):
+            await pr_status_cmd.callback(interaction_fb, repo="test-repo", pr_number=141)
+
+        assert interaction_fb.followup.send.await_count == 2
+        fb_call = interaction_fb.followup.send.call_args_list[1]
+        assert fb_call.kwargs["ephemeral"] is True
+        assert fb_call.kwargs["suppress_embeds"] is True
+        assert "test-repo#141" in fb_call.args[0]
+        assert "@everyone" not in fb_call.args[0]

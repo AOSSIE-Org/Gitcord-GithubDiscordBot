@@ -13,12 +13,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
+from ghdcbot.engine.notifications import _sanitize_discord_title
 from ghdcbot.engine.pr_context import current_review_states
 
 logger = logging.getLogger(__name__)
 
 # Backward compatibility alias for _cfg_get
 _cfg_get = cfg_get
+sanitize_discord_title = _sanitize_discord_title
 
 # Default CodeRabbit bot logins (matches notifications.py pattern).
 _DEFAULT_CODERABBIT_BOT_LOGINS = ["coderabbitai", "coderabbitai[bot]"]
@@ -443,12 +445,14 @@ def fetch_all_open_pr_health(
     github_adapter: Any,
     org: str,
     coderabbit_bot_logins: list[str] | None = None,
-    max_prs: int = PR_STATUS_MAX_PRS,
+    max_prs: int | None = PR_STATUS_MAX_PRS,
     skip: int = 0,
     repo: str | None = None,
 ) -> tuple[list[PRHealthStatus], int]:
-    """Fetch health for all open PRs in the configured org.
+    """Fetch health for open PRs in the configured org.
 
+    When ``max_prs`` is ``None``, fetches all open PRs from ``skip`` onward so
+    callers can filter and paginate across the complete org/repo set.
     Returns (health_list, total_open_count).
     """
     all_open_prs = list(github_adapter.list_open_pull_requests())
@@ -460,8 +464,11 @@ def fetch_all_open_pr_health(
         ]
     total = len(all_open_prs)
 
-    # Apply pagination
-    page_prs = all_open_prs[skip : skip + max_prs]
+    # Apply pagination (or take all from skip onward when max_prs is None)
+    if max_prs is None:
+        page_prs = all_open_prs[skip:] if skip > 0 else all_open_prs
+    else:
+        page_prs = all_open_prs[skip : skip + max_prs]
 
     def _fetch_one(pr: dict) -> PRHealthStatus | None:
         r = pr.get("repo")
@@ -580,7 +587,8 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
     lines: list[str] = []
 
     # Header
-    lines.append(f"**{status.repo}#{status.number}** — {_truncate(status.title, 80)}")
+    safe_title = _truncate(_sanitize_discord_title(status.title), 80)
+    lines.append(f"**{status.repo}#{status.number}** — {safe_title}")
     lines.append(f"👤 **Author:** {status.author}")
     lines.append("")
 
@@ -643,12 +651,25 @@ def format_all_pr_status(
     skip: int = 0,
     total: int = 0,
     filter_health: str | None = None,
+    *,
+    all_counts: dict[str, int] | None = None,
+    total_all: int | None = None,
 ) -> list[str]:
     """Format a triage-priority sorted summary for multiple PRs.
 
     Returns a list of message strings, each ≤2000 chars (Discord limit).
     """
     if not statuses:
+        if filter_health:
+            filter_label = _HEALTH_LABEL.get(filter_health, filter_health)
+            overall_total = total_all if total_all is not None else total
+            return [
+                (
+                    f"📋 **PR Status Dashboard** *(Filtered: {filter_label})*\n\n"
+                    f"Showing 0 matching ({overall_total} total open)\n\n"
+                    f"*No PRs currently matching filter '{filter_label}'.*"
+                )
+            ]
         if total == 0:
             return ["📋 **PR Status Dashboard**\n\nNo open PRs found in configured repos."]
         return [
@@ -659,7 +680,11 @@ def format_all_pr_status(
             )
         ]
 
-    _, counts, filtered_statuses = sort_and_count_pr_statuses(statuses, filter_health=filter_health)
+    _, page_counts, filtered_statuses = sort_and_count_pr_statuses(
+        statuses, filter_health=filter_health
+    )
+    counts = all_counts if all_counts is not None else page_counts
+    overall_total = total_all if total_all is not None else total
 
     # Build header
     header_title = "📋 **PR Status Dashboard**"
@@ -667,10 +692,28 @@ def format_all_pr_status(
         filter_label = _HEALTH_LABEL.get(filter_health, filter_health)
         header_title += f" *(Filtered: {filter_label})*"
 
+    if all_counts is not None and filter_health and filtered_statuses:
+        if total > len(filtered_statuses) or skip > 0:
+            showing_line = (
+                f"Showing {skip + 1}–{skip + len(filtered_statuses)} of {total} matching "
+                f"({overall_total} total open)"
+            )
+        else:
+            showing_line = f"Showing {len(filtered_statuses)} matching ({overall_total} total open)"
+    elif all_counts is not None and (total > len(filtered_statuses) or skip > 0) and filtered_statuses:
+        showing_line = (
+            f"Showing {skip + 1}–{skip + len(filtered_statuses)} of {total} "
+            f"open PR{'s' if total != 1 else ''}"
+        )
+    else:
+        showing_line = (
+            f"Showing {len(filtered_statuses)} of {total} open PR{'s' if total != 1 else ''}"
+        )
+
     header_lines = [
         header_title,
         "",
-        f"Showing {len(filtered_statuses)} of {total} open PR{'s' if total != 1 else ''}",
+        showing_line,
     ]
     summary_parts = []
     if counts["blocked"] > 0:
@@ -720,7 +763,7 @@ def format_all_pr_status(
                 detail_parts.append("Draft")
 
             detail = " · ".join(detail_parts)
-            title = _truncate(s.title, 70)
+            title = _truncate(_sanitize_discord_title(s.title), 70)
             url_part = f"<{s.html_url}>" if s.html_url else ""
             repo_pr = f"{s.repo}#{s.number}"
             link_md = f"[{repo_pr}]({url_part})" if url_part else repo_pr

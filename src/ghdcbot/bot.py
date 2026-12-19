@@ -82,6 +82,7 @@ from ghdcbot.engine.pr_status import (
     get_repo_suggestions,
     is_repo_allowed,
     resolve_repo_for_pr,
+    sanitize_discord_title,
 )
 from ghdcbot.engine.social_profiles import SocialProfileService
 from ghdcbot.help_link import (
@@ -100,6 +101,7 @@ from ghdcbot.plugins.registry import build_adapter
 from ghdcbot.pr_status_dashboard import (
     PRStatusView,
     build_pr_status_initial_embed,
+    send_single_pr_status,
 )
 
 SLASH_CMD_SYNC = "sync"
@@ -540,7 +542,13 @@ class PRStatusModal(discord.ui.Modal, title="Check Specific PR"):
         finally:
             _release_pr_status_fetch(user_id)
 
-    async def _lookup(self, interaction: discord.Interaction, pr_num: int) -> None:
+    async def _lookup(
+        self,
+        interaction: discord.Interaction,
+        pr_num: int,
+        *,
+        use_embed: bool = False,
+    ) -> None:
         repo_name, err = await resolve_repo_for_pr(
             self.config, self.github_adapter, pr_num, repo=self.repo
         )
@@ -586,7 +594,7 @@ class PRStatusModal(discord.ui.Modal, title="Check Specific PR"):
                 logging.getLogger("ghdcbot.bot").debug("Failed to fetch issue details for fallback check: %s", exc)
 
             if issue_info and "pull_request" not in issue_info:
-                issue_title = (issue_info.get("title") or "").strip()
+                issue_title = sanitize_discord_title((issue_info.get("title") or "").strip())
                 issue_state = issue_info.get("state") or "unknown"
                 state_label = "Closed 🔴" if issue_state == "closed" else "Open 🟢"
                 await interaction.followup.send(
@@ -602,6 +610,10 @@ class PRStatusModal(discord.ui.Modal, title="Check Specific PR"):
                 f"❌ PR **{repo_name}#{pr_num}** not found or inaccessible.",
                 ephemeral=True,
             )
+            return
+
+        if use_embed:
+            await send_single_pr_status(interaction, health, self.config.github.org)
             return
 
         message = format_single_pr_status(health, self.config.github.org)
@@ -1674,6 +1686,16 @@ def run_bot(config_path: str) -> None:
         pr_number: int | None = None,
     ) -> None:
         """Show health status of a pull request or all open PRs."""
+        cleaned_repo = repo.strip() if repo and repo.strip() else None
+        if cleaned_repo is not None:
+            repo_filter = cfg_get(cfg_get(config, "github"), "repos")
+            if not is_repo_allowed(repo_filter, cleaned_repo):
+                await interaction.response.send_message(
+                    f"❌ Repository **{cleaned_repo}** is not allowed by Gitcord configuration.",
+                    ephemeral=True,
+                )
+                return
+
         if pr_number is not None:
             if pr_number <= 0:
                 await interaction.response.send_message(
@@ -1687,15 +1709,15 @@ def run_bot(config_path: str) -> None:
                 return
             try:
                 await interaction.response.defer(ephemeral=True)
-                modal = PRStatusModal(repo, config, github_adapter)
-                await modal._lookup(interaction, pr_number)
+                modal = PRStatusModal(cleaned_repo, config, github_adapter)
+                await modal._lookup(interaction, pr_number, use_embed=True)
             finally:
                 _release_pr_status_fetch(user_id)
             return
 
-        repo_display = f"`{repo}`" if repo else "auto-detected repository"
-        view = PRStatusView(repo, config, github_adapter)
-        initial_embed = build_pr_status_initial_embed(repo, config.github.org)
+        repo_display = f"`{cleaned_repo}`" if cleaned_repo else "auto-detected repository"
+        view = PRStatusView(cleaned_repo, config, github_adapter)
+        initial_embed = build_pr_status_initial_embed(cleaned_repo, config.github.org)
         try:
             await interaction.response.send_message(
                 embed=initial_embed,
