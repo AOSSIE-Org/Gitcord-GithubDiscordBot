@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,6 +12,8 @@ from typing import Any, Iterable, Sequence
 
 from ghdcbot.config.models import IdentityMapping
 from ghdcbot.core.models import ContributionEvent, ContributionSummary, Score
+
+logger = logging.getLogger(__name__)
 
 
 class SqliteStorage:
@@ -28,10 +31,23 @@ class SqliteStorage:
             conn = sqlite3.connect(self._db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
+            if not self._read_only:
+                self._configure_wal(conn)
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    @staticmethod
+    def _configure_wal(conn: sqlite3.Connection) -> None:
+        try:
+            row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            mode = str(row[0]).lower() if row else ""
+            if mode != "wal":
+                logger.warning("SQLite journal_mode is %r (expected 'wal')", mode)
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error as exc:
+            logger.warning("Failed to configure SQLite WAL mode: %s", exc)
 
     def init_schema(self) -> None:
         with self._connect() as conn:
