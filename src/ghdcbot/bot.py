@@ -17,6 +17,7 @@ from ghdcbot.adapters.github.identity import GitHubIdentityReader
 from ghdcbot.config.access import cfg_get
 from ghdcbot.config.loader import load_config
 from ghdcbot.core.errors import ConfigError
+from ghdcbot.core.modes import MutationPolicy, RunMode, mutation_skip_reason
 from ghdcbot.discord_command_permissions import (
     format_slash_command_permission_denied,
     permission_rule_name,
@@ -231,6 +232,23 @@ def build_identity_verification_embed(claim: LinkClaim, *, profile_settings_url:
     embed.add_field(name="Expires At (UTC)", value=claim.expires_at.isoformat(), inline=False)
     return embed
 
+
+def _github_mutation_policy(config: Any) -> MutationPolicy:
+    raw_mode = getattr(getattr(config, "runtime", None), "mode", RunMode.DRY_RUN)
+    mode = raw_mode if isinstance(raw_mode, RunMode) else RunMode(str(raw_mode))
+    return MutationPolicy(
+        mode=mode,
+        github_write_allowed=bool(getattr(getattr(config.github, "permissions", None), "write", False)),
+        discord_write_allowed=bool(getattr(getattr(config.discord, "permissions", None), "write", False)),
+    )
+
+
+def _github_mode_blocked_message(policy: MutationPolicy) -> str | None:
+    if mutation_skip_reason(policy, policy.allow_github_mutations) and policy.mode != RunMode.ACTIVE:
+        return f"ℹ️ Bot is in {policy.mode.value} mode, no GitHub changes were made."
+    return None
+
+
 class IssueAssignmentView(discord.ui.View):
     """View to confirm or cancel issue assignment."""
 
@@ -245,6 +263,7 @@ class IssueAssignmentView(discord.ui.View):
         discord_ids: list[str],
         initial_github_assignees: list[str],
         requester_id: int,
+        policy: MutationPolicy | None = None,
         timeout: float = 300.0,
     ) -> None:
         super().__init__(timeout=timeout)
@@ -256,6 +275,9 @@ class IssueAssignmentView(discord.ui.View):
         self.discord_ids = discord_ids
         self.initial_github_assignees = initial_github_assignees
         self.requester_id = requester_id
+        self.policy = policy or MutationPolicy(
+            mode=RunMode.DRY_RUN, github_write_allowed=False, discord_write_allowed=False
+        )
         self._is_completed = False
 
         confirm_btn = discord.ui.Button(label="Confirm Assignment", style=discord.ButtonStyle.success)
@@ -286,6 +308,18 @@ class IssueAssignmentView(discord.ui.View):
         self._is_completed = True
         await interaction.response.defer(ephemeral=True)
         self._disable()
+
+        mode_msg = _github_mode_blocked_message(self.policy)
+        if mode_msg:
+            await interaction.edit_original_response(content=mode_msg, embed=None, view=self)
+            return
+        if mutation_skip_reason(self.policy, self.policy.allow_github_mutations):
+            await interaction.edit_original_response(
+                content="❌ GitHub write permissions are not enabled. Ask an admin to set `github.permissions.write: true` in config.",
+                embed=None,
+                view=self,
+            )
+            return
         
         # Refetch issue to prevent TOCTOU race conditions
         try:
@@ -320,14 +354,16 @@ class IssueAssignmentView(discord.ui.View):
             fresh_github_assignees.append(gh)
         
         success_list = []
+        success_discord_ids = []
         fail_list = []
-        for assignee in fresh_github_assignees:
+        for d_id, assignee in zip(self.discord_ids, fresh_github_assignees):
             try:
                 res = await asyncio.to_thread(
                     self.github_adapter.assign_issue, self.owner, self.repo, self.issue_number, assignee
                 )
                 if res:
                     success_list.append(assignee)
+                    success_discord_ids.append(d_id)
                 else:
                     fail_list.append(assignee)
             except Exception as e:
@@ -337,6 +373,23 @@ class IssueAssignmentView(discord.ui.View):
         msgs = []
         if success_list:
             msgs.append(f"✅ Assigned: {', '.join(success_list)}")
+            append_audit = getattr(self.storage, "append_audit_event", None)
+            if callable(append_audit):
+                try:
+                    append_audit({
+                        "event_type": "issue_assigned",
+                        "actor_type": "discord_user",
+                        "actor_id": str(interaction.user.id),
+                        "context": {
+                            "owner": self.owner,
+                            "repo": self.repo,
+                            "issue_number": self.issue_number,
+                            "assignees": success_list,
+                            "discord_ids": success_discord_ids,
+                        },
+                    })
+                except Exception as exc:
+                    logger.error("Failed to append audit event for issue assignment", exc_info=exc)
         if fail_list:
             msgs.append(f"❌ Failed to assign: {', '.join(fail_list)}")
             
@@ -2287,6 +2340,12 @@ def run_bot(config_path: str) -> None:
             )
             return
 
+        policy = _github_mutation_policy(config)
+        mode_msg = _github_mode_blocked_message(policy)
+        if mode_msg:
+            await interaction.response.send_message(mode_msg, ephemeral=True)
+            return
+
         await interaction.response.defer(ephemeral=True)
         
         assignees = [a for a in (assignee_1, assignee_2, assignee_3) if a is not None]
@@ -2355,6 +2414,7 @@ def run_bot(config_path: str) -> None:
             discord_ids=[str(a.id) for a in assignees],
             initial_github_assignees=github_assignees,
             requester_id=interaction.user.id,
+            policy=policy,
         )
         await interaction.followup.send(embed=discord.Embed.from_dict(embed_dict), view=view, ephemeral=True)
 
@@ -2410,12 +2470,18 @@ def run_bot(config_path: str) -> None:
             )
             return
             
-        # 2. Check write permissions
+        # 2. Check write permissions and runtime mode
         if not getattr(config.github.permissions, "write", False):
             await interaction.followup.send(
                 "❌ GitHub write permissions are not enabled. Ask an admin to set `github.permissions.write: true` in config.",
                 ephemeral=True,
             )
+            return
+
+        policy = _github_mutation_policy(config)
+        mode_msg = _github_mode_blocked_message(policy)
+        if mode_msg:
+            await interaction.followup.send(mode_msg, ephemeral=True)
             return
             
         # 3. Validate inputs
