@@ -1811,7 +1811,7 @@ class GitHubRestAdapter:
 
         pr_review_requested is emitted once per reviewer (latest request in the window), only
         while the PR is open and the reviewer is still in requested_reviewers. Team requests
-        are skipped.
+        are skipped. Bot reviewers are skipped.
         """
         if not since:
             return
@@ -1883,9 +1883,14 @@ class GitHubRestAdapter:
                         payload=payload,
                     )
                 elif event_type == "review_requested":
-                    reviewer = ((event.get("requested_reviewer") or {}).get("login") or "").strip()
+                    requested_reviewer = event.get("requested_reviewer")
+                    if not isinstance(requested_reviewer, dict):
+                        continue
+                    reviewer = (requested_reviewer.get("login") or "").strip()
                     if (
                         not reviewer
+                        or str(requested_reviewer.get("type") or "").lower() == "bot"
+                        or reviewer.lower().endswith("[bot]")
                         or pr.get("state") != "open"
                         or reviewer.lower() not in pending_reviewers
                     ):

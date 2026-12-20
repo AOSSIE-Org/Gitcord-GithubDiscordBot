@@ -730,3 +730,89 @@ def test_malformed_requested_reviewer_does_not_drop_pr_closed(monkeypatch) -> No
 
     assert [e.event_type for e in events if e.event_type == "pr_closed"] == ["pr_closed"]
     assert [e for e in events if e.event_type == "pr_review_requested"] == []
+
+
+def test_pr_review_requested_skipped_for_bot_type_reviewer(monkeypatch) -> None:
+    request = _review_requested("ci-helper", "2024-01-05T10:00:00Z")
+    request["requested_reviewer"]["type"] = "Bot"
+    events = _review_requested_events(
+        monkeypatch, _open_pr_with_reviewers(["ci-helper"]), [request]
+    )
+
+    assert events == []
+
+
+def test_pr_review_requested_skipped_for_bot_suffix_login(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["coderabbitai[bot]"]),
+        [_review_requested("coderabbitai[bot]", "2024-01-05T10:00:00Z")],
+    )
+
+    assert events == []
+
+
+def test_pr_review_requested_emitted_for_user_type_reviewer(monkeypatch) -> None:
+    request = _review_requested("Bob", "2024-01-05T10:00:00Z")
+    request["requested_reviewer"]["type"] = "User"
+    events = _review_requested_events(monkeypatch, _open_pr_with_reviewers(["Bob"]), [request])
+
+    assert len(events) == 1
+
+
+def test_pr_review_requested_by_falls_back_to_actor(monkeypatch) -> None:
+    request = _review_requested("Bob", "2024-01-05T10:00:00Z")
+    del request["review_requester"]
+    request["actor"] = {"login": "carol"}
+    events = _review_requested_events(monkeypatch, _open_pr_with_reviewers(["Bob"]), [request])
+
+    assert len(events) == 1
+    assert events[0].payload["requested_by"] == "carol"
+
+
+def test_pr_review_requested_keeps_latest_when_timeline_newest_first(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            _review_requested("Bob", "2024-01-03T10:00:00Z"),
+        ],
+    )
+
+    assert len(events) == 1
+    assert events[0].payload["requested_at"] == "2024-01-05T10:00:00Z"
+
+
+def test_pr_review_requested_flows_from_adapter_to_reviewer_dm(monkeypatch, tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    from ghdcbot.adapters.storage.sqlite import SqliteStorage
+    from ghdcbot.config.models import NotificationConfig
+    from ghdcbot.core.modes import MutationPolicy, RunMode
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    adapter = _adapter_with_repo(
+        monkeypatch,
+        [_open_pr_with_reviewers(["Bob"])],
+        timelines={30: [_review_requested("Bob", "2024-01-05T10:00:00Z")]},
+    )
+    events = list(adapter.list_contributions(datetime.fromisoformat("2024-01-01T00:00:00Z")))
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    storage.create_identity_claim(
+        "discord-bob", "bob", "code", datetime.fromisoformat("2099-01-01T00:00:00Z")
+    )
+    storage.mark_identity_verified("discord-bob", "bob")
+    discord_writer = MagicMock()
+    discord_writer.send_dm.return_value = True
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+
+    _send_notifications_for_new_events(
+        events, storage, discord_writer, policy, NotificationConfig(), "owner"
+    )
+
+    assert discord_writer.send_dm.call_count == 1
+    assert discord_writer.send_dm.call_args.args[0] == "discord-bob"
+    assert "PR Review Requested" in discord_writer.send_dm.call_args.args[1]

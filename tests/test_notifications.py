@@ -3688,3 +3688,23 @@ def test_sync_skips_pr_review_requested_when_disabled() -> None:
     )
 
     assert discord_writer.dms_sent == []
+
+
+def test_sync_skips_pr_review_requested_for_unlinked_reviewer() -> None:
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    storage = MockStorage()
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_requested=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+
+    _send_notifications_for_new_events(
+        [_review_requested_event("2024-01-05T10:00:00Z")],
+        storage,
+        discord_writer,
+        policy,
+        config,
+        "AOSSIE-Org",
+    )
+
+    assert discord_writer.dms_sent == []
