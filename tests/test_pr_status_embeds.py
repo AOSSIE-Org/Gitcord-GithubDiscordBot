@@ -722,3 +722,198 @@ async def test_parent_timeout_while_detail_view_open_and_back_restores_live_view
     assert restored_view.statuses == statuses
     buttons = [c for c in restored_view.children if isinstance(c, discord.ui.Button)]
     assert any("All (2)" in (b.label or "") and not b.disabled for b in buttons)
+
+
+@pytest.mark.asyncio
+async def test_partial_load_controls_match_rendered_rows_and_more_step() -> None:
+    """_build_components and _render_dashboard_payload must agree on partial-load row counts."""
+    statuses = _verbose_statuses(25)
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    view = PRStatusView(None, cfg, MagicMock())
+    view.statuses = statuses
+    view.total = 40
+    view._loaded_count = 25
+    view._is_loading_more = True
+    view._build_components()
+
+    embeds, _ = view._render_dashboard_payload()
+    all_desc = "\n".join(e.description or "" for e in embeds)
+    rendered_prs = [f"{s.repo}#{s.number}" for s in statuses if f"{s.repo}#{s.number}" in all_desc]
+    expected_shown = len(rendered_prs)
+    expected_omitted = len(statuses) - expected_shown
+
+    dropdown = next(c for c in view.children if isinstance(c, PRSelectDropdown))
+    assert len(dropdown.options) == expected_shown
+    assert {opt.value.replace(":", "#") for opt in dropdown.options} == set(rendered_prs)
+
+    if expected_omitted > 0:
+        more_btn = next(
+            c
+            for c in view.children
+            if isinstance(c, discord.ui.Button) and "More ▶" in (c.label or "")
+        )
+        assert f"({expected_omitted} hidden)" in (more_btn.label or "")
+
+        interaction = MagicMock()
+        interaction.response.edit_message = AsyncMock()
+        await more_btn.callback(interaction)
+        assert view.display_skip == expected_shown
+
+
+@pytest.mark.asyncio
+async def test_batch_failure_retains_partial_warning_and_clone_preserves_incompleteness() -> None:
+    """Later batch failure must show error + retry, survive filters, and carry across clones."""
+    from unittest.mock import patch
+
+    batch_1 = [_make_health(repo="repo-a", number=i, review_state="approved") for i in range(1, 26)]
+    all_total = 27
+
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    cfg.discord.notifications = None
+
+    view = PRStatusView(None, cfg, MagicMock())
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    dash_interaction = MagicMock()
+    dash_interaction.edit_original_response = AsyncMock()
+    dash_interaction.original_response = AsyncMock(return_value=msg)
+
+    with patch(
+        "ghdcbot.pr_status_dashboard.fetch_all_open_pr_health",
+        side_effect=[(batch_1, all_total), RuntimeError("rate limited")],
+    ):
+        await view._fetch_and_send_dashboard(dash_interaction, skip=0)
+        assert view._load_task is not None
+        await view._load_task
+
+    assert view._is_loading_more is False
+    assert view._load_incomplete is True
+    assert view._load_failed is True
+
+    # Displayed message is updated with error + Refresh retry + partial count warning.
+    failed_embed = msg.edit.call_args.kwargs["embed"]
+    failed_desc = failed_embed.description or ""
+    assert "Loaded **25** of **27**" in failed_desc
+    assert "failed to load remaining PRs" in failed_desc
+    assert "Refresh" in failed_desc
+    assert "partial" in failed_desc
+
+    # Switching a filter preserves the warning in both embed and fallback text.
+    safe_btn = next(
+        c for c in view.children if isinstance(c, discord.ui.Button) and "Safe" in (c.label or "")
+    )
+    filter_interaction = MagicMock()
+    filter_interaction.response.edit_message = AsyncMock()
+    await safe_btn.callback(filter_interaction)
+    filter_embed = filter_interaction.response.edit_message.call_args.kwargs["embed"]
+    assert "failed to load remaining PRs" in (filter_embed.description or "")
+    assert "Loaded **25** of **27**" in (filter_embed.description or "")
+
+    _, fallback_msgs = view._render_dashboard_payload()
+    assert "failed to load remaining PRs" in fallback_msgs[0]
+    assert "Refresh" in fallback_msgs[0]
+
+    # Cloning an incomplete dashboard carries incompleteness and failure without active task flag.
+    cloned = view._clone_live()
+    assert cloned._is_loading_more is False
+    assert cloned._load_incomplete is True
+    assert cloned._load_failed is True
+    assert cloned._loaded_count == 25
+    cloned_embeds, _ = cloned._render_dashboard_payload()
+    assert "failed to load remaining PRs" in (cloned_embeds[0].description or "")
+
+
+@pytest.mark.asyncio
+async def test_fetch_claim_transferred_to_background_task_and_released_once() -> None:
+    """Fetch claim must stay held through background batch loading and release once."""
+    import asyncio
+    from unittest.mock import patch
+
+    released: list[int] = []
+    in_flight: set[int] = set()
+
+    def claim(uid: int) -> str | None:
+        if uid in in_flight:
+            return "in flight"
+        in_flight.add(uid)
+        return None
+
+    def release(uid: int) -> None:
+        in_flight.discard(uid)
+        released.append(uid)
+
+    batch_1 = [_make_health(repo="repo-a", number=i, review_state="approved") for i in range(1, 26)]
+    batch_2 = [_make_health(repo="repo-b", number=26, review_state="approved")]
+    gate = asyncio.Event()
+
+    async def fake_to_thread(fn, *args, **kwargs):
+        if args[4] == 0:
+            return batch_1, 26
+        await gate.wait()
+        return batch_2, 26
+
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    cfg.discord.notifications = None
+
+    view = PRStatusView(None, cfg, MagicMock(), claim_fetch=claim, release_fetch=release)
+    msg = MagicMock()
+    msg.edit = AsyncMock()
+    interaction = MagicMock()
+    interaction.user.id = 42
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    interaction.original_response = AsyncMock(return_value=msg)
+
+    with patch("ghdcbot.pr_status_dashboard.asyncio.to_thread", side_effect=fake_to_thread):
+        await view._send_dashboard(interaction, skip=0)
+        # Claim remains held while background task is still running.
+        assert 42 in in_flight
+        assert released == []
+
+        gate.set()
+        assert view._load_task is not None
+        await view._load_task
+        # Allow task done_callback to fire.
+        await asyncio.sleep(0)
+
+    assert 42 not in in_flight
+    assert released == [42]
+
+    # Initial-fetch failure still releases exactly once.
+    released.clear()
+    with patch(
+        "ghdcbot.pr_status_dashboard.asyncio.to_thread",
+        side_effect=RuntimeError("boom"),
+    ):
+        await view._send_dashboard(interaction, skip=0)
+    assert 42 not in in_flight
+    assert released == [42]
+
+    # Cancellation of background task releases exactly once.
+    released.clear()
+    gate_cancel = asyncio.Event()
+
+    async def fake_to_thread_cancel(fn, *args, **kwargs):
+        if args[4] == 0:
+            return batch_1, 26
+        await gate_cancel.wait()
+        return batch_2, 26
+
+    with patch("ghdcbot.pr_status_dashboard.asyncio.to_thread", side_effect=fake_to_thread_cancel):
+        await view._send_dashboard(interaction, skip=0)
+        assert 42 in in_flight
+        task = view._load_task
+        assert task is not None
+        view._cancel_background_load()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0)
+
+    assert 42 not in in_flight
+    assert released == [42]

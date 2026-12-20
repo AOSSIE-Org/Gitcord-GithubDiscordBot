@@ -656,6 +656,7 @@ def format_all_pr_status(
     total_all: int | None = None,
     omitted_on_page: int = 0,
     partial_loaded: int | None = None,
+    load_failed: bool = False,
 ) -> list[str]:
     """Format a triage-priority sorted summary for multiple PRs.
 
@@ -739,10 +740,17 @@ def format_all_pr_status(
     if summary_parts:
         header_lines.append(" · ".join(summary_parts))
     if partial_loaded is not None and overall_total > partial_loaded:
-        header_lines.append(
-            f"⏳ Loaded {partial_loaded} of {overall_total} open PRs — "
-            "counts and filters are partial until loading completes."
-        )
+        if load_failed:
+            header_lines.append(
+                f"⚠️ Loaded {partial_loaded} of {overall_total} open PRs — "
+                "failed to load remaining PRs; counts and filters are partial. "
+                "Use **Refresh** to retry."
+            )
+        else:
+            header_lines.append(
+                f"⏳ Loaded {partial_loaded} of {overall_total} open PRs — "
+                "counts and filters are partial until loading completes."
+            )
     header_lines.append("")
 
     header = "\n".join(header_lines)

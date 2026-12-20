@@ -174,6 +174,7 @@ def _build_pr_status_embeds_full(
     all_counts: dict[str, int] | None = None,
     total_all: int | None = None,
     partial_loaded: int | None = None,
+    load_failed: bool = False,
 ) -> tuple[list[discord.Embed], int, int]:
     """Build dashboard embeds honoring Discord's per-embed and combined char limits.
 
@@ -216,10 +217,17 @@ def _build_pr_status_embeds_full(
     if summary_parts:
         desc_lines.append(" • ".join(summary_parts))
     if partial_loaded is not None and overall_total > partial_loaded:
-        desc_lines.append(
-            f"⏳ *Loaded **{partial_loaded}** of **{overall_total}** open PRs — "
-            "counts and filters are partial until loading completes.*"
-        )
+        if load_failed:
+            desc_lines.append(
+                f"⚠️ *Loaded **{partial_loaded}** of **{overall_total}** open PRs — "
+                "failed to load remaining PRs; counts and filters are partial. "
+                "Use **Refresh** to retry.*"
+            )
+        else:
+            desc_lines.append(
+                f"⏳ *Loaded **{partial_loaded}** of **{overall_total}** open PRs — "
+                "counts and filters are partial until loading completes.*"
+            )
     desc_lines.append("")
 
     if not filtered:
@@ -639,8 +647,11 @@ class PRStatusView(discord.ui.View):
         self._fallback_continuations: list[Any] = []
         self._loaded_count = 0
         self._is_loading_more = False
+        self._load_incomplete = False
+        self._load_failed = False
         self._load_generation = 0
         self._load_task: asyncio.Task[None] | None = None
+        self._active_claim_users: set[Any] = set()
         self._owns_message = True
         self.message: discord.Message | None = None
         self._claim_fetch = claim_fetch or _default_claim_fetch
@@ -696,6 +707,12 @@ class PRStatusView(discord.ui.View):
             display_slice = display_slice[:entries_shown]
         return display_slice
 
+    def _partial_state(self) -> tuple[int | None, bool]:
+        """Return ``(partial_loaded, load_failed)`` when results are incomplete."""
+        if (self._is_loading_more or self._load_incomplete) and self._loaded_count < self.total:
+            return self._loaded_count, self._load_failed
+        return None, False
+
     def _build_components(self) -> None:
         self.clear_items()
 
@@ -728,6 +745,7 @@ class PRStatusView(discord.ui.View):
         org = self.config.github.org
         counts, filtered, page_statuses, total_all = self._get_page_context()
         filtered_total = len(filtered)
+        partial_loaded, load_failed = self._partial_state()
         _, entries_shown, omitted_this_page = _build_pr_status_embeds_full(
             page_statuses,
             org,
@@ -737,6 +755,8 @@ class PRStatusView(discord.ui.View):
             display_skip=self.display_skip,
             all_counts=counts,
             total_all=total_all,
+            partial_loaded=partial_loaded,
+            load_failed=load_failed,
         )
 
         # Align dropdown options with the entries rendered on the current display page.
@@ -840,7 +860,7 @@ class PRStatusView(discord.ui.View):
         org = self.config.github.org
         counts, filtered, page_statuses, total_all = self._get_page_context()
         filtered_total = len(filtered)
-        partial_loaded = self._loaded_count if self._is_loading_more else None
+        partial_loaded, load_failed = self._partial_state()
         embeds, entries_shown, omitted_this_page = _build_pr_status_embeds_full(
             page_statuses,
             org,
@@ -851,6 +871,7 @@ class PRStatusView(discord.ui.View):
             all_counts=counts,
             total_all=total_all,
             partial_loaded=partial_loaded,
+            load_failed=load_failed,
         )
         display_statuses = self._get_display_slice(page_statuses, entries_shown)
         messages = format_all_pr_status(
@@ -863,6 +884,7 @@ class PRStatusView(discord.ui.View):
             total_all=total_all,
             omitted_on_page=omitted_this_page,
             partial_loaded=partial_loaded,
+            load_failed=load_failed,
         )
         if not messages:
             messages = ["📋 **PR Status Dashboard**\n\nNo open PRs found."]
@@ -980,11 +1002,14 @@ class PRStatusView(discord.ui.View):
         if refusal:
             await interaction.response.send_message(refusal, ephemeral=True)
             return
+        self._active_claim_users.add(user_id)
         try:
             await interaction.response.defer(ephemeral=True)
             await self._fetch_and_send_dashboard(interaction, skip=skip)
         finally:
-            self._release_fetch(user_id)
+            if user_id in self._active_claim_users:
+                self._active_claim_users.discard(user_id)
+                self._release_fetch(user_id)
 
     def _cancel_background_load(self) -> None:
         self._load_generation += 1
@@ -1022,6 +1047,12 @@ class PRStatusView(discord.ui.View):
                         extra={"skip": next_skip, "repo": self.repo},
                         exc_info=True,
                     )
+                    if generation == self._load_generation:
+                        self._is_loading_more = False
+                        self._load_incomplete = next_skip < self.total
+                        self._load_failed = True
+                        self._build_components()
+                        await self._refresh_rendered_message(interaction)
                     break
 
                 if generation != self._load_generation:
@@ -1040,7 +1071,9 @@ class PRStatusView(discord.ui.View):
                     next_skip = min(self.total, next_skip + PR_STATUS_MAX_PRS)
 
                 self._loaded_count = next_skip
+                self._load_incomplete = next_skip < self.total
                 self._is_loading_more = next_skip < self.total
+                self._load_failed = False
                 self._build_components()
                 await self._refresh_rendered_message(interaction)
         except asyncio.CancelledError:
@@ -1071,6 +1104,10 @@ class PRStatusView(discord.ui.View):
         cloned._fallback_continuations = list(self._fallback_continuations)
         cloned._loaded_count = self._loaded_count
         cloned._is_loading_more = False
+        cloned._load_incomplete = self._load_incomplete or (
+            self._is_loading_more and self._loaded_count < self.total
+        )
+        cloned._load_failed = self._load_failed
         cloned.message = self.message
         cloned._owns_message = True
         return cloned
@@ -1136,6 +1173,8 @@ class PRStatusView(discord.ui.View):
         self.statuses = list(statuses)
         self._loaded_count = initial_loaded
         self._is_loading_more = initial_loaded < total
+        self._load_incomplete = initial_loaded < total
+        self._load_failed = False
         self.display_skip = 0
         self._display_history.clear()
         self._build_components()
@@ -1178,7 +1217,8 @@ class PRStatusView(discord.ui.View):
             await self._sync_fallback_continuations(interaction, [])
 
         if self._is_loading_more:
-            self._load_task = asyncio.create_task(
+            user_id = getattr(getattr(interaction, "user", None), "id", None)
+            task = asyncio.create_task(
                 self._load_remaining_batches(
                     interaction,
                     generation=generation,
@@ -1186,6 +1226,10 @@ class PRStatusView(discord.ui.View):
                     coderabbit_logins=coderabbit_logins,
                 )
             )
+            self._load_task = task
+            if user_id is not None and user_id in self._active_claim_users:
+                self._active_claim_users.discard(user_id)
+                task.add_done_callback(lambda _t, uid=user_id: self._release_fetch(uid))
 
     async def show_all(
         self, interaction: discord.Interaction, button: discord.ui.Button | None = None
