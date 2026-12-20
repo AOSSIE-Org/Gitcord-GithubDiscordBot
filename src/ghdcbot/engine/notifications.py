@@ -1760,6 +1760,7 @@ def _notification_actor(event: ContributionEvent) -> str | None:
         "issue_assigned": "assigned_by",
         "pr_closed": "closed_by",
         "pr_reopened": "reopened_by",
+        "pr_review_requested": "requested_by",
         "issue_reopened": "reopened_by",
     }.get(event.event_type)
     return event.payload.get(actor_key) if actor_key else None
@@ -1806,6 +1807,10 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
     if event.event_type == "pr_closed":
         closed_at = event.payload.get("closed_at") or event.created_at.isoformat()
         return f"{event.event_type}:{event.repo}:{target}:{user_key}:{closed_at}"
+
+    if event.event_type == "pr_review_requested":
+        requested_at = event.payload.get("requested_at") or event.created_at.isoformat()
+        return f"{event.event_type}:{event.repo}:{target}:{user_key}:{requested_at}"
 
     if event.event_type in {"issue_reopened", "pr_reopened"}:
         reopened_at = event.payload.get("reopened_at") or event.created_at.isoformat()

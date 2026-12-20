@@ -1807,7 +1807,12 @@ class GitHubRestAdapter:
     def _pull_request_timeline_lifecycle_events(
         self, owner: str, repo: str, pr: dict, pr_author: str | None = None, since: datetime | None = None
     ) -> Iterable[ContributionEvent]:
-        """Emit pr_closed and pr_reopened events from a single PR timeline fetch."""
+        """Emit pr_closed, pr_reopened and pr_review_requested events from a single PR timeline fetch.
+
+        pr_review_requested is emitted once per reviewer (latest request in the window), only
+        while the PR is open and the reviewer is still in requested_reviewers. Team requests
+        are skipped.
+        """
         if not since:
             return
         pr_number = pr.get("number")
@@ -1819,6 +1824,12 @@ class GitHubRestAdapter:
             if not author:
                 author = "<deleted>"
             merged_at = _parse_iso8601(pr.get("merged_at"))
+            pending_reviewers = {
+                (reviewer.get("login") or "").strip().lower()
+                for reviewer in pr.get("requested_reviewers") or []
+                if isinstance(reviewer, dict)
+            }
+            latest_review_requests: dict[str, ContributionEvent] = {}
 
             for index, event in enumerate(timeline_events):
                 event_type = event.get("event")
@@ -1871,6 +1882,41 @@ class GitHubRestAdapter:
                         created_at=created_at,
                         payload=payload,
                     )
+                elif event_type == "review_requested":
+                    reviewer = ((event.get("requested_reviewer") or {}).get("login") or "").strip()
+                    if (
+                        not reviewer
+                        or pr.get("state") != "open"
+                        or reviewer.lower() not in pending_reviewers
+                    ):
+                        continue
+                    previous = latest_review_requests.get(reviewer.lower())
+                    if previous and previous.created_at > created_at:
+                        continue
+                    payload = {
+                        "pr_number": pr_number,
+                        "title": pr.get("title"),
+                        "pr_title": pr.get("title"),
+                        "pr_author": author,
+                        "repository": repo,
+                        "html_url": pr.get("html_url"),
+                        "requested_at": event.get("created_at"),
+                    }
+                    requested_by = (
+                        (event.get("review_requester") or {}).get("login")
+                        or (event.get("actor") or {}).get("login")
+                        or ""
+                    ).strip()
+                    if requested_by:
+                        payload["requested_by"] = requested_by
+                    latest_review_requests[reviewer.lower()] = ContributionEvent(
+                        github_user=reviewer,
+                        event_type="pr_review_requested",
+                        repo=repo,
+                        created_at=created_at,
+                        payload=payload,
+                    )
+            yield from latest_review_requests.values()
         except Exception as e:
             self._logger.debug(
                 "Failed to fetch PR timeline for lifecycle events",

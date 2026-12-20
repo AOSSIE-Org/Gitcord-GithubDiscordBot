@@ -24,7 +24,9 @@ class _MockClient:
         return httpx.Response(200, json=data, headers=headers)
 
 
-def _adapter_with_repo(monkeypatch, pulls: list[dict]) -> GitHubRestAdapter:
+def _adapter_with_repo(
+    monkeypatch, pulls: list[dict], timelines: dict[int, list[dict]] | None = None
+) -> GitHubRestAdapter:
     adapter = GitHubRestAdapter(token="t", org="org", api_base="https://api.github.com")
     monkeypatch.setattr(
         adapter,
@@ -58,6 +60,7 @@ def _adapter_with_repo(monkeypatch, pulls: list[dict]) -> GitHubRestAdapter:
             timeline.append({"event": "closed", "created_at": closed_at})
         if merged_at:
             timeline.append({"event": "merged", "created_at": merged_at})
+        timeline.extend((timelines or {}).get(number, []))
         routes[f"/repos/owner/repo/issues/{number}/timeline"] = timeline
     adapter._client = _MockClient(routes)  # type: ignore[arg-type]
     return adapter
@@ -592,3 +595,138 @@ def test_issue_unassigned_emitted_from_timeline(monkeypatch) -> None:
     assert unassigned[0].payload["issue_number"] == 40
     assert unassigned[0].payload.get("unassigned_by") == "mentor"
     assert unassigned[0].payload.get("unassigned_at") == "2024-01-11T12:00:00Z"
+
+
+def _open_pr_with_reviewers(requested: list[str], *, state: str = "open") -> dict:
+    return {
+        "number": 30,
+        "state": state,
+        "created_at": "2023-12-20T00:00:00Z",
+        "updated_at": "2024-01-06T00:00:00Z",
+        "closed_at": None,
+        "merged_at": None,
+        "title": "Add review DMs",
+        "html_url": "https://github.com/owner/repo/pull/30",
+        "user": {"login": "alice"},
+        "requested_reviewers": [{"login": login} for login in requested],
+    }
+
+
+def _review_requested(reviewer: str | None, created_at: str, requester: str = "alice") -> dict:
+    item: dict = {
+        "event": "review_requested",
+        "created_at": created_at,
+        "actor": {"login": requester},
+        "review_requester": {"login": requester},
+    }
+    if reviewer is not None:
+        item["requested_reviewer"] = {"login": reviewer}
+    return item
+
+
+def _review_requested_events(monkeypatch, pr: dict, timeline: list[dict]) -> list:
+    adapter = _adapter_with_repo(monkeypatch, [pr], timelines={30: timeline})
+    since = datetime.fromisoformat("2024-01-01T00:00:00Z")
+    events = list(adapter.list_contributions(since))
+    return [e for e in events if e.event_type == "pr_review_requested"]
+
+
+def test_pr_review_requested_emitted_for_pending_reviewer(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [_review_requested("Bob", "2024-01-05T10:00:00Z")],
+    )
+
+    assert len(events) == 1
+    assert events[0].github_user == "Bob"
+    assert events[0].payload["pr_number"] == 30
+    assert events[0].payload["title"] == "Add review DMs"
+    assert events[0].payload["pr_title"] == "Add review DMs"
+    assert events[0].payload["pr_author"] == "alice"
+    assert events[0].payload["repository"] == "repo"
+    assert events[0].payload["html_url"] == "https://github.com/owner/repo/pull/30"
+    assert events[0].payload["requested_at"] == "2024-01-05T10:00:00Z"
+    assert events[0].payload["requested_by"] == "alice"
+
+
+def test_pr_review_requested_matches_reviewer_case_insensitively(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["bob"]),
+        [_review_requested("Bob", "2024-01-05T10:00:00Z")],
+    )
+
+    assert len(events) == 1
+
+
+def test_pr_review_requested_skipped_when_request_no_longer_pending(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers([]),
+        [_review_requested("Bob", "2024-01-05T10:00:00Z")],
+    )
+
+    assert events == []
+
+
+def test_pr_review_requested_skipped_for_closed_pr(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"], state="closed"),
+        [_review_requested("Bob", "2024-01-05T10:00:00Z")],
+    )
+
+    assert events == []
+
+
+def test_pr_review_requested_skipped_for_team_request(monkeypatch) -> None:
+    team_request = _review_requested(None, "2024-01-05T10:00:00Z")
+    team_request["requested_team"] = {"slug": "maintainers"}
+    events = _review_requested_events(
+        monkeypatch, _open_pr_with_reviewers(["Bob"]), [team_request]
+    )
+
+    assert events == []
+
+
+def test_pr_review_requested_keeps_latest_request_per_reviewer(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-03T10:00:00Z"),
+            {
+                "event": "review_request_removed",
+                "created_at": "2024-01-04T10:00:00Z",
+                "actor": {"login": "alice"},
+                "requested_reviewer": {"login": "Bob"},
+            },
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+        ],
+    )
+
+    assert len(events) == 1
+    assert events[0].payload["requested_at"] == "2024-01-05T10:00:00Z"
+
+
+def test_pr_review_requested_ignores_request_before_since(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [_review_requested("Bob", "2023-12-31T10:00:00Z")],
+    )
+
+    assert events == []
+
+
+def test_malformed_requested_reviewer_does_not_drop_pr_closed(monkeypatch) -> None:
+    pr = _open_pr_with_reviewers([], state="closed")
+    pr["closed_at"] = "2024-01-05T10:00:00Z"
+    pr["requested_reviewers"] = ["bob"]
+    adapter = _adapter_with_repo(monkeypatch, [pr])
+    since = datetime.fromisoformat("2024-01-01T00:00:00Z")
+    events = list(adapter.list_contributions(since))
+
+    assert [e.event_type for e in events if e.event_type == "pr_closed"] == ["pr_closed"]
+    assert [e for e in events if e.event_type == "pr_review_requested"] == []
