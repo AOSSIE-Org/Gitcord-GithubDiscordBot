@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ghdcbot.config.setup_validate import run_validate
+from ghdcbot.core.errors import ConfigError
 
 
 def _minimal_config_yaml(
@@ -17,6 +18,7 @@ def _minimal_config_yaml(
     enable_discord_role_updates: bool = True,
     guild_id: str = "123456789012345678",
     discord_role: str = "Contributor",
+    legacy_role: str = "Contributor",
     extra_roles: list[str] | None = None,
     github_token_line: str = '  token: "${GITHUB_TOKEN}"',
 ) -> str:
@@ -39,8 +41,10 @@ discord:
   guild_id: "{guild_id}"
   token: "${{DISCORD_TOKEN}}"
 role_mappings:
-  - discord_role: "{discord_role}"
+  - discord_role: "{legacy_role}"
     min_score: 10
+repo_contributor_roles:
+  repo-one: "{discord_role}"
 assignments:
   review_roles:
 {review_yaml if review_roles else "    []"}
@@ -143,8 +147,8 @@ def test_validate_passes_with_valid_config(
     discord_client = _MockHttpClient(_discord_ok_routes())
     adapter = MagicMock()
     adapter.list_roles.return_value = [
-        {"id": "1", "name": "Contributor"},
-        {"id": "2", "name": "mentor"},
+        {"id": "1", "name": "contributor"},
+        {"id": "2", "name": "Mentor"},
     ]
 
     code = _run(
@@ -164,8 +168,8 @@ def test_validate_passes_with_valid_config(
     assert "✓ Discord authentication successful" in output
     assert "✓ Guild found" in output
     assert "Guild: Test Guild" in output
-    assert '✓ Role "Contributor" found' in output
-    assert '✓ Role "Mentor" found' in output  # case-insensitive match
+    assert '✓ Role "Contributor" found' in output  # role-update target: case-insensitive
+    assert '✓ Role "Mentor" found' in output  # assignment role: exact match
     assert "Validation passed." in output
     assert github_client.closed and discord_client.closed
     adapter.close.assert_called_once()
@@ -458,3 +462,132 @@ def test_cli_validate_subcommand_exits_with_validator_code(
 
     assert exc_info.value.code == 1
     run_mock.assert_called_once_with("cfg.yaml")
+
+
+def test_validate_requires_exact_case_for_assignment_and_permission_roles(
+    tmp_path: Path,
+    disable_dotenv: None,
+    env_tokens: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(_minimal_config_yaml(extra_roles=["Mentor"]))
+
+    adapter = MagicMock()
+    adapter.list_roles.return_value = [
+        {"id": "1", "name": "Contributor"},
+        {"id": "2", "name": "mentor"},
+    ]
+    code = _run(config_path, adapter=adapter)
+
+    output = capsys.readouterr().out
+    assert code == 1
+    assert '✓ Role "Contributor" found' in output
+    assert '✗ Role "Mentor" not found' in output
+    assert "different capitalisation" in output
+
+
+def test_validate_ignores_deprecated_role_mappings(
+    tmp_path: Path,
+    disable_dotenv: None,
+    env_tokens: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(_minimal_config_yaml(legacy_role="Deleted Legacy Role"))
+
+    adapter = MagicMock()
+    adapter.list_roles.return_value = [{"id": "1", "name": "Contributor"}]
+    code = _run(config_path, adapter=adapter)
+
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "Deleted Legacy Role" not in output
+    assert '✓ Role "Contributor" found' in output
+
+
+def test_validate_reports_config_that_is_not_utf8(
+    tmp_path: Path,
+    disable_dotenv: None,
+    env_tokens: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_bytes(b"#\xff\n")
+
+    code = run_validate(str(config_path))
+
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "✗ Config file could not be loaded" in output
+    assert "not valid UTF-8" in output
+    assert "Traceback" not in output
+
+
+class _NotJsonResponse:
+    status_code = 200
+
+    def json(self) -> Any:
+        raise ValueError("Expecting value")
+
+
+def test_validate_reports_non_json_github_body_and_still_checks_discord(
+    tmp_path: Path,
+    disable_dotenv: None,
+    env_tokens: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(_minimal_config_yaml())
+
+    routes = _github_ok_routes()
+    routes["/user"] = _NotJsonResponse()  # type: ignore[assignment]
+    adapter = MagicMock()
+    adapter.list_roles.return_value = [{"id": "1", "name": "Contributor"}]
+    code = _run(config_path, github_client=_MockHttpClient(routes), adapter=adapter)
+
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "✗ GitHub authentication failed" in output
+    assert "GET /user returned a response that is not JSON." in output
+    assert "✗ Validation error" not in output
+    # The Discord checks are independent of GitHub and still run.
+    assert "✓ Discord authentication successful" in output
+    assert "✓ Guild found" in output
+    assert '✓ Role "Contributor" found' in output
+
+
+def test_validate_reports_non_json_discord_bodies(
+    tmp_path: Path,
+    disable_dotenv: None,
+    env_tokens: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(_minimal_config_yaml())
+
+    routes = _discord_ok_routes()
+    routes["/guilds/123456789012345678"] = _NotJsonResponse()  # type: ignore[assignment]
+    code = _run(config_path, discord_client=_MockHttpClient(routes))
+
+    output = capsys.readouterr().out
+    assert code == 1
+    assert "✓ Discord authentication successful" in output
+    assert "✗ Guild not accessible" in output
+    assert "GET /guilds/123456789012345678 returned a response that is not JSON." in output
+    assert "✗ Validation error" not in output
+
+
+def test_validate_loads_config_without_rewriting_remote_cache(
+    tmp_path: Path,
+    disable_dotenv: None,
+    env_tokens: None,
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(_minimal_config_yaml())
+
+    with patch("ghdcbot.config.setup_validate.load_config", side_effect=ConfigError("stop")) as load:
+        assert run_validate(str(config_path)) == 1
+
+    load.assert_called_once_with(str(config_path), write_remote_cache=False)
+

@@ -76,9 +76,18 @@ def run_validate(config_path: str) -> int:
     report = ValidationReport()
 
     try:
-        config = load_config(config_path)
+        # Read-only preflight: fetch remote config if enabled, but never rewrite its cache.
+        config = load_config(config_path, write_remote_cache=False)
     except ConfigError as exc:
         report.add(CheckStatus.FAIL, "Config file could not be loaded", str(exc))
+        print(report.render())
+        return 1
+    except UnicodeDecodeError as exc:
+        report.add(
+            CheckStatus.FAIL,
+            "Config file could not be loaded",
+            f"Config file is not valid UTF-8 text: {exc.reason} at byte {exc.start}.",
+        )
         print(report.render())
         return 1
 
@@ -171,6 +180,14 @@ def run_validate(config_path: str) -> int:
     return 0 if report.passed else 1
 
 
+def _json_or_none(response: httpx.Response) -> object | None:
+    """Parse a JSON body, or return None when the body is not JSON."""
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
 def _resolve_github_credentials(
     config: BotConfig, report: ValidationReport
 ) -> str | Callable[[], str] | None:
@@ -240,7 +257,14 @@ def _validate_github(
         )
         return
 
-    payload = response.json()
+    payload = _json_or_none(response)
+    if payload is None:
+        report.add(
+            CheckStatus.FAIL,
+            "GitHub authentication failed",
+            f"GET {path} returned a response that is not JSON.",
+        )
+        return
     if app_auth:
         total = payload.get("total_count") if isinstance(payload, dict) else None
         detail = f"Installation can see {total} repo(s)." if total is not None else ""
@@ -299,7 +323,14 @@ def _validate_github(
         )
         return
 
-    repos = repos_response.json()
+    repos = _json_or_none(repos_response)
+    if repos is None:
+        report.add(
+            CheckStatus.WARN,
+            "Repositories not verified",
+            f"GET /orgs/{org}/repos returned a response that is not JSON.",
+        )
+        return
     count = len(repos) if isinstance(repos, list) else 0
     if count == 0:
         report.add(
@@ -340,7 +371,14 @@ def _validate_discord_bot(report: ValidationReport, client: httpx.Client) -> boo
         )
         return False
 
-    payload = response.json()
+    payload = _json_or_none(response)
+    if payload is None:
+        report.add(
+            CheckStatus.FAIL,
+            "Discord authentication failed",
+            "GET /users/@me returned a response that is not JSON.",
+        )
+        return False
     username = payload.get("username") if isinstance(payload, dict) else None
     report.add(
         CheckStatus.PASS,
@@ -382,7 +420,14 @@ def _validate_guild(guild_id: str, report: ValidationReport, client: httpx.Clien
         )
         return
 
-    payload = response.json()
+    payload = _json_or_none(response)
+    if payload is None:
+        report.add(
+            CheckStatus.FAIL,
+            "Guild not accessible",
+            f"GET /guilds/{guild_id} returned a response that is not JSON.",
+        )
+        return
     guild_name = payload.get("name") if isinstance(payload, dict) else None
     report.add(CheckStatus.PASS, "Guild found", f"Guild: {guild_name or guild_id}")
 
@@ -390,8 +435,8 @@ def _validate_guild(guild_id: str, report: ValidationReport, client: httpx.Clien
 def _validate_role_mappings(
     config: BotConfig, report: ValidationReport, discord_adapter: object
 ) -> None:
-    expected = _collect_configured_role_names(config)
-    if not expected:
+    exact_names, loose_names = _collect_configured_role_names(config)
+    if not exact_names and not loose_names:
         report.add(CheckStatus.WARN, "No Discord roles configured in YAML")
         return
 
@@ -402,10 +447,9 @@ def _validate_role_mappings(
 
     guild_roles = list_roles() or []
     guild_names = {
-        str(r.get("name") or "").strip().lower()
-        for r in guild_roles
-        if isinstance(r, dict) and r.get("name")
+        str(r.get("name")) for r in guild_roles if isinstance(r, dict) and r.get("name")
     }
+    guild_names_lower = {name.strip().lower() for name in guild_names}
     if not guild_names:
         report.add(
             CheckStatus.WARN,
@@ -414,42 +458,59 @@ def _validate_role_mappings(
         )
         return
 
-    for name in sorted(expected):
-        if name.lower() in guild_names:
+    for name in sorted(exact_names | loose_names):
+        # A name used by both kinds of consumer has to satisfy the stricter one.
+        exact = name in exact_names
+        found = name in guild_names if exact else name.lower() in guild_names_lower
+        if found:
             report.add(CheckStatus.PASS, f'Role "{name}" found')
+        elif exact and name.lower() in guild_names_lower:
+            report.add(
+                CheckStatus.FAIL,
+                f'Role "{name}" not found',
+                f'A role with different capitalisation exists. "{name}" is used by\n'
+                "assignments or command_permissions, which match role names exactly.",
+            )
         else:
+            match = "exact match" if exact else "case-insensitive match"
             report.add(
                 CheckStatus.FAIL,
                 f'Role "{name}" not found',
                 f'Create the role "{name}" in Discord Server Settings → Roles,\n'
-                "or update the role name in config (case-insensitive match).",
+                f"or update the role name in config ({match}).",
             )
 
 
-def _collect_configured_role_names(config: BotConfig) -> set[str]:
-    """Every Discord role name the config expects to exist in the guild."""
-    names: set[str] = set()
+def _collect_configured_role_names(config: BotConfig) -> tuple[set[str], set[str]]:
+    """Discord role names the config expects to exist in the guild.
 
-    def _add(value: object) -> None:
+    Returns ``(exact, case_insensitive)``, following how each name is matched at
+    runtime: assignments and command permissions compare names exactly, while role
+    updates (``repo_contributor_roles``, ``merge_role_rules``) resolve them
+    case-insensitively. The deprecated ``role_mappings`` are ignored at runtime, so
+    they are not checked here.
+    """
+    exact: set[str] = set()
+    loose: set[str] = set()
+
+    def _add(target: set[str], value: object) -> None:
         text = str(value or "").strip()
         if text:
-            names.add(text)
+            target.add(text)
 
-    for mapping in config.role_mappings:
-        _add(mapping.discord_role)
     for role in config.assignments.review_roles:
-        _add(role)
+        _add(exact, role)
     for role in config.assignments.issue_assignees:
-        _add(role)
+        _add(exact, role)
     for role in config.assignments.issue_request_eligible_roles:
-        _add(role)
+        _add(exact, role)
     for rule in (config.discord.command_permissions or {}).values():
         for role_name in rule.role_names:
-            _add(role_name)
+            _add(exact, role_name)
     for role in (config.repo_contributor_roles or {}).values():
-        _add(role)
+        _add(loose, role)
     merge_rules = config.merge_role_rules
     if merge_rules is not None and merge_rules.enabled:
         for rule in merge_rules.rules:
-            _add(rule.discord_role)
-    return names
+            _add(loose, rule.discord_role)
+    return exact, loose

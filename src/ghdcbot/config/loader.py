@@ -148,7 +148,9 @@ def _resolve_remote_settings(bootstrap: dict[str, Any]) -> RemoteConfigSettings 
     except ValidationError as exc:
         raise ConfigError(f"Invalid remote_config: {exc}") from exc
 
-def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
+def _merge_remote_into_bootstrap(
+    bootstrap: dict[str, Any], *, write_cache: bool = True
+) -> dict[str, Any]:
     settings = _resolve_remote_settings(bootstrap)
     if settings is None or not settings.enabled:
         return bootstrap
@@ -179,7 +181,7 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
             pat=pat,
         )
 
-        if data_dir:
+        if data_dir and write_cache:
             _write_remote_cache(
                 data_dir,
                 fetched.data,
@@ -222,7 +224,12 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
 
     remote_expanded = _expand_env_vars(remote_data)
     return apply_bootstrap_overlays(remote_expanded, bootstrap)
-def load_config(path: str) -> BotConfig:
+def load_config(path: str, *, write_remote_cache: bool = True) -> BotConfig:
+    """Load, merge and validate the config.
+
+    ``write_remote_cache=False`` still fetches remote config (and still falls back to
+    the cached copy) but never rewrites that cache, for read-only callers.
+    """
     load_dotenv()
     config_path = Path(path)
     if not config_path.exists() or not config_path.is_file():
@@ -230,7 +237,7 @@ def load_config(path: str) -> BotConfig:
 
     bootstrap_raw = _load_yaml_mapping(config_path)
     bootstrap = _expand_env_vars(bootstrap_raw)
-    raw = _merge_remote_into_bootstrap(bootstrap)
+    raw = _merge_remote_into_bootstrap(bootstrap, write_cache=write_remote_cache)
 
     try:
         config = BotConfig.model_validate(raw)

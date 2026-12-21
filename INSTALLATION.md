@@ -323,7 +323,8 @@ Example success output:
   Bot user: Gitcord
 ✓ Guild found
   Guild: Example Server
-✓ Role "Contributor" found
+✓ Role "Maintainer" found
+✓ Role "Mentor" found
 
 Validation passed.
 ```
@@ -480,13 +481,13 @@ Run `ghdcbot --config config/config.yaml validate` (or the Docker equivalent) af
 
 | Message | Fix |
 |---------|-----|
-| `Missing required environment variable: GITHUB_TOKEN` | Add token to `.env` |
-| `GitHub credentials not configured` | Set `GITHUB_TOKEN` or the GitHub App env vars |
+| `Missing required environment variable: GITHUB_TOKEN` | Add token to `.env`. With GitHub App auth only, remove `github.token` from the config or set `GITHUB_TOKEN=` (empty); no PAT is needed |
+| `GitHub credentials not configured` | Set `GITHUB_TOKEN` or the GitHub App env vars. If the App IDs are set but the private key is missing, add the key or unset the App IDs; a PAT is not used while they are set |
 | `Invalid GITHUB_TOKEN` / `GitHub authentication failed` | Regenerate PAT; confirm org access |
 | `Organization not accessible` | Fix `github.org`; grant the token/App access to the org |
 | `Discord authentication failed` | Reset bot token in Developer Portal |
 | `Guild not found` | Re-invite bot; fix `discord.guild_id` |
-| `Role "…" not found` | Create role in Discord or fix YAML spelling |
+| `Role "…" not found` | Create role in Discord or fix YAML spelling. Roles in `assignments` and `discord.command_permissions` must match exactly, including capitalisation |
 
 ### Identity linking (`/link`, `/verify-link`)
 
