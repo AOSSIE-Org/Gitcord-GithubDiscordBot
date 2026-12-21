@@ -1813,7 +1813,8 @@ class GitHubRestAdapter:
         while the PR is open and the request is still pending. Pending is decided from the
         timeline, not from requested_reviewers (which can be older): a request stops being
         pending when a later review_request_removed or reviewed item for that reviewer
-        exists. Team requests are skipped. Bot reviewers are skipped.
+        exists. Team requests are skipped because there is no single user to DM. Bot
+        reviewers are skipped.
         """
         if not since:
             return
@@ -1899,6 +1900,16 @@ class GitHubRestAdapter:
                 elif event_type == "review_requested":
                     requested_reviewer = event.get("requested_reviewer")
                     if not isinstance(requested_reviewer, dict):
+                        # A team review request has requested_team and no requested_reviewer:
+                        # there is no single user to DM, so it is skipped on purpose.
+                        requested_team = event.get("requested_team")
+                        extra = {"repo": repo, "pr_number": pr_number}
+                        if isinstance(requested_team, dict):
+                            extra["requested_team"] = requested_team.get("slug")
+                        self._logger.debug(
+                            "Skipping review request: team request, no individual reviewer to DM",
+                            extra=extra,
+                        )
                         continue
                     reviewer = (requested_reviewer.get("login") or "").strip()
                     if (

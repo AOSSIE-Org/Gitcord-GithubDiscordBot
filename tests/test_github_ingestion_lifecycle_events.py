@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 import httpx
@@ -700,14 +701,20 @@ def test_pr_review_requested_skipped_for_closed_pr(monkeypatch) -> None:
     assert events == []
 
 
-def test_pr_review_requested_skipped_for_team_request(monkeypatch) -> None:
+def test_pr_review_requested_skipped_for_team_request(monkeypatch, caplog) -> None:
     team_request = _review_requested(None, "2024-01-05T10:00:00Z")
     team_request["requested_team"] = {"slug": "maintainers"}
-    events = _review_requested_events(
-        monkeypatch, _open_pr_with_reviewers(["Bob"]), [team_request]
-    )
+    with caplog.at_level(logging.DEBUG, logger="GitHubRestAdapter"):
+        events = _review_requested_events(
+            monkeypatch, _open_pr_with_reviewers(["Bob"]), [team_request]
+        )
 
     assert events == []
+    skips = [r for r in caplog.records if "team request, no individual reviewer" in r.getMessage()]
+    assert len(skips) == 1
+    assert skips[0].repo == "repo"
+    assert skips[0].pr_number == 30
+    assert skips[0].requested_team == "maintainers"
 
 
 def test_pr_review_requested_keeps_latest_request_per_reviewer(monkeypatch) -> None:
