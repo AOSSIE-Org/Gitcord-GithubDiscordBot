@@ -12,7 +12,7 @@ import pytest
 from ghdcbot import bot as bot_mod
 from ghdcbot.adapters.discord import social_commands
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
-from ghdcbot.core.models import IdentityMapping
+from ghdcbot.config.models import IdentityMapping
 from ghdcbot.engine.identity_linking import IdentityLinkService
 from ghdcbot.engine.issue_list import format_issue_list_messages
 from ghdcbot.engine.social_profiles import SocialProfileService
