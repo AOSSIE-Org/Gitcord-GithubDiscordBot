@@ -80,16 +80,22 @@ class GitHubIdentityReader:
 
         gists = response.json()
         if not isinstance(gists, list):
-            return None, None
+            # valid JSON but not a list, so GitHub wasn't really checked
+            return None, ERROR_UNAVAILABLE
 
-        worst: str | None = None
-        for gist in gists[:20]:
-            gist_id = gist.get("id")
-            if not gist_id:
-                continue
+        candidates = [g for g in gists[:20] if isinstance(g, dict) and g.get("id")]
+
+        # descriptions are already in the list response, so check them all before
+        # fetching any gist files
+        for gist in candidates:
             description = gist.get("description") or ""
             if isinstance(description, str) and code in description:
-                return VerificationMatch(found=True, location=f"gist:{gist_id}:description"), None
+                location = f"gist:{gist['id']}:description"
+                return VerificationMatch(found=True, location=location), None
+
+        worst: str | None = None
+        for gist in candidates:
+            gist_id = gist["id"]
 
             # Fetch gist details to get file raw URLs.
             gist_resp, gist_error = self._request("GET", f"/gists/{gist_id}", params={})

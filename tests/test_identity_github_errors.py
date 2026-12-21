@@ -230,3 +230,37 @@ def test_raw_failure_without_any_match_is_error_not_absent(monkeypatch: pytest.M
 
     assert match.found is False
     assert match.error == ERROR_UNAVAILABLE
+
+
+def test_description_match_in_later_gist_survives_rate_limit_on_earlier_gist() -> None:
+    """A 429 while fetching gist g1 must not hide g2's matching description."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        if request.url.path == "/users/octocat/gists":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "g1", "description": "nothing here"},
+                    {"id": "g2", "description": f"verify {CODE}"},
+                ],
+            )
+        return httpx.Response(429)
+
+    match = _reader(handler).search_verification_code("octocat", CODE)
+    assert match.found is True
+    assert match.location == "gist:g2:description"
+
+
+def test_gists_payload_not_a_list_is_unavailable_not_code_missing() -> None:
+    """Valid JSON that is not a list must not be treated as 'code not found'."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        return httpx.Response(200, json={"message": "unexpected"})
+
+    match = _reader(handler).search_verification_code("octocat", CODE)
+    assert match.found is False
+    assert match.error == ERROR_UNAVAILABLE
