@@ -27,9 +27,7 @@ def _is_rate_limited(response: httpx.Response) -> bool:
         return True
     if str(response.headers.get("Retry-After") or "").strip():
         return True
-    if "rate limit" in response.text.lower():
-        return True
-    return not remaining
+    return "rate limit" in response.text.lower()
 
 
 def _classify_failure(response: httpx.Response | None, *, allow_not_found: bool = False) -> str:
@@ -123,19 +121,21 @@ class GitHubIdentityReader:
         if not isinstance(gists, list):
             return VerificationMatch(found=False, error="unavailable")
 
+        lookup_error: str | None = None
         gist_ids: list[str] = []
         for gist in gists[:20]:
             if not isinstance(gist, dict):
+                lookup_error = lookup_error or "unavailable"
                 continue
             gist_id = gist.get("id")
             if not gist_id:
+                lookup_error = lookup_error or "unavailable"
                 continue
             description = gist.get("description") or ""
             if isinstance(description, str) and code in description:
                 return VerificationMatch(found=True, location=f"gist:{gist_id}:description")
             gist_ids.append(str(gist_id))
 
-        lookup_error: str | None = None
         for gist_id in gist_ids:
             # Fetch gist details to get file raw URLs.
             gist_resp = self._request("GET", f"/gists/{gist_id}", params={})
@@ -143,9 +143,7 @@ class GitHubIdentityReader:
                 if gist_resp is not None and gist_resp.status_code == 404:
                     continue
                 err = _classify_failure(gist_resp)
-                if err == "rate-limited":
-                    return VerificationMatch(found=False, error="rate-limited")
-                lookup_error = lookup_error or err
+                lookup_error = "rate-limited" if err == "rate-limited" else (lookup_error or err)
                 continue
             try:
                 gist_data = gist_resp.json()
@@ -155,22 +153,25 @@ class GitHubIdentityReader:
             if not isinstance(gist_data, dict):
                 lookup_error = lookup_error or "unavailable"
                 continue
-            files = gist_data.get("files") or {}
+            files = gist_data.get("files")
             if not isinstance(files, dict):
+                lookup_error = lookup_error or "unavailable"
                 continue
             for filename, meta in files.items():
                 if not isinstance(meta, dict):
+                    lookup_error = lookup_error or "unavailable"
                     continue
                 raw_url = meta.get("raw_url")
                 if not raw_url or not isinstance(raw_url, str):
+                    lookup_error = lookup_error or "unavailable"
                     continue
                 matched, raw_err = self._raw_contains_code(raw_url, code)
                 if matched:
                     return VerificationMatch(found=True, location=f"gist:{gist_id}:{filename}")
-                if raw_err == "rate-limited":
-                    return VerificationMatch(found=False, error="rate-limited")
                 if raw_err is not None:
-                    lookup_error = lookup_error or raw_err
+                    lookup_error = (
+                        "rate-limited" if raw_err == "rate-limited" else (lookup_error or raw_err)
+                    )
         return VerificationMatch(found=False, location=None, error=lookup_error)
 
     def _raw_contains_code(self, raw_url: str, code: str) -> tuple[bool, str | None]:

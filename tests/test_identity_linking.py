@@ -1175,6 +1175,7 @@ def _read_audit_events(data_dir: Path) -> list[dict]:
         (403, {"X-RateLimit-Remaining": "0"}, {"message": "API rate limit"}, "rate-limited"),
         (403, {"X-RateLimit-Remaining": "9", "Retry-After": "60"}, {}, "rate-limited"),
         (403, {"X-RateLimit-Remaining": "9"}, {"message": "Forbidden"}, "unavailable"),
+        (403, {}, {"message": "Forbidden"}, "unavailable"),
         (503, {}, {"message": "Service Unavailable"}, "unavailable"),
     ],
 )
@@ -1353,6 +1354,98 @@ def test_verify_claim_surfaces_gist_api_failure_and_recovers_if_later_gist_match
     with GitHubIdentityReader("t", transport=httpx.MockTransport(gist_detail_rate_limited)) as rdr:
         assert rdr.search_verification_code("octocat", claim.verification_code) == (
             VerificationMatch(found=False, error="rate-limited")
+        )
+
+
+def test_raw_file_rate_limit_does_not_hide_later_matching_file() -> None:
+    import httpx
+
+    first_url = "https://gist.githubusercontent.com/raw/first.txt"
+    second_url = "https://gist.githubusercontent.com/raw/second.txt"
+    code = "ABCDE12345"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        if request.url.path == "/users/octocat/gists":
+            return httpx.Response(200, json=[{"id": "g1", "description": "notes"}])
+        if request.url.path == "/gists/g1":
+            return httpx.Response(
+                200,
+                json={
+                    "files": {
+                        "first.txt": {"raw_url": first_url},
+                        "second.txt": {"raw_url": second_url},
+                    }
+                },
+            )
+        if str(request.url) == first_url:
+            return httpx.Response(429, json={"message": "Too Many Requests"})
+        if str(request.url) == second_url:
+            return httpx.Response(200, text=f"code {code}")
+        raise AssertionError(f"unexpected request {request.url}")
+
+    with GitHubIdentityReader("t", transport=httpx.MockTransport(handler)) as rdr:
+        assert rdr.search_verification_code("octocat", code) == VerificationMatch(
+            found=True, location="gist:g1:second.txt"
+        )
+
+
+def test_gist_detail_rate_limit_does_not_hide_later_matching_gist() -> None:
+    import httpx
+
+    second_url = "https://gist.githubusercontent.com/raw/ok.txt"
+    code = "ABCDE12345"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        if request.url.path == "/users/octocat/gists":
+            return httpx.Response(
+                200,
+                json=[{"id": "g1", "description": "one"}, {"id": "g2", "description": "two"}],
+            )
+        if request.url.path == "/gists/g1":
+            return httpx.Response(429, json={"message": "Too Many Requests"})
+        if request.url.path == "/gists/g2":
+            return httpx.Response(200, json={"files": {"ok.txt": {"raw_url": second_url}}})
+        if str(request.url) == second_url:
+            return httpx.Response(200, text=f"code {code}")
+        raise AssertionError(f"unexpected request {request.url}")
+
+    with GitHubIdentityReader("t", transport=httpx.MockTransport(handler)) as rdr:
+        assert rdr.search_verification_code("octocat", code) == VerificationMatch(
+            found=True, location="gist:g2:ok.txt"
+        )
+
+
+@pytest.mark.parametrize(
+    ("gist_payload", "expected_error"),
+    [
+        ({"files": "bad"}, "unavailable"),
+        ({"files": None}, "unavailable"),
+        ({"files": {"note.txt": "bad"}}, "unavailable"),
+        ({"files": {"note.txt": {}}}, "unavailable"),
+        ({"files": {}}, None),
+    ],
+)
+def test_malformed_gist_files_report_unavailable(
+    gist_payload: dict, expected_error: str | None
+) -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        if request.url.path == "/users/octocat/gists":
+            return httpx.Response(200, json=[{"id": "g1", "description": "notes"}])
+        if request.url.path == "/gists/g1":
+            return httpx.Response(200, json=gist_payload)
+        raise AssertionError(f"unexpected request {request.url}")
+
+    with GitHubIdentityReader("t", transport=httpx.MockTransport(handler)) as rdr:
+        assert rdr.search_verification_code("octocat", "ABCDE12345") == VerificationMatch(
+            found=False, error=expected_error
         )
 
 
