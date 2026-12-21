@@ -1197,7 +1197,10 @@ def test_verify_claim_distinguishes_github_http_failures(
         ok, reason = svc.verify_claim("d1", "octocat")
 
     assert (ok, reason) == (False, expected_reason)
-    assert requested_paths == ["/users/octocat"]
+    expected_paths = (
+        ["/users/octocat"] if status_code == 404 else ["/users/octocat", "/users/octocat/gists"]
+    )
+    assert requested_paths == expected_paths
     events = _read_audit_events(tmp_path)
     assert all(e["event_type"] != "identity_verification_not_found" for e in events)
     failed = [e for e in events if e["event_type"] == "identity_verification_failed"]
@@ -1218,6 +1221,61 @@ def test_verify_claim_distinguishes_network_error_from_code_not_found(tmp_path: 
         svc.create_claim("d1", "octocat")
         assert svc.verify_claim("d1", "octocat") == (False, "unavailable")
 
+    events = _read_audit_events(tmp_path)
+    assert all(e["event_type"] != "identity_verification_not_found" for e in events)
+    failed = [e for e in events if e["event_type"] == "identity_verification_failed"]
+    assert len(failed) == 1 and failed[0]["context"]["reason"] == "unavailable"
+
+
+def test_verify_claim_succeeds_from_gist_when_profile_lookup_fails(tmp_path: Path) -> None:
+    import httpx
+
+    requested_paths: list[str] = []
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    claim = IdentityLinkService(storage=storage, github_identity=None).create_claim("d1", "octocat")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path == "/users/octocat":
+            return httpx.Response(503, json={"message": "Service Unavailable"})
+        if request.url.path == "/users/octocat/gists":
+            return httpx.Response(
+                200, json=[{"id": "g1", "description": f"verify {claim.verification_code}"}]
+            )
+        raise AssertionError(f"unexpected request {request.url}")
+
+    with GitHubIdentityReader("t", transport=httpx.MockTransport(handler)) as reader:
+        svc = IdentityLinkService(storage=storage, github_identity=reader)
+        assert svc.verify_claim("d1", "octocat") == (True, "gist:g1:description")
+
+    assert requested_paths == ["/users/octocat", "/users/octocat/gists"]
+    assert storage.get_identity_status("d1")["status"] == "verified"
+
+
+def test_verify_claim_reports_unavailable_when_profile_fails_and_gists_have_no_match(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path == "/users/octocat":
+            return httpx.Response(503, json={"message": "Service Unavailable"})
+        if request.url.path == "/users/octocat/gists":
+            return httpx.Response(200, json=[])
+        raise AssertionError(f"unexpected request {request.url}")
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    with GitHubIdentityReader("t", transport=httpx.MockTransport(handler)) as reader:
+        svc = IdentityLinkService(storage=storage, github_identity=reader)
+        svc.create_claim("d1", "octocat")
+        assert svc.verify_claim("d1", "octocat") == (False, "unavailable")
+
+    assert requested_paths == ["/users/octocat", "/users/octocat/gists"]
     events = _read_audit_events(tmp_path)
     assert all(e["event_type"] != "identity_verification_not_found" for e in events)
     failed = [e for e in events if e["event_type"] == "identity_verification_failed"]

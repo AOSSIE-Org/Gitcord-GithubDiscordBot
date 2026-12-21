@@ -81,12 +81,19 @@ class GitHubIdentityReader:
     def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
         """Search for code in GitHub bio or public gists."""
         bio, bio_error = self._fetch_bio(github_user)
-        if bio_error is not None:
-            return VerificationMatch(found=False, error=bio_error)
+        if bio_error == "user-not-found":
+            return VerificationMatch(found=False, error="user-not-found")
         if bio and code in bio:
             return VerificationMatch(found=True, location="bio")
 
-        return self._search_public_gists(github_user, code)
+        gist_match = self._search_public_gists(github_user, code)
+        if gist_match.found:
+            return gist_match
+        if bio_error is not None:
+            if bio_error == "rate-limited" or gist_match.error == "rate-limited":
+                return VerificationMatch(found=False, error="rate-limited")
+            return VerificationMatch(found=False, error=bio_error)
+        return gist_match
 
     def _fetch_bio(self, github_user: str) -> tuple[str | None, str | None]:
         response = self._request("GET", f"/users/{github_user}", params={})

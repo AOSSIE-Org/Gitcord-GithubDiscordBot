@@ -427,12 +427,19 @@ class VerificationMatch:
 def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
     """Search for code in GitHub bio or public gists."""
     bio, bio_error = self._fetch_bio(github_user)
-    if bio_error is not None:
-        return VerificationMatch(found=False, error=bio_error)
+    if bio_error == "user-not-found":
+        return VerificationMatch(found=False, error="user-not-found")
     if bio and code in bio:
         return VerificationMatch(found=True, location="bio")
 
-    return self._search_public_gists(github_user, code)
+    gist_match = self._search_public_gists(github_user, code)
+    if gist_match.found:
+        return gist_match
+    if bio_error is not None:
+        if bio_error == "rate-limited" or gist_match.error == "rate-limited":
+            return VerificationMatch(found=False, error="rate-limited")
+        return VerificationMatch(found=False, error=bio_error)
+    return gist_match
 ```
 
 The lookup order is:
@@ -443,7 +450,7 @@ The lookup order is:
 4. Fetch gist details with `GET /gists/{gist_id}`.
 5. Fetch each file `raw_url` and search the raw text for the code.
 
-If `GET /users/{github_user}` returns `404`, the adapter returns `error="user-not-found"`. Rate-limited responses (`429`, or `403` rate-limit replies) return `error="rate-limited"`, and network errors or other non-`200` API responses return `error="unavailable"`. `error=None` with `found=False` is returned only when GitHub was checked successfully and the code was absent.
+If `GET /users/{github_user}` returns `404`, the adapter returns `error="user-not-found"` immediately without searching gists. For other profile lookup failures, the adapter still searches public gists and returns a match if found; otherwise it returns `error="rate-limited"` if either step was rate-limited (`429`, or `403` rate-limit replies), or `error="unavailable"` for network errors or other non-`200` API responses. `error=None` with `found=False` is returned only when GitHub was checked successfully and the code was absent.
 
 ## Marking a Link Verified
 
