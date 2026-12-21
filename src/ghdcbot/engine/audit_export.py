@@ -89,8 +89,13 @@ def format_audit_csv(events: list[dict]) -> str:
 
 
 def _md_cell(value: object) -> str:
-    """Make a value safe inside one Markdown table cell (no extra columns or lines)."""
-    text = str(value).replace("|", "\\|")
+    r"""Make a value safe inside one Markdown table cell (no extra columns or lines).
+
+    Backslashes are escaped first: a value that already contains ``\|`` would otherwise turn
+    into ``\\|``, which a GFM renderer reads as a literal backslash followed by an unescaped
+    pipe, splitting the row.
+    """
+    text = str(value).replace("\\", "\\\\").replace("|", "\\|")
     return " ".join(text.splitlines())
 
 
