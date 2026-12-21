@@ -6,6 +6,7 @@ Service layer for managing social profiles with validation and normalization
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -47,8 +48,9 @@ class SocialProfileService:
         validator = get_validator(platform)
         result = validator.validate(input_value)
         
-        # Store in database
-        profile_dict = self.storage.set_social_profile(
+        # Store in database off the event loop
+        profile_dict = await asyncio.to_thread(
+            self.storage.set_social_profile,
             discord_user_id=discord_user_id,
             platform=result["platform"],
             profile_handle=result["normalized"],
@@ -75,7 +77,10 @@ class SocialProfileService:
         Returns:
             dict mapping platform -> SocialProfile
         """
-        profiles_data = self.storage.get_all_social_profiles(discord_user_id)
+        profiles_data = await asyncio.to_thread(
+            self.storage.get_all_social_profiles,
+            discord_user_id,
+        )
         
         result = {}
         for profile_dict in profiles_data:
@@ -102,7 +107,11 @@ class SocialProfileService:
         Returns:
             SocialProfile or None if not found
         """
-        profile_dict = self.storage.get_social_profile(discord_user_id, platform)
+        profile_dict = await asyncio.to_thread(
+            self.storage.get_social_profile,
+            discord_user_id,
+            platform,
+        )
         
         if not profile_dict:
             return None
@@ -127,7 +136,11 @@ class SocialProfileService:
         Returns:
             True if profile was removed, False if not found
         """
-        return self.storage.remove_social_profile(discord_user_id, platform)
+        return await asyncio.to_thread(
+            self.storage.remove_social_profile,
+            discord_user_id,
+            platform,
+        )
     
     async def validate_profile(self, platform: str, input_value: str) -> dict:
         """Validate and normalize a profile input without storing it.

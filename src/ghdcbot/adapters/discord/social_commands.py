@@ -52,9 +52,8 @@ async def handle_connect_social(
         )
         return
 
-    existing = await social_service.get_profile(discord_user_id, platform_value)
-
     try:
+        existing = await social_service.get_profile(discord_user_id, platform_value)
         linked = await social_service.set_profile(
             discord_user_id,
             platform_value,

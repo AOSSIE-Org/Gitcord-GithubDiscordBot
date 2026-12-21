@@ -311,13 +311,27 @@ class IssueAssignmentView(discord.ui.View):
             return
         
         from ghdcbot.engine.issue_assignment import resolve_discord_to_github
-        fresh_github_assignees = []
-        for d_id, initial_gh in zip(self.discord_ids, self.initial_github_assignees):
-            gh = resolve_discord_to_github(self.storage, d_id)
-            if not gh or gh != initial_gh:
-                await interaction.edit_original_response(content="❌ A selected user's GitHub mapping changed or was removed before confirmation.", embed=None, view=self)
-                return
-            fresh_github_assignees.append(gh)
+
+        def _resolve_fresh_assignees() -> list[str] | None:
+            resolved: list[str] = []
+            for d_id, initial_gh in zip(self.discord_ids, self.initial_github_assignees):
+                gh = resolve_discord_to_github(self.storage, d_id)
+                if not gh or gh != initial_gh:
+                    return None
+                resolved.append(gh)
+            return resolved
+
+        fresh_github_assignees = await asyncio.to_thread(_resolve_fresh_assignees)
+        if fresh_github_assignees is None:
+            await interaction.edit_original_response(
+                content=(
+                    "❌ A selected user's GitHub mapping changed or was removed "
+                    "before confirmation."
+                ),
+                embed=None,
+                view=self,
+            )
+            return
         
         success_list = []
         fail_list = []
@@ -432,7 +446,7 @@ class IdentityVerificationView(discord.ui.View):
         await self._lock_verification_ui(interaction)
 
         try:
-            github_user = self._pending_github_user(clicker_id)
+            github_user = await asyncio.to_thread(self._pending_github_user, clicker_id)
             ok, location = await asyncio.to_thread(
                 self.service.verify_claim, clicker_id, github_user
             )
@@ -996,7 +1010,11 @@ def run_bot(config_path: str) -> None:
         max_age_days = None
         if getattr(config, "identity", None) is not None:
             max_age_days = getattr(config.identity, "verified_max_age_days", None)
-        status = get_status(discord_user_id, max_age_days=max_age_days) if callable(get_status) else {}
+        status = (
+            await asyncio.to_thread(get_status, discord_user_id, max_age_days=max_age_days)
+            if callable(get_status)
+            else {}
+        )
 
         github_user = status.get("github_user")
         st = status.get("status") or "not_linked"
@@ -1169,32 +1187,44 @@ def run_bot(config_path: str) -> None:
                     ephemeral=True,
                 )
                 return
-            links = get_links(discord_user_id)
-            verified_row = next((r for r in links if int(r.get("verified") or 0) == 1), None)
-            if not verified_row:
+
+            def _load_self_summary_identity() -> tuple[str | None, str]:
+                links = get_links(discord_user_id)
+                verified_row = next((r for r in links if int(r.get("verified") or 0) == 1), None)
+                if not verified_row:
+                    return None, ""
+                gh_user = verified_row.get("github_user", "")
+                if not gh_user:
+                    return "", ""
+                warning = ""
+                for line in _identity_status_lines(
+                    storage,
+                    config,
+                    discord_user_id,
+                    viewing_self=True,
+                    stale_action="Use `/verify-link` to refresh it.",
+                ):
+                    if line.startswith("⚠️"):
+                        warning = f"\n\n{line}"
+                        break
+                return gh_user, warning
+
+            github_user, stale_warning = await asyncio.to_thread(_load_self_summary_identity)
+            if github_user is None:
                 await interaction.followup.send(
                     "Link your account with `/link` and `/verify-link` to see your summary.",
                     ephemeral=True,
                 )
                 return
-            github_user = verified_row.get("github_user", "")
             if not github_user:
                 await interaction.followup.send("Linked user unknown.", ephemeral=True)
                 return
-            for line in _identity_status_lines(
-                storage,
-                config,
-                discord_user_id,
-                viewing_self=True,
-                stale_action="Use `/verify-link` to refresh it.",
-            ):
-                if line.startswith("⚠️"):
-                    stale_warning = f"\n\n{line}"
-                    break
             rank_subject = "you're"
         else:
             assert contributor is not None
-            github_user = resolve_discord_to_github(storage, str(contributor.id))
+            github_user = await asyncio.to_thread(
+                resolve_discord_to_github, storage, str(contributor.id)
+            )
             if not github_user:
                 await interaction.followup.send(
                     (
@@ -1227,7 +1257,7 @@ def run_bot(config_path: str) -> None:
         if getattr(config, "identity", None) is not None:
             cooldown = getattr(config.identity, "unlink_cooldown_hours", 24)
         try:
-            service.unlink(discord_user_id, cooldown)
+            await asyncio.to_thread(service.unlink, discord_user_id, cooldown)
             await interaction.followup.send(
                 "Identity unlinked. You can use `/link` again to relink.",
                 ephemeral=True,
@@ -1248,7 +1278,7 @@ def run_bot(config_path: str) -> None:
         await interaction.response.defer(ephemeral=True)
 
         target = interaction.user if contributor is None else contributor
-        github_user = resolve_discord_to_github(storage, str(target.id))
+        github_user = await asyncio.to_thread(resolve_discord_to_github, storage, str(target.id))
         if not github_user:
             await interaction.followup.send(
                 (
@@ -1327,7 +1357,7 @@ def run_bot(config_path: str) -> None:
                 "contributor_id": str(target.id),
             },
         )
-        github_user = resolve_discord_to_github(storage, str(target.id))
+        github_user = await asyncio.to_thread(resolve_discord_to_github, storage, str(target.id))
         if not github_user:
             await interaction.followup.send(
                 (
@@ -1508,7 +1538,8 @@ def run_bot(config_path: str) -> None:
             return
 
         issues = filter_open_issues(raw_issues, limit=effective_limit)
-        messages = format_issue_list_messages(
+        messages = await asyncio.to_thread(
+            format_issue_list_messages,
             issues=issues,
             org=config.github.org,
             repo=resolved_repo,
@@ -1546,21 +1577,26 @@ def run_bot(config_path: str) -> None:
     async def who_is_cmd(interaction: discord.Interaction, github_username: str) -> None:
         await interaction.response.defer(ephemeral=True)
         github_username = github_username.strip().removeprefix("@").strip()
-        # Pass storage into the standalone resolve_github_to_discord helper function
-        discord_user_id = resolve_github_to_discord(storage, github_username)
-        if discord_user_id:
+        max_age_days = None
+        if getattr(config, "identity", None) is not None:
+            max_age_days = getattr(config.identity, "verified_max_age_days", None)
+
+        def _lookup_who_is() -> tuple[str | None, dict[str, Any]]:
+            # Pass storage into the standalone resolve_github_to_discord helper function
+            d_id = resolve_github_to_discord(storage, github_username)
+            if not d_id:
+                return None, {}
             get_status = getattr(storage, "get_identity_status", None)
-            max_age_days = None
-            if getattr(config, "identity", None) is not None:
-                max_age_days = getattr(config.identity, "verified_max_age_days", None)
-            
-            status_info = {}
+            info: dict[str, Any] = {}
             if callable(get_status):
                 try:
-                    status_info = get_status(discord_user_id, max_age_days=max_age_days) or {}
+                    info = get_status(d_id, max_age_days=max_age_days) or {}
                 except Exception:
-                    status_info = {}
-            
+                    info = {}
+            return d_id, info
+
+        discord_user_id, status_info = await asyncio.to_thread(_lookup_who_is)
+        if discord_user_id:
             is_stale = status_info.get("is_stale", True) if status_info else True
             status_badge = "✅ Verified" if not is_stale else "⚠️ Verification may be outdated"
             await interaction.followup.send(
@@ -1751,7 +1787,9 @@ def run_bot(config_path: str) -> None:
         author_github = pr.get("user", {}).get("login", "")
         discord_mention = None
         if author_github:
-            discord_id = resolve_github_to_discord(storage, author_github)
+            discord_id = await asyncio.to_thread(
+                resolve_github_to_discord, storage, author_github
+            )
             if discord_id:
                 discord_mention = f"<@{discord_id}>"
         
@@ -2304,15 +2342,22 @@ def run_bot(config_path: str) -> None:
                 seen_discord_ids.add(candidate_id)
                 assignees.append(candidate)
 
-        github_assignees = []
-        for assignee in assignees:
-            github_username = resolve_discord_to_github(storage, str(assignee.id))
-            if not github_username:
-                await interaction.followup.send(
-                    f"❌ User <@{assignee.id}> has not linked their GitHub account.", ephemeral=True
-                )
-                return
-            github_assignees.append(github_username)
+        def _resolve_assign_targets() -> tuple[list[str], int | None]:
+            resolved: list[str] = []
+            for assignee in assignees:
+                gh_name = resolve_discord_to_github(storage, str(assignee.id))
+                if not gh_name:
+                    return [], assignee.id
+                resolved.append(gh_name)
+            return resolved, None
+
+        github_assignees, unlinked_assignee_id = await asyncio.to_thread(_resolve_assign_targets)
+        if unlinked_assignee_id is not None:
+            await interaction.followup.send(
+                f"❌ User <@{unlinked_assignee_id}> has not linked their GitHub account.",
+                ephemeral=True,
+            )
+            return
 
         owner = getattr(config.github, "org", "")
         if not owner:
@@ -2416,7 +2461,9 @@ def run_bot(config_path: str) -> None:
             validate_issue_params,
         )
         
-        github_username = resolve_discord_to_github(storage, discord_user_id)
+        github_username = await asyncio.to_thread(
+            resolve_discord_to_github, storage, discord_user_id
+        )
         if not github_username:
             await interaction.followup.send(
                 "❌ You must link your GitHub account first. Use `/link` and `/verify-link`.",
@@ -2484,13 +2531,16 @@ def run_bot(config_path: str) -> None:
                 config.github.org, repo, issue_data.get("number", 0), title, github_username, discord_user_id
             )
             try:
-                append_audit({
-                    "actor_type": "discord_user",
-                    "actor_id": discord_user_id,
-                    "event_type": "issue_created",
-                    "context": ctx,
-                    "timestamp": datetime.now(UTC).isoformat(),
-                })
+                await asyncio.to_thread(
+                    append_audit,
+                    {
+                        "actor_type": "discord_user",
+                        "actor_id": discord_user_id,
+                        "event_type": "issue_created",
+                        "context": ctx,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    },
+                )
             except Exception as e:
                 logger.error("Failed to append audit event for issue creation", exc_info=e)
             
@@ -2510,7 +2560,9 @@ def run_bot(config_path: str) -> None:
             return []
             
         # Check identity
-        github_username = resolve_discord_to_github(storage, discord_user_id)
+        github_username = await asyncio.to_thread(
+            resolve_discord_to_github, storage, discord_user_id
+        )
         if not github_username:
             return []
             
