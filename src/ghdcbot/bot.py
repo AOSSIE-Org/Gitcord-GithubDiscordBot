@@ -918,7 +918,12 @@ def run_bot(config_path: str) -> None:
         if getattr(config, "identity", None) is not None:
             max_age_days = getattr(config.identity, "verified_max_age_days", None)
         try:
-            claim = service.create_claim(discord_user_id, github_username, max_age_days=max_age_days)
+            claim = await asyncio.to_thread(
+                service.create_claim,
+                discord_user_id,
+                github_username,
+                max_age_days=max_age_days,
+            )
         except ValueError as e:
             await interaction.followup.send(
                 f"Cannot create link: {e}",
@@ -930,7 +935,7 @@ def run_bot(config_path: str) -> None:
             service=service,
             storage=storage,
             discord_user_id=discord_user_id,
-            github_user=github_username,
+            github_user=claim.github_user,
             profile_settings_url=profile_settings_url,
         )
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
@@ -1251,15 +1256,19 @@ def run_bot(config_path: str) -> None:
         description="List a contributor's currently open PRs in configured repos (read-only)",
         guild=discord.Object(id=guild_id),
     )
-    @app_commands.describe(contributor="Discord member whose open PRs to list")
-    async def open_prs_cmd(interaction: discord.Interaction, contributor: discord.Member) -> None:
+    @app_commands.describe(contributor="Discord member whose open PRs to list (omit for yourself)")
+    async def open_prs_cmd(
+        interaction: discord.Interaction,
+        contributor: discord.Member | None = None,
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
 
-        github_user = resolve_discord_to_github(storage, str(contributor.id))
+        target = interaction.user if contributor is None else contributor
+        github_user = resolve_discord_to_github(storage, str(target.id))
         if not github_user:
             await interaction.followup.send(
                 (
-                    f"❌ {contributor.mention} has not verified their GitHub identity. "
+                    f"❌ {target.mention} has not verified their GitHub identity. "
                     "Use `/link` and `/verify-link` first."
                 ),
                 ephemeral=True,
@@ -1278,7 +1287,7 @@ def run_bot(config_path: str) -> None:
         except Exception:
             logger.exception(
                 "Failed to list open pull requests",
-                extra={"github_user": github_user, "discord_user_id": str(contributor.id)},
+                extra={"github_user": github_user, "discord_user_id": str(target.id)},
             )
             await interaction.followup.send(
                 "❌ Error fetching open PRs. Please try again later.",
@@ -1288,7 +1297,7 @@ def run_bot(config_path: str) -> None:
 
         prs = list_open_prs_for_author(open_prs, github_user)
         messages = format_open_prs_messages(
-            contributor_mention=contributor.mention,
+            contributor_mention=target.mention,
             github_user=github_user,
             prs=prs,
             org=config.github.org,
@@ -1306,7 +1315,7 @@ def run_bot(config_path: str) -> None:
         guild=discord.Object(id=guild_id),
     )
     @app_commands.describe(
-        contributor="Discord member whose PRs to list",
+        contributor="Discord member whose PRs to list (omit for yourself)",
         repo="Repository name (optional; omit for all configured repos)",
         count="How many recent PRs to show (optional, default 10, max 100)",
         skip="How many recent PRs to skip first (M, optional)",
@@ -1314,13 +1323,14 @@ def run_bot(config_path: str) -> None:
     @app_commands.checks.cooldown(1, 30.0)
     async def pr_list_cmd(
         interaction: discord.Interaction,
-        contributor: discord.Member,
+        contributor: discord.Member | None = None,
         repo: str | None = None,
         count: app_commands.Range[int, 1, 100] | None = None,
         skip: app_commands.Range[int, 0, 500] = 0,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
 
+        target = interaction.user if contributor is None else contributor
         n, m = clamp_pr_list_args(count=count, skip=int(skip))
         repo_name = (repo or "").strip() or None
         logger.info(
@@ -1330,14 +1340,14 @@ def run_bot(config_path: str) -> None:
                 "effective_count": n,
                 "skip": m,
                 "repo": repo_name,
-                "contributor_id": str(contributor.id),
+                "contributor_id": str(target.id),
             },
         )
-        github_user = resolve_discord_to_github(storage, str(contributor.id))
+        github_user = resolve_discord_to_github(storage, str(target.id))
         if not github_user:
             await interaction.followup.send(
                 (
-                    f"❌ {contributor.mention} has not verified their GitHub identity. "
+                    f"❌ {target.mention} has not verified their GitHub identity. "
                     "Use `/link` and `/verify-link` first."
                 ),
                 ephemeral=True,
@@ -1371,7 +1381,7 @@ def run_bot(config_path: str) -> None:
             except Exception:
                 logger.exception(
                     "Failed to list pull requests for /pr",
-                    extra={"github_user": github_user, "discord_user_id": str(contributor.id)},
+                    extra={"github_user": github_user, "discord_user_id": str(target.id)},
                 )
                 await interaction.followup.send(
                     "❌ Error fetching PRs. Please try again later.",
@@ -1383,7 +1393,7 @@ def run_bot(config_path: str) -> None:
                 "Failed to list pull requests for /pr",
                 extra={
                     "github_user": github_user,
-                    "discord_user_id": str(contributor.id),
+                    "discord_user_id": str(target.id),
                     "repo": repo_name,
                 },
             )
@@ -1396,7 +1406,7 @@ def run_bot(config_path: str) -> None:
         scoped = filter_prs_by_repo(all_prs, repo_name)
         selected = select_recent_prs(scoped, count=n, skip=m)
         messages = format_pr_list_messages(
-            contributor_mention=contributor.mention,
+            contributor_mention=target.mention,
             github_user=github_user,
             prs=selected,
             org=config.github.org,
@@ -2300,7 +2310,16 @@ def run_bot(config_path: str) -> None:
 
         await interaction.response.defer(ephemeral=True)
         
-        assignees = [a for a in (assignee_1, assignee_2, assignee_3) if a is not None]
+        assignees = []
+        seen_discord_ids: set[str] = set()
+        for candidate in (assignee_1, assignee_2, assignee_3):
+            if candidate is None:
+                continue
+            candidate_id = str(candidate.id)
+            if candidate_id not in seen_discord_ids:
+                seen_discord_ids.add(candidate_id)
+                assignees.append(candidate)
+
         github_assignees = []
         for assignee in assignees:
             github_username = resolve_discord_to_github(storage, str(assignee.id))
@@ -2408,9 +2427,9 @@ def run_bot(config_path: str) -> None:
         
         # 1. Verify user
         from ghdcbot.engine.issue_creation import (
-            validate_issue_params,
             build_issue_created_embed,
             format_issue_creation_audit_context,
+            validate_issue_params,
         )
         
         github_username = resolve_discord_to_github(storage, discord_user_id)
@@ -2480,9 +2499,14 @@ def run_bot(config_path: str) -> None:
             ctx = format_issue_creation_audit_context(
                 config.github.org, repo, issue_data.get("number", 0), title, github_username, discord_user_id
             )
-            ctx["timestamp"] = datetime.now(UTC).isoformat()
             try:
-                append_audit(ctx)
+                append_audit({
+                    "actor_type": "discord_user",
+                    "actor_id": discord_user_id,
+                    "event_type": "issue_created",
+                    "context": ctx,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                })
             except Exception as e:
                 logger.error("Failed to append audit event for issue creation", exc_info=e)
             

@@ -148,7 +148,6 @@ def _resolve_remote_settings(bootstrap: dict[str, Any]) -> RemoteConfigSettings 
     except ValidationError as exc:
         raise ConfigError(f"Invalid remote_config: {exc}") from exc
 
-
 def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
     settings = _resolve_remote_settings(bootstrap)
     if settings is None or not settings.enabled:
@@ -164,8 +163,12 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
     if isinstance(github, dict) and github.get("api_base"):
         api_base = str(github["api_base"]).rstrip("/")
 
-    pat = (os.getenv("GITHUB_TOKEN") or "").strip()
-
+    configured_token = (
+        str(github.get("token") or "").strip()
+        if isinstance(github, dict)
+        else ""
+    )
+    pat = configured_token or (os.getenv("GITHUB_TOKEN") or "").strip()
     try:
         fetched = fetch_remote_config_yaml(
             owner=settings.owner.strip(),
@@ -175,6 +178,7 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
             api_base=api_base,
             pat=pat,
         )
+
         if data_dir:
             _write_remote_cache(
                 data_dir,
@@ -182,21 +186,30 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
                 source=fetched.source,
                 sha=fetched.sha,
             )
+
         logger.info(
             "Loaded remote config from %s%s",
             fetched.source,
             f" sha={fetched.sha}" if fetched.sha else "",
         )
-        return apply_bootstrap_overlays(fetched.data, bootstrap)
-    except ConfigError as fetch_exc:
+
+        remote_data = fetched.data
+
+    except (ConfigError, RuntimeError) as fetch_exc:
         if not data_dir:
-            raise
+            raise ConfigError(
+                f"Unable to fetch remote config: {fetch_exc}"
+            ) from fetch_exc
+
         cached = _read_remote_cache(data_dir)
+
         if cached is None:
             raise ConfigError(
                 f"{fetch_exc} No local remote_config_cache.yaml under {data_dir}."
             ) from fetch_exc
+
         remote_data, source, sha = cached
+
         logger.warning(
             "Remote config fetch failed; using cached config",
             extra={
@@ -206,21 +219,21 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
                 "data_dir": data_dir,
             },
         )
-        return apply_bootstrap_overlays(remote_data, bootstrap)
 
-
+    remote_expanded = _expand_env_vars(remote_data)
+    return apply_bootstrap_overlays(remote_expanded, bootstrap)
 def load_config(path: str) -> BotConfig:
     load_dotenv()
     config_path = Path(path)
     if not config_path.exists() or not config_path.is_file():
         raise ConfigError(f"Config file does not exist: {path}")
 
-    bootstrap = _load_yaml_mapping(config_path)
+    bootstrap_raw = _load_yaml_mapping(config_path)
+    bootstrap = _expand_env_vars(bootstrap_raw)
     raw = _merge_remote_into_bootstrap(bootstrap)
 
     try:
-        expanded = _expand_env_vars(raw)
-        config = BotConfig.model_validate(expanded)
+        config = BotConfig.model_validate(raw)
         global _ACTIVE_CONFIG
         _ACTIVE_CONFIG = config
         return config
