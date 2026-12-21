@@ -72,6 +72,70 @@ def test_parse_pr_url_invalid() -> None:
     assert parse_pr_url("") is None
 
 
+def test_parse_pr_url_rejects_lookalike_and_unsafe_hosts() -> None:
+    assert parse_pr_url("https://notgithub.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://evil.com/github.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://github.com.evil.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://user@github.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://github.com:8443/owner/repo/pull/1") is None
+    assert parse_pr_url("ftp://github.com/owner/repo/pull/1") is None
+
+
+def test_parse_pr_url_rejects_malformed_paths() -> None:
+    assert parse_pr_url("https://github.com/owner/repo/pull/12abc") is None
+    assert parse_pr_url("https://github.com/owner/repo/pull/0") is None
+    assert parse_pr_url("https://github.com/../repo/pull/1") is None
+    assert parse_pr_url("https://github.com/owner/repo/pulls/1") is None
+
+
+def test_parse_pr_url_accepts_www_and_pr_subpages() -> None:
+    assert parse_pr_url("https://www.github.com/owner/repo/pull/5") == ("owner", "repo", 5)
+    assert parse_pr_url("https://github.com/owner/repo/pull/5/files") == ("owner", "repo", 5)
+    assert parse_pr_url("https://github.com/owner/repo/pull/5#issuecomment-1") == (
+        "owner",
+        "repo",
+        5,
+    )
+
+
+def test_parse_pr_url_finds_url_in_free_text() -> None:
+    pr = ("owner", "repo", 42)
+    url = "https://github.com/owner/repo/pull/42"
+    assert parse_pr_url(f"please review {url} thanks") == pr
+    assert parse_pr_url(f"see <{url}>") == pr
+    assert parse_pr_url(f"({url}).") == pr
+    assert parse_pr_url(f"**{url}**") == pr
+    assert parse_pr_url(f"[my PR]({url})") == pr
+    assert parse_pr_url(f"PR:{url}") == pr
+    assert parse_pr_url(f"||{url}||") == pr
+    assert parse_pr_url("https://notgithub.com/a/b/pull/1 https://github.com/a/b/pull/2") == (
+        "a",
+        "b",
+        2,
+    )
+    assert parse_pr_url("just chatting, no links here") is None
+
+
+def test_parse_pr_url_handles_markdown_underscores_and_identifier_edges() -> None:
+    pr = ("a", "b", 42)
+    url = "https://github.com/a/b/pull/42"
+    assert parse_pr_url(f"_{url}_") == pr
+    assert parse_pr_url(f"__{url}__") == pr
+    assert parse_pr_url(f"see __{url}__ please") == pr
+    assert parse_pr_url(f"`{url}`") == pr
+    assert parse_pr_url(f"{url}.") == pr
+    assert parse_pr_url(f"{url}, thanks") == pr
+    # Not a clean PR number.
+    assert parse_pr_url("https://github.com/a/b/pull/12-abc") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12.5") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12_abc") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12abc") is None
+    # Match must not start inside another hostname.
+    assert parse_pr_url("https://\u2603github.com/a/b/pull/1") is None
+    assert parse_pr_url("a_github.com/a/b/pull/1") is None
+    assert parse_pr_url("xhttps://github.com/a/b/pull/1") is None
+
+
 def test_format_relative_time() -> None:
     """Test relative time formatting."""
     now = datetime.now(timezone.utc)
