@@ -6,9 +6,12 @@ Metrics are informational only; they do not drive role or assignment logic.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
+
+from ghdcbot.core.models import ContributionEvent
 
 if TYPE_CHECKING:
     from ghdcbot.core.interfaces import Storage
@@ -42,30 +45,25 @@ class UserMetrics:
     period_end: datetime
     total_score: int = 0  # deprecated; kept for backward-compatible snapshots
 
-
-def get_contribution_metrics(
-    storage: Storage,
+def aggregate_contribution_metrics(
+    events: Iterable[ContributionEvent],
     period_start: datetime,
     period_end: datetime,
-    weights: dict[str, int] | None = None,
 ) -> list[UserMetrics]:
-    """Compute read-only activity metrics per user for the given window."""
-    _ = weights  # deprecated; scoring removed
-    since = period_start
-    events = storage.list_contributions(since)
-    # Filter to window (list_contributions returns all since `since`)
+    """Aggregate contribution metrics from an existing event snapshot."""
     in_window = [
-        e
-        for e in events
-        if period_start <= e.created_at <= period_end
+        event
+        for event in events
+        if period_start <= event.created_at <= period_end
     ]
-    # Aggregate per user; logins are case-insensitive, so casing variants share a bucket
+
     buckets: dict[str, dict[str, int | float]] = {}
     display_names: dict[str, str] = {}
-    for e in in_window:
-        key = e.github_user.strip().lower()
-        display_names.setdefault(key, e.github_user)
-        b = buckets.setdefault(
+
+    for event in in_window:
+        key = event.github_user.strip().lower()
+        display_names.setdefault(key, event.github_user)
+        bucket = buckets.setdefault(
             key,
             {
                 "prs_opened": 0,
@@ -76,21 +74,22 @@ def get_contribution_metrics(
                 "total_score": 0,
             },
         )
-        if e.event_type == "pr_opened":
-            b["prs_opened"] += 1
-        elif e.event_type == "pr_merged":
-            b["prs_merged"] += 1
-        elif e.event_type == "pr_reviewed":
-            b["reviews_submitted"] += 1
-        elif e.event_type == "issue_opened":
-            b["issues_opened"] += 1
-        elif e.event_type == "comment":
-            b["comments"] += 1
+
+        if event.event_type == "pr_opened":
+            bucket["prs_opened"] += 1
+        elif event.event_type == "pr_merged":
+            bucket["prs_merged"] += 1
+        elif event.event_type == "pr_reviewed":
+            bucket["reviews_submitted"] += 1
+        elif event.event_type == "issue_opened":
+            bucket["issues_opened"] += 1
+        elif event.event_type == "comment":
+            bucket["comments"] += 1
 
     result = []
-    for key, b in sorted(buckets.items(), key=lambda x: x[0]):
-        issues = int(b["issues_opened"])
-        comments = int(b["comments"])
+    for key, bucket in sorted(buckets.items(), key=lambda item: item[0]):
+        issues = int(bucket["issues_opened"])
+        comments = int(bucket["comments"])
         issue_engagement = (
             issues * ISSUE_ENGAGEMENT_ISSUE_WEIGHT
             + comments * ISSUE_ENGAGEMENT_COMMENT_WEIGHT
@@ -98,19 +97,30 @@ def get_contribution_metrics(
         result.append(
             UserMetrics(
                 github_user=display_names[key],
-                prs_opened=int(b["prs_opened"]),
-                prs_merged=int(b["prs_merged"]),
-                reviews_submitted=int(b["reviews_submitted"]),
+                prs_opened=int(bucket["prs_opened"]),
+                prs_merged=int(bucket["prs_merged"]),
+                reviews_submitted=int(bucket["reviews_submitted"]),
                 issues_opened=issues,
-                comments=int(b["comments"]),
+                comments=comments,
                 issue_engagement=issue_engagement,
-                total_score=int(b["total_score"]),
+                total_score=int(bucket["total_score"]),
                 period_start=period_start,
                 period_end=period_end,
             )
         )
+
     return result
 
+def get_contribution_metrics(
+    storage: Storage,
+    period_start: datetime,
+    period_end: datetime,
+    weights: dict[str, int] | None = None,
+) -> list[UserMetrics]:
+    """Compute read-only activity metrics per user for the given window."""
+    _ = weights  # deprecated; scoring removed
+    events = storage.list_contributions(period_start)
+    return aggregate_contribution_metrics(events, period_start, period_end)
 
 def rank_by_activity(metrics: list[UserMetrics]) -> list[UserMetrics]:
     """Return metrics sorted by activity (merged PRs, reviews, engagement, comments, issues)."""
