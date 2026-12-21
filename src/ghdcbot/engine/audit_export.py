@@ -105,7 +105,7 @@ def format_audit_markdown(events: list[dict]) -> str:
     # Sort event types, then sort events within each group by timestamp
     lines = ["# Audit Events\n"]
     for event_type in sorted(by_type.keys()):
-        group_events = sorted(by_type[event_type], key=lambda x: x.get("timestamp", ""))
+        group_events = sorted(by_type[event_type], key=_markdown_time_key)
         lines.append(f"## {event_type}\n")
         lines.append("| Timestamp | Actor | GitHub User | Details |")
         lines.append("|-----------|-------|-------------|---------|")
@@ -124,6 +124,18 @@ def format_audit_markdown(events: list[dict]) -> str:
             lines.append(f"| {ts} | {actor} | {github_user} | {details} |")
         lines.append("")
     return "\n".join(lines)
+
+
+def _markdown_time_key(event: dict) -> tuple[bool, datetime | None]:
+    """Sort by instant, keeping undated or unparseable rows in the report."""
+    timestamp = event.get("timestamp")
+    if isinstance(timestamp, str) and timestamp:
+        try:
+            return False, _parse_timestamp(timestamp)
+        except (ValueError, OverflowError):
+            # Older records can contain free-form timestamps.
+            pass
+    return True, None
 
 
 def _normalize_context(event: dict) -> dict:
