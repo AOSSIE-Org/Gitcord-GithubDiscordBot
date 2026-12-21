@@ -1015,5 +1015,39 @@ def test_leading_at_and_whitespace_are_stripped(tmp_path: Path) -> None:
     claim = svc.create_claim("d1", "  @octocat ")
     assert claim.github_user == "octocat"
     assert storage.get_identity_link("d1", "octocat") is not None
+    assert storage.get_identity_link("d1", "@octocat") is not None
     assert svc.verify_claim("d1", "@octocat") == (True, "bio")
     assert github.calls == ["octocat"]
+
+
+def test_identity_verification_view_verifies_leading_at_claim(tmp_path: Path) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from ghdcbot.bot import IdentityVerificationView
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_RecordingGitHubIdentity())
+    claim = svc.create_claim("12345", "@octocat")
+    assert claim.github_user == "octocat"
+
+    view = IdentityVerificationView(
+        service=svc,
+        storage=storage,
+        discord_user_id="12345",
+        github_user=claim.github_user,
+        profile_settings_url="https://github.com/settings/profile",
+    )
+
+    interaction = MagicMock()
+    interaction.user.id = 12345
+    interaction.response.defer = AsyncMock()
+    interaction.response.is_done.return_value = True
+    interaction.edit_original_response = AsyncMock()
+
+    asyncio.run(view.verify_identity(interaction))
+
+    assert storage.get_identity_status("12345")["status"] == "verified"
+    last_content = interaction.edit_original_response.call_args_list[-1].kwargs["content"]
+    assert "Successfully verified" in last_content
