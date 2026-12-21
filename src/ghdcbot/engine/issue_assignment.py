@@ -4,33 +4,69 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
+
+_ALLOWED_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
+_GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def parse_issue_url(url: str) -> tuple[str, str, int] | None:
     """Parse GitHub issue URL into (owner, repo, issue_number).
-    
+
     Supports formats:
     - https://github.com/owner/repo/issues/123
     - https://github.com/owner/repo/issues/123/
     - github.com/owner/repo/issues/123
-    
-    Returns None if URL is invalid.
+
+    Returns None if URL is invalid or points to a non-GitHub host.
     """
-    # Match GitHub issue URLs
-    pattern = r"(?:https?://)?(?:www\.)?github\.com/([^/]+)/([^/]+)/issues/(\d+)"
-    match = re.search(pattern, url)
-    if not match:
+    if not isinstance(url, str):
         return None
-    owner, repo, issue_num_str = match.groups()
+    raw = url.strip()
+    if not raw:
+        return None
+
+    candidate = raw if "://" in raw else f"https://{raw}"
     try:
-        issue_number = int(issue_num_str)
-        return (owner, repo, issue_number)
+        parsed = urlsplit(candidate)
+        port = parsed.port
     except ValueError:
         return None
+
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None or port is not None:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_GITHUB_HOSTS:
+        return None
+
+    trimmed_path = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+    if trimmed_path.endswith("/"):
+        trimmed_path = trimmed_path[:-1]
+    parts = trimmed_path.split("/")
+    if len(parts) != 4 or parts[2] != "issues":
+        return None
+
+    owner, repo, _, issue_num_str = parts
+    if owner in {".", ".."} or repo in {".", ".."}:
+        return None
+    if not _GITHUB_SEGMENT_RE.fullmatch(owner) or not _GITHUB_SEGMENT_RE.fullmatch(repo):
+        return None
+    if not issue_num_str.isascii() or not issue_num_str.isdigit():
+        return None
+
+    try:
+        issue_number = int(issue_num_str)
+    except ValueError:
+        return None
+    if issue_number <= 0:
+        return None
+    return (owner, repo, issue_number)
 
 
 def fetch_issue_context(
