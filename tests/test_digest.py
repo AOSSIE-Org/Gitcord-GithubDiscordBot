@@ -154,6 +154,44 @@ def test_build_digest_report_quiet_week_and_bot_filter(tmp_path) -> None:
     assert "Needs attention" in embed["description"]
     assert "open PRs Gitcord is tracking" in embed["description"]
 
+def test_build_digest_report_reads_contributions_once(tmp_path, monkeypatch) -> None:
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+
+    end = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+    start = end - timedelta(days=7)
+    mid = end - timedelta(days=1)
+
+    storage.record_contributions(
+        [
+            _ev("alice", "pr_merged", "RepoA", mid, pr_number=1),
+            _ev("alice", "issue_opened", "RepoA", mid, issue_number=2),
+        ]
+    )
+
+    original_list_contributions = storage.list_contributions
+    read_count = 0
+
+    def counted_list_contributions(since):
+        nonlocal read_count
+        read_count += 1
+        return original_list_contributions(since)
+
+    monkeypatch.setattr(storage, "list_contributions", counted_list_contributions)
+
+    report = build_digest_report(
+        storage,
+        org="AOSSIE-Org",
+        period_start=start,
+        period_end=end,
+        top_n=5,
+    )
+
+    assert read_count == 1
+    assert report.pulse.prs_merged == 1
+    assert [(item.github_user, item.prs_merged) for item in report.top_contributors] == [
+        ("alice", 1),
+    ]
 
 def test_quiet_week_message(tmp_path) -> None:
     storage = SqliteStorage(tmp_path / "state.db")
