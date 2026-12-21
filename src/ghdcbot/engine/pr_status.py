@@ -13,12 +13,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
+from ghdcbot.engine.notifications import _sanitize_discord_title
 from ghdcbot.engine.pr_context import current_review_states
 
 logger = logging.getLogger(__name__)
 
 # Backward compatibility alias for _cfg_get
 _cfg_get = cfg_get
+sanitize_discord_title = _sanitize_discord_title
 
 # Default CodeRabbit bot logins (matches notifications.py pattern).
 _DEFAULT_CODERABBIT_BOT_LOGINS = ["coderabbitai", "coderabbitai[bot]"]
@@ -445,12 +447,14 @@ def fetch_all_open_pr_health(
     github_adapter: Any,
     org: str,
     coderabbit_bot_logins: list[str] | None = None,
-    max_prs: int = PR_STATUS_MAX_PRS,
+    max_prs: int | None = PR_STATUS_MAX_PRS,
     skip: int = 0,
     repo: str | None = None,
 ) -> tuple[list[PRHealthStatus], int]:
-    """Fetch health for all open PRs in the configured org.
+    """Fetch health for open PRs in the configured org.
 
+    When ``max_prs`` is ``None``, fetches all open PRs from ``skip`` onward so
+    callers can filter and paginate across the complete org/repo set.
     Returns (health_list, total_open_count).
     """
     all_open_prs = list(github_adapter.list_open_pull_requests())
@@ -462,8 +466,11 @@ def fetch_all_open_pr_health(
         ]
     total = len(all_open_prs)
 
-    # Apply pagination
-    page_prs = all_open_prs[skip : skip + max_prs]
+    # Apply pagination (or take all from skip onward when max_prs is None)
+    if max_prs is None:
+        page_prs = all_open_prs[skip:] if skip > 0 else all_open_prs
+    else:
+        page_prs = all_open_prs[skip : skip + max_prs]
 
     def _fetch_one(pr: dict) -> PRHealthStatus | None:
         r = pr.get("repo")
@@ -503,6 +510,7 @@ _HEALTH_EMOJI = {
     "blocked": "🔴",
     "draft": "⬜",
 }
+HEALTH_EMOJI = _HEALTH_EMOJI
 
 _CI_EMOJI = {
     "passing": "✅",
@@ -510,6 +518,7 @@ _CI_EMOJI = {
     "pending": "⏳",
     "unknown": "❓",
 }
+CI_EMOJI = _CI_EMOJI
 
 _CI_LABEL = {
     "passing": "Passing",
@@ -517,6 +526,7 @@ _CI_LABEL = {
     "pending": "In Progress",
     "unknown": "Unknown",
 }
+CI_LABEL = _CI_LABEL
 
 _REVIEW_EMOJI = {
     "approved": "✅",
@@ -524,6 +534,7 @@ _REVIEW_EMOJI = {
     "review_comment": "💬",
     "awaiting_review": "⏳",
 }
+REVIEW_EMOJI = _REVIEW_EMOJI
 
 _REVIEW_LABEL = {
     "approved": "Approved",
@@ -531,6 +542,7 @@ _REVIEW_LABEL = {
     "review_comment": "Comment Review",
     "awaiting_review": "Awaiting Review",
 }
+REVIEW_LABEL = _REVIEW_LABEL
 
 _HEALTH_LABEL = {
     "safe_to_merge": "🟢 Safe to Merge",
@@ -540,6 +552,7 @@ _HEALTH_LABEL = {
     "merged": "🟣 Merged",
     "closed": "🔴 Closed",
 }
+HEALTH_LABEL = _HEALTH_LABEL
 
 # Sort priority: blocked first (maintainer needs to know what's stuck), then
 # needs_attention, then safe_to_merge, then drafts last.
@@ -549,6 +562,26 @@ _HEALTH_SORT_ORDER = {
     "safe_to_merge": 2,
     "draft": 3,
 }
+HEALTH_SORT_ORDER = _HEALTH_SORT_ORDER
+
+
+def sort_and_count_pr_statuses(
+    statuses: list[PRHealthStatus],
+    filter_health: str | None = None,
+) -> tuple[list[PRHealthStatus], dict[str, int], list[PRHealthStatus]]:
+    """Sort statuses by triage priority, count health buckets, and apply optional health filter."""
+    sorted_statuses = sorted(
+        statuses,
+        key=lambda s: (_HEALTH_SORT_ORDER.get(s.health_indicator, 99), s.repo, s.number),
+    )
+    counts = {"safe_to_merge": 0, "needs_attention": 0, "blocked": 0, "draft": 0}
+    for s in sorted_statuses:
+        counts[s.health_indicator] = counts.get(s.health_indicator, 0) + 1
+    if filter_health:
+        filtered = [s for s in sorted_statuses if s.health_indicator == filter_health]
+    else:
+        filtered = sorted_statuses
+    return sorted_statuses, counts, filtered
 
 
 def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
@@ -556,7 +589,8 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
     lines: list[str] = []
 
     # Header
-    lines.append(f"**{status.repo}#{status.number}** — {_truncate(status.title, 80)}")
+    safe_title = _truncate(_sanitize_discord_title(status.title), 80)
+    lines.append(f"**{status.repo}#{status.number}** — {safe_title}")
     lines.append(f"👤 **Author:** {status.author}")
     lines.append("")
 
@@ -618,36 +652,83 @@ def format_all_pr_status(
     org: str,
     skip: int = 0,
     total: int = 0,
+    filter_health: str | None = None,
+    *,
+    all_counts: dict[str, int] | None = None,
+    total_all: int | None = None,
+    omitted_on_page: int = 0,
+    partial_loaded: int | None = None,
+    load_failed: bool = False,
 ) -> list[str]:
     """Format a triage-priority sorted summary for multiple PRs.
 
     Returns a list of message strings, each ≤2000 chars (Discord limit).
     """
     if not statuses:
-        if total == 0:
+        if filter_health:
+            filter_label = _HEALTH_LABEL.get(filter_health, filter_health)
+            overall_total = total_all if total_all is not None else total
+            return [
+                (
+                    f"📋 **PR Status Dashboard** *(Filtered: {filter_label})*\n\n"
+                    f"Showing 0 matching ({overall_total} total open)\n\n"
+                    f"*No PRs currently matching filter '{filter_label}'.*"
+                )
+            ]
+        overall_total = total_all if total_all is not None else total
+        if overall_total == 0:
             return ["📋 **PR Status Dashboard**\n\nNo open PRs found in configured repos."]
+        if total == 0 and total_all is not None and total_all > 0:
+            return [
+                (
+                    f"📋 **PR Status Dashboard**\n\n"
+                    f"Found {total_all} open PR{'s' if total_all != 1 else ''}, "
+                    "but PR health could not be loaded. "
+                    "Use **Refresh** or **Show All Open PRs** to retry."
+                )
+            ]
         return [
-            f"📋 **PR Status Dashboard**\n\n"
-            f"No PRs in range (skip={skip}, total={total}). "
-            f"Use **Show All Open PRs** to restart from the beginning."
+            (
+                f"📋 **PR Status Dashboard**\n\n"
+                f"No PRs in range (skip={skip}, total={total}). "
+                f"Use **Show All Open PRs** to restart from the beginning."
+            )
         ]
 
-    # Sort by triage priority
-    sorted_statuses = sorted(
-        statuses,
-        key=lambda s: (_HEALTH_SORT_ORDER.get(s.health_indicator, 99), s.repo, s.number),
+    _, page_counts, filtered_statuses = sort_and_count_pr_statuses(
+        statuses, filter_health=filter_health
     )
-
-    # Count by health
-    counts = {"safe_to_merge": 0, "needs_attention": 0, "blocked": 0, "draft": 0}
-    for s in sorted_statuses:
-        counts[s.health_indicator] = counts.get(s.health_indicator, 0) + 1
+    counts = all_counts if all_counts is not None else page_counts
+    overall_total = total_all if total_all is not None else total
 
     # Build header
+    header_title = "📋 **PR Status Dashboard**"
+    if filter_health:
+        filter_label = _HEALTH_LABEL.get(filter_health, filter_health)
+        header_title += f" *(Filtered: {filter_label})*"
+
+    if all_counts is not None and filter_health and filtered_statuses:
+        if total > len(filtered_statuses) or skip > 0:
+            showing_line = (
+                f"Showing {skip + 1}–{skip + len(filtered_statuses)} of {total} matching "
+                f"({overall_total} total open)"
+            )
+        else:
+            showing_line = f"Showing {len(filtered_statuses)} matching ({overall_total} total open)"
+    elif all_counts is not None and (total > len(filtered_statuses) or skip > 0) and filtered_statuses:
+        showing_line = (
+            f"Showing {skip + 1}–{skip + len(filtered_statuses)} of {total} "
+            f"open PR{'s' if total != 1 else ''}"
+        )
+    else:
+        showing_line = (
+            f"Showing {len(filtered_statuses)} of {total} open PR{'s' if total != 1 else ''}"
+        )
+
     header_lines = [
-        "📋 **PR Status Dashboard**",
+        header_title,
         "",
-        f"Showing {len(statuses)} of {total} open PR{'s' if total != 1 else ''}",
+        showing_line,
     ]
     summary_parts = []
     if counts["blocked"] > 0:
@@ -660,54 +741,74 @@ def format_all_pr_status(
         summary_parts.append(f"⬜ {counts['draft']} draft")
     if summary_parts:
         header_lines.append(" · ".join(summary_parts))
+    if partial_loaded is not None and overall_total > partial_loaded:
+        if load_failed:
+            header_lines.append(
+                f"⚠️ Loaded {partial_loaded} of {overall_total} open PRs — "
+                "failed to load remaining PRs; counts and filters are partial. "
+                "Use **Refresh** to retry."
+            )
+        else:
+            header_lines.append(
+                f"⏳ Loaded {partial_loaded} of {overall_total} open PRs — "
+                "counts and filters are partial until loading completes."
+            )
     header_lines.append("")
 
     header = "\n".join(header_lines)
 
-    # Build PR lines
-    pr_lines: list[str] = []
-    for s in sorted_statuses:
-        health_emoji = _HEALTH_EMOJI.get(s.health_indicator, "❓")
-        detail_parts = []
+    if not filtered_statuses:
+        filter_label = _HEALTH_LABEL.get(filter_health, filter_health) if filter_health else ""
+        pr_lines = [f"*No PRs currently matching filter '{filter_label}'.*"]
+    else:
+        pr_lines = []
+        for s in filtered_statuses:
+            health_emoji = _HEALTH_EMOJI.get(s.health_indicator, "❓")
+            detail_parts = []
 
-        # CI
-        ci_emoji = _CI_EMOJI.get(s.ci_status, "❓")
-        detail_parts.append(f"CI {ci_emoji}")
+            ci_emoji = _CI_EMOJI.get(s.ci_status, "❓")
+            detail_parts.append(f"CI {ci_emoji}")
 
-        # Reviews
-        if s.review_state == "approved":
-            detail_parts.append("Reviews ✅")
-        elif s.review_state == "changes_requested":
-            detail_parts.append("Reviews: changes requested")
-        elif s.review_state == "awaiting_review":
-            detail_parts.append("Reviews: awaiting")
-        else:
-            detail_parts.append("Reviews: comment")
+            if s.review_state == "approved":
+                detail_parts.append("Reviews ✅")
+            elif s.review_state == "changes_requested":
+                detail_parts.append("Reviews: changes requested")
+            elif s.review_state == "awaiting_review":
+                detail_parts.append("Reviews: awaiting")
+            else:
+                detail_parts.append("Reviews: comment")
 
-        # Mergeable
-        if s.mergeable is False:
-            detail_parts.append("Conflicts ⚠️")
-        elif s.mergeable is True:
-            detail_parts.append("Mergeable ✅")
+            if s.mergeable is False:
+                detail_parts.append("Conflicts ⚠️")
+            elif s.mergeable is True:
+                detail_parts.append("Mergeable ✅")
 
-        # CodeRabbit
-        if s.has_coderabbit_comments:
-            detail_parts.append(f"CodeRabbit: {s.coderabbit_comment_count} pending")
+            if s.has_coderabbit_comments:
+                detail_parts.append(f"CodeRabbit: {s.coderabbit_comment_count} pending")
 
-        # Draft
-        if s.is_draft:
-            detail_parts.append("Draft")
+            if s.is_draft:
+                detail_parts.append("Draft")
 
-        detail = " · ".join(detail_parts)
-        title = _truncate(s.title, 50)
-        pr_lines.append(
-            f"{health_emoji} **{s.repo}#{s.number}** — \"{title}\" ({detail})"
-        )
+            detail = " · ".join(detail_parts)
+            title = _truncate(_sanitize_discord_title(s.title), 70)
+            url_part = f"<{s.html_url}>" if s.html_url else ""
+            repo_pr = f"{s.repo}#{s.number}"
+            link_md = f"[{repo_pr}]({url_part})" if url_part else repo_pr
+            pr_lines.append(
+                f"{health_emoji} **{link_md}** — {title}\n"
+                f"> {detail}"
+            )
 
     # Pagination footer
     footer_lines: list[str] = []
     shown_end = skip + len(statuses)
-    if shown_end < total:
+    if omitted_on_page > 0:
+        footer_lines.append("")
+        footer_lines.append(
+            f"*…{omitted_on_page} more PR(s) on this page not shown. "
+            "Use **More ▶** below to view them.*"
+        )
+    elif shown_end < total:
         footer_lines.append("")
         footer_lines.append(
             f"*…and {total - shown_end} more. "
@@ -787,11 +888,14 @@ def _is_active_coderabbit_comment(
     return True
 
 
-def _truncate(text: str, max_len: int) -> str:
+def truncate_text(text: str, max_len: int) -> str:
     """Truncate text with ellipsis if too long."""
     if len(text) <= max_len:
         return text
     return f"{text[: max_len - 3]}..."
+
+
+_truncate = truncate_text
 
 
 def _split_messages(
@@ -805,7 +909,8 @@ def _split_messages(
     current = header
 
     for line in lines:
-        candidate = current + "\n" + line if current else line
+        sep = "\n\n" if current else ""
+        candidate = current + sep + line if current else line
         if len(candidate) > max_length and current:
             messages.append(current)
             current = line
