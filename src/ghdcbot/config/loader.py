@@ -187,7 +187,7 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
             fetched.source,
             f" sha={fetched.sha}" if fetched.sha else "",
         )
-        return apply_bootstrap_overlays(fetched.data, bootstrap)
+        remote_data = fetched.data
     except ConfigError as fetch_exc:
         if not data_dir:
             raise
@@ -206,7 +206,9 @@ def _merge_remote_into_bootstrap(bootstrap: dict[str, Any]) -> dict[str, Any]:
                 "data_dir": data_dir,
             },
         )
-        return apply_bootstrap_overlays(remote_data, bootstrap)
+
+    remote_expanded = _expand_env_vars(remote_data)
+    return apply_bootstrap_overlays(remote_expanded, bootstrap)
 
 
 def load_config(path: str) -> BotConfig:
@@ -215,12 +217,12 @@ def load_config(path: str) -> BotConfig:
     if not config_path.exists() or not config_path.is_file():
         raise ConfigError(f"Config file does not exist: {path}")
 
-    bootstrap = _load_yaml_mapping(config_path)
+    bootstrap_raw = _load_yaml_mapping(config_path)
+    bootstrap = _expand_env_vars(bootstrap_raw)
     raw = _merge_remote_into_bootstrap(bootstrap)
 
     try:
-        expanded = _expand_env_vars(raw)
-        config = BotConfig.model_validate(expanded)
+        config = BotConfig.model_validate(raw)
         global _ACTIVE_CONFIG
         _ACTIVE_CONFIG = config
         return config
@@ -244,9 +246,33 @@ def _expand_env_vars(value: Any) -> Any:
     return value
 
 
+# ``github.token`` is optional when the bot runs as a GitHub App, and the shipped configs
+# still reference ``${GITHUB_TOKEN}``, so an empty value is allowed for this key alone when
+# the App env vars are complete. Every other reference must resolve to a real value.
+_APP_AUTH_OPTIONAL_ENV_VARS = frozenset({"GITHUB_TOKEN"})
+
+
 def _replace_env_var(match: re.Match[str]) -> str:
     env_key = match.group(1)
     env_value = os.getenv(env_key)
-    if not env_value:
-        raise ConfigError(f"Missing required environment variable: {env_key}")
-    return env_value
+    if env_value is not None and env_value.strip():
+        return env_value
+    if env_key in _APP_AUTH_OPTIONAL_ENV_VARS and _github_app_auth_configured():
+        return ""
+    raise ConfigError(f"Missing required environment variable: {env_key}")
+
+
+def _github_app_auth_configured() -> bool:
+    """Return True when the env holds everything GitHub App auth needs.
+
+    Mirrors the checks in ``ghdcbot.adapters.github.app_auth`` without building a provider,
+    so config expansion stays free of side effects.
+    """
+    app_id = (os.getenv("GITHUB_APP_ID") or "").strip()
+    installation_id = (os.getenv("GITHUB_APP_INSTALLATION_ID") or "").strip()
+    if not app_id or not installation_id:
+        return False
+    if (os.getenv("GITHUB_APP_PRIVATE_KEY") or "").strip():
+        return True
+    key_path = (os.getenv("GITHUB_APP_PRIVATE_KEY_PATH") or "").strip()
+    return bool(key_path) and Path(key_path).is_file()
