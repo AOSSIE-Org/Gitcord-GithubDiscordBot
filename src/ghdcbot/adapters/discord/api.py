@@ -461,8 +461,8 @@ class DiscordApiAdapter:
                 body = response.json()
             except ValueError:
                 body = {}
-            retry_after = _retry_after_seconds(body)
-            if retries >= _MAX_RATE_LIMIT_RETRIES:
+            retry_after = _retry_after_seconds(body, response.headers)
+            if retries >= _MAX_RATE_LIMIT_RETRIES or retry_after > _MAX_RETRY_AFTER_SECONDS:
                 self._logger.warning(
                     "Discord rate limit reached; stopping",
                     extra={"path": path, "retry_after": retry_after},
@@ -507,16 +507,33 @@ class DiscordApiAdapter:
         )
 
 
-def _retry_after_seconds(body: object) -> float:
-    """Return how long to wait after a 429, from the response body, within a safe range."""
+def _retry_after_seconds(body: object, headers: object = None) -> float:
+    """Return how long Discord asked us to wait after a 429.
+
+    Discord sends the wait in the JSON body and in the ``Retry-After`` header. The body wins,
+    then the header, then a one-second default. Values that are missing, non-numeric, NaN or
+    negative are ignored. The result is not capped: a wait longer than
+    ``_MAX_RETRY_AFTER_SECONDS`` is returned as it is, so the caller can stop instead of
+    retrying earlier than Discord allows.
+    """
     value = body.get("retry_after") if isinstance(body, dict) else None
+    seconds = _coerce_retry_after(value)
+    if seconds is None and headers is not None:
+        seconds = _coerce_retry_after(headers.get("Retry-After"))
+    if seconds is None:
+        return _DEFAULT_RETRY_AFTER_SECONDS
+    return seconds
+
+
+def _coerce_retry_after(value: object) -> float | None:
+    """Return a usable number of seconds, or None when the value cannot be used."""
     try:
         seconds = float(value)
     except (TypeError, ValueError):
-        return _DEFAULT_RETRY_AFTER_SECONDS
+        return None
     if math.isnan(seconds) or seconds < 0:
-        return _DEFAULT_RETRY_AFTER_SECONDS
-    return min(seconds, _MAX_RETRY_AFTER_SECONDS)
+        return None
+    return seconds
 
 
 def _parse_rate_limit(headers: dict) -> DiscordRateLimit:
