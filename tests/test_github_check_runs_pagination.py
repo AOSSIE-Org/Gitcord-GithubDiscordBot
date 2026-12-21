@@ -238,3 +238,41 @@ def test_incomplete_pagination_preserves_page1_failure_and_blocks_safe_to_merge(
     assert health_empty.ci_status == "unknown"
     assert health_empty.ci_incomplete is False
     assert health_empty.health_indicator == "safe_to_merge"
+
+
+def test_determine_mentor_signal_incomplete_ci_preserves_contributor_blockers() -> None:
+    pr_open = {"state": "open", "draft": False, "mergeable": True}
+    pr_conflict = {"state": "open", "draft": False, "mergeable": False}
+
+    # Incomplete CI with CHANGES_REQUESTED still reports Waiting on contributor
+    assert (
+        determine_mentor_signal(
+            pr_open,
+            [{"user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED"}],
+            "incomplete",
+            True,
+        )
+        == "Waiting on contributor"
+    )
+
+    # Incomplete CI with merge conflicts (mergeable=False) still reports Waiting on contributor
+    assert (
+        determine_mentor_signal(
+            pr_conflict,
+            [{"user": {"login": "reviewer"}, "state": "APPROVED"}],
+            "incomplete",
+            False,
+        )
+        == "Waiting on contributor"
+    )
+
+    # Incomplete CI when approved and mergeable does not report Ready to merge
+    assert (
+        determine_mentor_signal(
+            pr_open,
+            [{"user": {"login": "reviewer"}, "state": "APPROVED"}],
+            "incomplete",
+            True,
+        )
+        == "Waiting on reviewer"
+    )

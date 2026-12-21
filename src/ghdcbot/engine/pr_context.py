@@ -197,9 +197,7 @@ def determine_mentor_signal(
 
     if reviews is None:
         return "Reviews unavailable"
-
-    if ci_status == "incomplete":
-        return "Waiting on reviewer"
+    
     # Check review state
     states = current_review_states(reviews)
     approved_count = states.count("APPROVED")
@@ -209,6 +207,8 @@ def determine_mentor_signal(
         return "Waiting on contributor"
     
     if approved_count > 0 and mergeable is True:
+        if ci_status == "incomplete":
+            return "Waiting on reviewer"
         return "Ready to merge"
     
     if approved_count > 0 and mergeable is not True:
