@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from typing import Any
+
+from ghdcbot.core.models import ContributionEvent
 
 
 def validate_issue_params(title: str, repo: str, org: str) -> tuple[bool, str]:
@@ -145,3 +148,60 @@ def build_issue_created_embed(
         })
         
     return embed_dict
+
+
+def _extract_label_names(raw_labels: Any, fallback_labels: list[str] | None = None) -> list[str]:
+    names: list[str] = []
+    if isinstance(raw_labels, list):
+        for label in raw_labels:
+            if isinstance(label, dict) and label.get("name"):
+                names.append(str(label["name"]).strip())
+            elif isinstance(label, str) and label.strip():
+                names.append(label.strip())
+    if not names and fallback_labels:
+        names = [str(lbl).strip() for lbl in fallback_labels if str(lbl or "").strip()]
+    return [n for n in names if n]
+
+
+def _parse_created_at(raw_created_at: Any) -> datetime:
+    if isinstance(raw_created_at, datetime):
+        return raw_created_at if raw_created_at.tzinfo else raw_created_at.replace(tzinfo=UTC)
+    if isinstance(raw_created_at, str) and raw_created_at.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_created_at.strip())
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return datetime.now(UTC)
+
+
+def build_created_issue_event(
+    issue_data: dict[str, Any],
+    repo: str,
+    creator_github: str,
+    *,
+    fallback_title: str = "",
+    fallback_labels: list[str] | None = None,
+) -> ContributionEvent | None:
+    """Build an ``issue_opened`` ContributionEvent for a Discord-created issue."""
+    issue_number = issue_data.get("number")
+    if issue_number is None:
+        return None
+
+    created_at = _parse_created_at(issue_data.get("created_at"))
+    labels = _extract_label_names(issue_data.get("labels"), fallback_labels)
+    title = str(issue_data.get("title") or fallback_title or "Untitled")
+
+    return ContributionEvent(
+        github_user=creator_github,
+        event_type="issue_opened",
+        repo=repo,
+        created_at=created_at,
+        payload={
+            "issue_number": int(issue_number),
+            "title": title,
+            "labels": labels,
+            "assignees": issue_data.get("assignees") or [],
+            "created_at": issue_data.get("created_at") or created_at.isoformat(),
+        },
+    )

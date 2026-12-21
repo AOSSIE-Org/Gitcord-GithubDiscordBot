@@ -1,15 +1,25 @@
 """Tests for issue creation feature."""
 
-from unittest.mock import MagicMock
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 import pytest
 
 from ghdcbot.adapters.github.rest import GitHubRestAdapter
+from ghdcbot.adapters.storage.sqlite import SqliteStorage
+from ghdcbot.config.models import BotConfig, NotificationConfig
+from ghdcbot.core.models import ContributionEvent
+from ghdcbot.core.modes import MutationPolicy, RunMode
 from ghdcbot.engine.issue_creation import (
+    build_created_issue_event,
     build_issue_created_embed,
     format_issue_creation_audit_context,
     validate_issue_params,
 )
+from ghdcbot.engine.notifications import update_issue_channel_announcement_for_event
 
 
 def test_validate_issue_params_valid() -> None:
@@ -150,3 +160,267 @@ def test_create_issue_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     issue = adapter.create_issue("org", "repo", "Test", "Body")
     
     assert issue is None
+
+
+def test_build_created_issue_event() -> None:
+    issue_data = {
+        "number": 77,
+        "title": "Crash on startup",
+        "labels": [{"name": "bug"}],
+        "created_at": "2026-12-21T10:00:00Z",
+    }
+    event = build_created_issue_event(issue_data, "my-repo", "alice")
+    assert event is not None
+    assert event.event_type == "issue_opened"
+    assert event.repo == "my-repo"
+    assert event.github_user == "alice"
+    assert event.payload["issue_number"] == 77
+    assert event.payload["title"] == "Crash on startup"
+    assert event.payload["labels"] == ["bug"]
+
+    assert build_created_issue_event({}, "my-repo", "alice") is None
+
+
+def test_create_issue_posts_channel_announcement_and_tracks_lifecycle(tmp_path: Path) -> None:
+    from ghdcbot.bot import run_bot
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    storage.create_identity_claim("123", "alice", "tok", datetime.now(UTC) + timedelta(hours=1))
+    storage.mark_identity_verified("123", "alice")
+
+    fake_github = MagicMock()
+    fake_github.create_issue.return_value = {
+        "number": 42,
+        "title": "Login fails on Safari",
+        "html_url": "https://github.com/test-org/my-repo/issues/42",
+        "state": "open",
+        "labels": [{"name": "bug"}],
+        "created_at": "2026-12-21T12:00:00Z",
+    }
+
+    posted_messages: list[tuple[str, str, list[dict] | None]] = []
+    edited_messages: list[tuple[str, str, str, list[dict] | None]] = []
+
+    fake_discord = MagicMock()
+
+    def _create_message(channel_id: str, content: str, embeds: list[dict] | None = None) -> str:
+        posted_messages.append((channel_id, content, embeds))
+        return "msg-9001"
+
+    def _edit_message(
+        channel_id: str, message_id: str, content: str, embeds: list[dict] | None = None
+    ) -> bool:
+        edited_messages.append((channel_id, message_id, content, embeds))
+        return True
+
+    fake_discord.create_message.side_effect = _create_message
+    fake_discord.edit_message.side_effect = _edit_message
+
+    config = BotConfig.model_validate(
+        {
+            "runtime": {
+                "data_dir": str(tmp_path),
+                "github_adapter": "ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                "discord_adapter": "ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                "storage_adapter": "ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            },
+            "github": {
+                "org": "test-org",
+                "token": "fake-token",
+                "api_base": "https://api.github.com",
+                "permissions": {"write": True},
+            },
+            "discord": {
+                "guild_id": "123",
+                "token": "fake-discord-token",
+                "pr_open_channels": {"my-repo": "chan-999"},
+            },
+            "assignments": {"review_roles": [], "issue_assignees": ["Mentor"]},
+            "identity_mappings": [],
+        }
+    )
+
+    captured_trees: list[discord.app_commands.CommandTree] = []
+    orig_tree_init = discord.app_commands.CommandTree.__init__
+
+    def mock_tree_init(tree_self: discord.app_commands.CommandTree, client: discord.Client) -> None:
+        captured_trees.append(tree_self)
+        orig_tree_init(tree_self, client)
+
+    def fake_build_adapter(adapter_name: str, **kwargs: object) -> object:
+        if "github" in adapter_name.lower():
+            return fake_github
+        if "storage" in adapter_name.lower():
+            return storage
+        return fake_discord
+
+    with (
+        patch("ghdcbot.bot.load_config", return_value=config),
+        patch("ghdcbot.bot.resolve_github_token", return_value="fake_token"),
+        patch("ghdcbot.bot.build_adapter", side_effect=fake_build_adapter),
+        patch("ghdcbot.bot.GitHubIdentityReader"),
+        patch("ghdcbot.bot.IdentityLinkService"),
+        patch("ghdcbot.bot.SocialProfileService"),
+        patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+        patch("discord.Client.run", side_effect=SystemExit(0)),
+    ):
+        try:
+            run_bot("dummy.yaml")
+        except SystemExit:
+            pass
+
+    commands = {c.name: c for c in captured_trees[0].get_commands(guild=discord.Object(id=123))}
+    create_cmd = commands["create-issue"]
+
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    member = MagicMock()
+    member.id = 123
+    member.roles = []
+    member.guild_permissions = SimpleNamespace(administrator=False)
+    interaction.user = member
+
+    import asyncio
+
+    asyncio.run(create_cmd.callback(interaction, repo="my-repo", title="Login fails on Safari", label="bug"))
+
+    # Ephemeral confirmation was sent
+    interaction.followup.send.assert_awaited_once()
+    assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True
+
+    # Channel announcement was posted with creator's Discord mention and GitHub username
+    assert len(posted_messages) == 1
+    chan_id, content, embeds = posted_messages[0]
+    assert chan_id == "chan-999"
+    assert content == ""
+    assert embeds and len(embeds) == 1
+    desc = embeds[0]["description"]
+    assert "Login fails on Safari" in desc
+    assert "<@123>" in desc
+    assert "alice" in desc
+    assert "`bug`" in desc
+
+    # Tracked in DB for lifecycle edits
+    tracked = storage.get_issue_channel_announcement("my-repo", 42)
+    assert tracked is not None
+    assert tracked["channel_id"] == "chan-999"
+    assert tracked["message_id"] == "msg-9001"
+    assert tracked["author_github"] == "alice"
+    assert tracked["status"] == "open"
+
+    # Subsequent lifecycle event updates the tracked message
+    close_event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_closed",
+        repo="my-repo",
+        created_at=datetime(2026, 12, 21, 13, 0, tzinfo=UTC),
+        payload={"issue_number": 42, "closed_by": "alice", "closed_at": "2026-12-21T13:00:00Z"},
+    )
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+    updated = update_issue_channel_announcement_for_event(
+        close_event,
+        storage,
+        fake_discord,
+        policy,
+        config.discord.notifications or NotificationConfig(),
+        config.github.org,
+    )
+    assert updated is True
+    assert len(edited_messages) == 1
+    assert edited_messages[0][0] == "chan-999"
+    assert edited_messages[0][1] == "msg-9001"
+
+
+def test_create_issue_channel_post_failure_still_sends_ephemeral(tmp_path: Path) -> None:
+    from ghdcbot.bot import run_bot
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    storage.create_identity_claim("123", "alice", "tok", datetime.now(UTC) + timedelta(hours=1))
+    storage.mark_identity_verified("123", "alice")
+
+    fake_github = MagicMock()
+    fake_github.create_issue.return_value = {
+        "number": 43,
+        "title": "Minor typo",
+        "html_url": "https://github.com/test-org/my-repo/issues/43",
+        "state": "open",
+    }
+
+    fake_discord = MagicMock()
+    fake_discord.create_message.side_effect = RuntimeError("Discord API unavailable")
+
+    config = BotConfig.model_validate(
+        {
+            "runtime": {
+                "data_dir": str(tmp_path),
+                "github_adapter": "ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                "discord_adapter": "ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                "storage_adapter": "ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            },
+            "github": {
+                "org": "test-org",
+                "token": "fake-token",
+                "api_base": "https://api.github.com",
+                "permissions": {"write": True},
+            },
+            "discord": {
+                "guild_id": "123",
+                "token": "fake-discord-token",
+                "pr_open_channels": {"my-repo": "chan-999"},
+            },
+            "assignments": {"review_roles": [], "issue_assignees": ["Mentor"]},
+            "identity_mappings": [],
+        }
+    )
+
+    captured_trees: list[discord.app_commands.CommandTree] = []
+    orig_tree_init = discord.app_commands.CommandTree.__init__
+
+    def mock_tree_init(tree_self: discord.app_commands.CommandTree, client: discord.Client) -> None:
+        captured_trees.append(tree_self)
+        orig_tree_init(tree_self, client)
+
+    def fake_build_adapter(adapter_name: str, **kwargs: object) -> object:
+        if "github" in adapter_name.lower():
+            return fake_github
+        if "storage" in adapter_name.lower():
+            return storage
+        return fake_discord
+
+    with (
+        patch("ghdcbot.bot.load_config", return_value=config),
+        patch("ghdcbot.bot.resolve_github_token", return_value="fake_token"),
+        patch("ghdcbot.bot.build_adapter", side_effect=fake_build_adapter),
+        patch("ghdcbot.bot.GitHubIdentityReader"),
+        patch("ghdcbot.bot.IdentityLinkService"),
+        patch("ghdcbot.bot.SocialProfileService"),
+        patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+        patch("discord.Client.run", side_effect=SystemExit(0)),
+    ):
+        try:
+            run_bot("dummy.yaml")
+        except SystemExit:
+            pass
+
+    commands = {c.name: c for c in captured_trees[0].get_commands(guild=discord.Object(id=123))}
+    create_cmd = commands["create-issue"]
+
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    member = MagicMock()
+    member.id = 123
+    member.roles = []
+    member.guild_permissions = SimpleNamespace(administrator=False)
+    interaction.user = member
+
+    import asyncio
+
+    asyncio.run(create_cmd.callback(interaction, repo="my-repo", title="Minor typo"))
+    interaction.followup.send.assert_awaited_once()
+    assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True

@@ -2410,11 +2410,15 @@ def run_bot(config_path: str) -> None:
         discord_user_id = str(interaction.user.id)
         
         # 1. Verify user
+        from ghdcbot.config.models import NotificationConfig
+        from ghdcbot.core.modes import MutationPolicy, RunMode
         from ghdcbot.engine.issue_creation import (
+            build_created_issue_event,
             build_issue_created_embed,
             format_issue_creation_audit_context,
             validate_issue_params,
         )
+        from ghdcbot.engine.notifications import send_issue_opened_channel_notification
         
         github_username = resolve_discord_to_github(storage, discord_user_id)
         if not github_username:
@@ -2493,7 +2497,55 @@ def run_bot(config_path: str) -> None:
                 })
             except Exception as e:
                 logger.error("Failed to append audit event for issue creation", exc_info=e)
-            
+
+        # 7. Post announcement embed to repo-mapped Discord channel and track for lifecycle edits
+        issue_event = build_created_issue_event(
+            issue_data,
+            repo,
+            github_username,
+            fallback_title=title,
+            fallback_labels=label_list,
+        )
+        if issue_event is not None:
+            pr_open_channels = getattr(config.discord, "pr_open_channels", None) or {}
+            if pr_open_channels:
+                policy = MutationPolicy(
+                    mode=RunMode.ACTIVE,
+                    github_write_allowed=True,
+                    discord_write_allowed=True,
+                )
+                notif_config = getattr(config.discord, "notifications", None) or NotificationConfig()
+                try:
+                    posted = await asyncio.to_thread(
+                        send_issue_opened_channel_notification,
+                        issue_event,
+                        storage,
+                        discord_reader,
+                        policy,
+                        notif_config,
+                        pr_open_channels,
+                        config.github.org,
+                        ignore_issue_opened_flag=True,
+                    )
+                    if not posted:
+                        logger.info(
+                            "Skipped channel announcement for /create-issue (repo=%s, issue=#%s, notifications_enabled=%s, mapped_repos=%s)",
+                            repo,
+                            issue_data.get("number"),
+                            notif_config.enabled,
+                            list(pr_open_channels.keys()),
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to post created issue announcement to Discord channel",
+                        exc_info=e,
+                    )
+            else:
+                logger.info(
+                    "Skipped channel announcement for /create-issue (repo=%s): discord.pr_open_channels is empty",
+                    repo,
+                )
+
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @create_issue_cmd.autocomplete("repo")
