@@ -1810,8 +1810,10 @@ class GitHubRestAdapter:
         """Emit pr_closed, pr_reopened and pr_review_requested events from a single PR timeline fetch.
 
         pr_review_requested is emitted once per reviewer (latest request in the window), only
-        while the PR is open and the reviewer is still in requested_reviewers. Team requests
-        are skipped. Bot reviewers are skipped.
+        while the PR is open and the request is still pending. Pending is decided from the
+        timeline, not from requested_reviewers (which can be older): a request stops being
+        pending when a later review_request_removed or reviewed item for that reviewer
+        exists. Team requests are skipped. Bot reviewers are skipped.
         """
         if not since:
             return
@@ -1824,11 +1826,23 @@ class GitHubRestAdapter:
             if not author:
                 author = "<deleted>"
             merged_at = _parse_iso8601(pr.get("merged_at"))
-            pending_reviewers = {
-                (reviewer.get("login") or "").strip().lower()
-                for reviewer in pr.get("requested_reviewers") or []
-                if isinstance(reviewer, dict)
-            }
+            # Latest time each reviewer's request stopped being pending (removed or reviewed).
+            request_ended_at: dict[str, datetime] = {}
+            for item in timeline_events:
+                if item.get("event") == "review_request_removed":
+                    user, ended_raw = item.get("requested_reviewer"), item.get("created_at")
+                elif item.get("event") == "reviewed":
+                    user, ended_raw = item.get("user"), item.get("submitted_at")
+                else:
+                    continue
+                if not isinstance(user, dict) or not isinstance(ended_raw, str):
+                    continue
+                login = (user.get("login") or "").strip().lower()
+                ended_at = _parse_iso8601(ended_raw)
+                if not login or not ended_at or ended_at.tzinfo is None:
+                    continue
+                if login not in request_ended_at or ended_at > request_ended_at[login]:
+                    request_ended_at[login] = ended_at
             latest_review_requests: dict[str, ContributionEvent] = {}
 
             for index, event in enumerate(timeline_events):
@@ -1889,11 +1903,12 @@ class GitHubRestAdapter:
                     reviewer = (requested_reviewer.get("login") or "").strip()
                     if (
                         not reviewer
-                        or str(requested_reviewer.get("type") or "").lower() == "bot"
-                        or reviewer.lower().endswith("[bot]")
+                        or _is_bot_user(requested_reviewer)
                         or pr.get("state") != "open"
-                        or reviewer.lower() not in pending_reviewers
                     ):
+                        continue
+                    ended_at = request_ended_at.get(reviewer.lower())
+                    if ended_at and ended_at > created_at:
                         continue
                     previous = latest_review_requests.get(reviewer.lower())
                     if previous and previous.created_at > created_at:

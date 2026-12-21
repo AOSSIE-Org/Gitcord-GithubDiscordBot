@@ -624,6 +624,20 @@ def _review_requested(reviewer: str | None, created_at: str, requester: str = "a
     return item
 
 
+def _review_request_removed(reviewer: str, created_at: str) -> dict:
+    return {
+        "event": "review_request_removed",
+        "created_at": created_at,
+        "actor": {"login": "alice"},
+        "requested_reviewer": {"login": reviewer},
+    }
+
+
+def _reviewed(reviewer: str, submitted_at: str) -> dict:
+    # Timeline "reviewed" items carry user and submitted_at, not actor and created_at.
+    return {"event": "reviewed", "user": {"login": reviewer}, "submitted_at": submitted_at, "state": "approved"}
+
+
 def _review_requested_events(monkeypatch, pr: dict, timeline: list[dict]) -> list:
     adapter = _adapter_with_repo(monkeypatch, [pr], timelines={30: timeline})
     since = datetime.fromisoformat("2024-01-01T00:00:00Z")
@@ -650,21 +664,27 @@ def test_pr_review_requested_emitted_for_pending_reviewer(monkeypatch) -> None:
     assert events[0].payload["requested_by"] == "alice"
 
 
-def test_pr_review_requested_matches_reviewer_case_insensitively(monkeypatch) -> None:
+def test_pr_review_requested_removal_matches_reviewer_case_insensitively(monkeypatch) -> None:
     events = _review_requested_events(
         monkeypatch,
-        _open_pr_with_reviewers(["bob"]),
-        [_review_requested("Bob", "2024-01-05T10:00:00Z")],
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            _review_request_removed("bob", "2024-01-06T10:00:00Z"),
+        ],
     )
 
-    assert len(events) == 1
+    assert events == []
 
 
 def test_pr_review_requested_skipped_when_request_no_longer_pending(monkeypatch) -> None:
     events = _review_requested_events(
         monkeypatch,
-        _open_pr_with_reviewers([]),
-        [_review_requested("Bob", "2024-01-05T10:00:00Z")],
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            _review_request_removed("Bob", "2024-01-06T10:00:00Z"),
+        ],
     )
 
     assert events == []
@@ -816,3 +836,75 @@ def test_pr_review_requested_flows_from_adapter_to_reviewer_dm(monkeypatch, tmp_
     assert discord_writer.send_dm.call_count == 1
     assert discord_writer.send_dm.call_args.args[0] == "discord-bob"
     assert "PR Review Requested" in discord_writer.send_dm.call_args.args[1]
+
+
+def test_pr_review_requested_emitted_when_pr_list_snapshot_is_stale(monkeypatch) -> None:
+    # PR list was read before the request; only the timeline knows about it.
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers([]),
+        [_review_requested("Bob", "2024-01-05T10:00:00Z")],
+    )
+
+    assert len(events) == 1
+    assert events[0].github_user == "Bob"
+
+
+def test_pr_review_requested_skipped_after_reviewer_submits_review(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            _reviewed("bob", "2024-01-06T10:00:00Z"),
+        ],
+    )
+
+    assert events == []
+
+
+def test_pr_review_requested_again_after_review_is_emitted(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-03T10:00:00Z"),
+            _reviewed("Bob", "2024-01-04T10:00:00Z"),
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+        ],
+    )
+
+    assert len(events) == 1
+    assert events[0].payload["requested_at"] == "2024-01-05T10:00:00Z"
+
+
+def test_pr_review_requested_kept_when_another_user_reviews(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            _reviewed("carol", "2024-01-06T10:00:00Z"),
+        ],
+    )
+
+    assert len(events) == 1
+    assert events[0].github_user == "Bob"
+
+
+def test_pr_review_requested_survives_malformed_timeline_items(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            {"event": "reviewed", "user": None, "submitted_at": "2024-01-06T10:00:00Z"},
+            {"event": "review_request_removed", "created_at": "2024-01-06T10:00:00Z", "requested_reviewer": "bob"},
+            _reviewed("bob", "not-a-date"),
+            {"event": "reviewed", "user": {"login": "bob"}, "submitted_at": 20240106},
+            _review_request_removed("bob", "yesterday"),
+        ],
+    )
+
+    assert len(events) == 1
+    assert events[0].payload["requested_at"] == "2024-01-05T10:00:00Z"
