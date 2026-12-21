@@ -10,9 +10,14 @@ from ghdcbot.adapters.discord import api as discord_api
 from ghdcbot.adapters.discord.api import DiscordApiAdapter
 
 
-def _response(status: int, json: object | None = None) -> httpx.Response:
+def _response(
+    status: int, json: object | None = None, headers: dict[str, str] | None = None
+) -> httpx.Response:
     return httpx.Response(
-        status, json=json, request=httpx.Request("GET", "https://discord.com/api/v10/x")
+        status,
+        json=json,
+        headers=headers,
+        request=httpx.Request("GET", "https://discord.com/api/v10/x"),
     )
 
 
@@ -56,13 +61,45 @@ def test_request_uses_default_wait_when_retry_after_missing(monkeypatch) -> None
     assert sleeps == [1.0]
 
 
-def test_request_caps_a_very_long_retry_after(monkeypatch) -> None:
+def test_request_gives_up_when_retry_after_exceeds_the_cap(monkeypatch) -> None:
+    # Discord asks for 900s. Sleeping less and retrying anyway would burn the retry budget and
+    # can make the limit worse, so the adapter stops and reports the path as unavailable.
     adapter, sleeps = _adapter(
         monkeypatch, [_response(429, {"retry_after": 900}), _response(200, [])]
     )
 
+    assert adapter._request("GET", "/x") is None
+    assert sleeps == []
+    assert adapter._client.request.call_count == 1
+
+
+def test_request_uses_retry_after_header_when_body_has_none(monkeypatch) -> None:
+    adapter, sleeps = _adapter(
+        monkeypatch,
+        [_response(429, {"message": "rate limited"}, {"Retry-After": "2.5"}), _response(200, [])],
+    )
+
     assert adapter._request("GET", "/x") is not None
-    assert sleeps == [10.0]
+    assert sleeps == [2.5]
+
+
+def test_request_prefers_body_retry_after_over_the_header(monkeypatch) -> None:
+    adapter, sleeps = _adapter(
+        monkeypatch,
+        [_response(429, {"retry_after": 0.5}, {"Retry-After": "9"}), _response(200, [])],
+    )
+
+    assert adapter._request("GET", "/x") is not None
+    assert sleeps == [0.5]
+
+
+def test_request_ignores_a_non_numeric_retry_after_header(monkeypatch) -> None:
+    adapter, sleeps = _adapter(
+        monkeypatch, [_response(429, None, {"Retry-After": "soon"}), _response(200, [])]
+    )
+
+    assert adapter._request("GET", "/x") is not None
+    assert sleeps == [1.0]
 
 
 def test_list_members_keeps_pages_when_a_429_is_retried(monkeypatch) -> None:
