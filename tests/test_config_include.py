@@ -60,3 +60,16 @@ def test_include_rejects_circular_chain(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="Circular"):
         _load_yaml(tmp_path / "a.yaml")
+
+
+def test_include_chain_that_exhausts_the_stack_raises_config_error(tmp_path: Path) -> None:
+    # A circular chain is caught by the repeated-file check, but a long enough
+    # chain of distinct files runs out of interpreter stack before it gets there.
+    depth = 2000
+    for index in range(depth):
+        _write(tmp_path / f"part{index}.yaml", f"next: !include part{index + 1}.yaml\n")
+    _write(tmp_path / f"part{depth}.yaml", "value: 1\n")
+    config = _write(tmp_path / "config.yaml", "root: !include part0.yaml\n")
+
+    with pytest.raises(ConfigError, match="too deep or circular"):
+        _load_yaml(config)

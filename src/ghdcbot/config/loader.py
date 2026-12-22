@@ -124,6 +124,10 @@ def _load_yaml(
         raise ConfigError(f"Failed to parse YAML: {exc}") from exc
     except OSError as exc:
         raise ConfigError(f"Failed to read config file: {config_path}") from exc
+    except RecursionError as exc:
+        # A chain long enough to exhaust the interpreter stack never reaches the
+        # repeated-file check in _construct_include, so it has to be caught here.
+        raise ConfigError(f"!include chain is too deep or circular: {config_path}") from exc
 
 
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
