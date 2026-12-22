@@ -7,6 +7,8 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.core.models import ContributionEvent
 
@@ -166,3 +168,162 @@ def test_list_contributions_tie_breaks_by_id_on_equal_created_at(tmp_path, monke
 
     assert any("ORDER BY created_at ASC, id ASC" in sql for sql in captured_sql)
     assert [e.event_type for e in listed] == ["pr_opened", "pr_closed", "pr_reopened"]
+
+
+def test_issue_opened_with_edited_payload_keeps_first_row(tmp_path) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+
+    first = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo-a",
+        created_at=T0,
+        payload={
+            "issue_number": 7,
+            "title": "Old title",
+            "state": "open",
+            "labels": ["bug"],
+            "assignees": [],
+        },
+    )
+    edited = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo-a",
+        created_at=T0,
+        payload={
+            "issue_number": 7,
+            "title": "New title",
+            "state": "closed",
+            "labels": ["bug", "priority"],
+            "assignees": ["bob"],
+        },
+    )
+    other_issue = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo-a",
+        created_at=T0,
+        payload={"issue_number": 8, "title": "Another issue"},
+    )
+
+    assert storage.record_contributions([first]) == 1
+    assert storage.record_contributions([edited]) == 0
+    assert storage.record_contributions([other_issue]) == 1
+
+    stored = list(storage.list_contributions(EPOCH))
+    assert len(stored) == 2
+    by_num = {e.payload["issue_number"]: e.payload for e in stored}
+    assert by_num[7]["title"] == "Old title"
+    assert by_num[7]["labels"] == ["bug"]
+    assert by_num[8]["title"] == "Another issue"
+
+
+@pytest.mark.parametrize(
+    ("event_type", "number_key"),
+    [
+        ("issue_closed", "issue_number"),
+        ("issue_assigned", "issue_number"),
+        ("issue_unassigned", "issue_number"),
+        ("issue_reopened", "issue_number"),
+        ("pr_closed", "pr_number"),
+        ("pr_reopened", "pr_number"),
+    ],
+)
+def test_mutable_lifecycle_event_with_edited_payload_is_deduped(
+    tmp_path, event_type: str, number_key: str
+) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+
+    first = ContributionEvent(
+        github_user="alice",
+        event_type=event_type,
+        repo="repo-a",
+        created_at=T0,
+        payload={
+            number_key: 12,
+            "title": "Original",
+            "state": "open",
+            "labels": ["bug"],
+            "assignees": ["alice"],
+        },
+    )
+    edited = ContributionEvent(
+        github_user="alice",
+        event_type=event_type,
+        repo="repo-a",
+        created_at=T0,
+        payload={
+            number_key: 12,
+            "title": "Edited",
+            "state": "closed",
+            "labels": ["enhancement"],
+            "assignees": ["alice", "bob"],
+        },
+    )
+
+    assert storage.record_contributions([first]) == 1
+    assert storage.record_contributions([edited]) == 0
+
+    stored = list(storage.list_contributions(EPOCH))
+    assert len(stored) == 1
+    assert stored[0].payload["title"] == "Original"
+
+
+def test_distinct_lifecycle_occurrences_are_preserved(tmp_path) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    later = T0 + timedelta(hours=1)
+
+    events = [
+        # Same issue closed twice at different timestamps (e.g., reopened then re-closed)
+        ContributionEvent(
+            github_user="alice",
+            event_type="issue_closed",
+            repo="repo-a",
+            created_at=T0,
+            payload={"issue_number": 5, "title": "First close"},
+        ),
+        ContributionEvent(
+            github_user="alice",
+            event_type="issue_closed",
+            repo="repo-a",
+            created_at=later,
+            payload={"issue_number": 5, "title": "Second close"},
+        ),
+        # Two different assignees assigned to the same issue at the same timestamp
+        ContributionEvent(
+            github_user="alice",
+            event_type="issue_assigned",
+            repo="repo-a",
+            created_at=T0,
+            payload={"issue_number": 5, "title": "Task"},
+        ),
+        ContributionEvent(
+            github_user="bob",
+            event_type="issue_assigned",
+            repo="repo-a",
+            created_at=T0,
+            payload={"issue_number": 5, "title": "Task"},
+        ),
+        # Same PR closed twice at different timestamps
+        ContributionEvent(
+            github_user="alice",
+            event_type="pr_closed",
+            repo="repo-a",
+            created_at=T0,
+            payload={"pr_number": 9, "title": "PR first close"},
+        ),
+        ContributionEvent(
+            github_user="alice",
+            event_type="pr_closed",
+            repo="repo-a",
+            created_at=later,
+            payload={"pr_number": 9, "title": "PR second close"},
+        ),
+    ]
+
+    assert storage.record_contributions(events) == 6
+    assert len(storage.list_contributions(EPOCH)) == 6

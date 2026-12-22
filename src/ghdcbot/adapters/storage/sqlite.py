@@ -237,9 +237,9 @@ class SqliteStorage:
         stored = 0
         with self._connect() as conn:
             for event in events:
-                if _pr_event_already_stored(conn, event):
-                    continue
                 created_at = _ensure_utc(event.created_at).isoformat()
+                if _contribution_event_already_stored(conn, event, created_at):
+                    continue
                 payload_json = json.dumps(event.payload, separators=(",", ":"))
                 cur = conn.execute(
                     """
@@ -1891,29 +1891,84 @@ class SqliteStorage:
                 )
 
 
-def _pr_event_already_stored(conn: sqlite3.Connection, event: ContributionEvent) -> bool:
-    """Whether this ``pr_opened`` or ``pr_merged`` event repeats one already stored.
+def _contribution_event_already_stored(
+    conn: sqlite3.Connection, event: ContributionEvent, created_at: str
+) -> bool:
+    """Whether this event repeats one already stored, ignoring mutable payload edits.
 
-    A pull request opens and merges once, but re-reading it (for example when a repo is
-    retried after an incomplete sync, or after its title/body is edited) can yield a
-    different payload, so the payload-based dedupe key alone would store it twice and
-    double count it.
+    - Single-occurrence item events (``pr_opened``, ``pr_merged``, ``issue_opened``)
+      are keyed by ``(event_type, repo, item_number)``.
+    - Repeatable lifecycle events whose payloads carry mutable fields (``title``,
+      ``state``, ``labels``, ``assignees``) are keyed by
+      ``(event_type, repo, github_user, created_at, item_number)`` so distinct
+      re-closes, re-opens, or multi-assignee events are kept while re-reads after
+      edits are skipped.
+    - All other event types fall through to the payload-based ``dedupe_key``.
+
+    Tradeoff: this keeps the first stored payload for an event and drops later edits.
     """
-    if event.event_type not in {"pr_opened", "pr_merged"}:
-        return False
-    pr_number = event.payload.get("pr_number")
-    if pr_number is None:
-        return False
-    row = conn.execute(
-        """
-        SELECT 1 FROM contributions
-        WHERE event_type = ? AND repo = ?
-          AND json_extract(payload_json, '$.pr_number') = ?
-        LIMIT 1
-        """,
-        (event.event_type, event.repo, pr_number),
-    ).fetchone()
-    return row is not None
+    event_type = event.event_type
+    if event_type in {"pr_opened", "pr_merged"}:
+        pr_number = event.payload.get("pr_number")
+        if pr_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ?
+              AND json_extract(payload_json, '$.pr_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, pr_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type == "issue_opened":
+        issue_number = event.payload.get("issue_number")
+        if issue_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ?
+              AND json_extract(payload_json, '$.issue_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, issue_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type in {"issue_closed", "issue_assigned", "issue_unassigned", "issue_reopened"}:
+        issue_number = event.payload.get("issue_number")
+        if issue_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
+              AND json_extract(payload_json, '$.issue_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, event.github_user, created_at, issue_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type in {"pr_closed", "pr_reopened"}:
+        pr_number = event.payload.get("pr_number")
+        if pr_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
+              AND json_extract(payload_json, '$.pr_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, event.github_user, created_at, pr_number),
+        ).fetchone()
+        return row is not None
+
+    return False
 
 
 def _dedupe_contributions(conn: sqlite3.Connection) -> None:

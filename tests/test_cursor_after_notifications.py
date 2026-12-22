@@ -300,3 +300,38 @@ def test_non_active_mode_with_incomplete_repo_does_not_write_retry_cursor(
 
     assert storage.get_cursor("github") == prior
     assert storage.get_cursor("github:retry:repo-a") is None
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "observer"])
+def test_repeated_dry_run_does_not_duplicate_edited_issue_event(tmp_path, mode: str) -> None:
+    now = datetime.now(UTC)
+    prior = now - timedelta(days=2)
+    event_time = now - timedelta(hours=1)
+
+    first = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo-a",
+        created_at=event_time,
+        payload={"issue_number": 7, "title": "Old title", "labels": ["bug"]},
+    )
+    edited = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo-a",
+        created_at=event_time,
+        payload={"issue_number": 7, "title": "Edited title", "labels": ["bug", "priority"]},
+    )
+
+    orch1, storage = _make_orchestrator(tmp_path, [first], mode=mode)
+    storage.set_cursor("github", prior)
+    orch1.run_once()
+
+    orch2, _ = _make_orchestrator(tmp_path, [edited], mode=mode)
+    orch2.run_once()
+
+    assert storage.get_cursor("github") == prior
+    stored = list(storage.list_contributions(prior))
+    assert len(stored) == 1
+    assert stored[0].payload["title"] == "Old title"
+    assert stored[0].payload["labels"] == ["bug"]
