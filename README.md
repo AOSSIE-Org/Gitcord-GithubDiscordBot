@@ -320,6 +320,34 @@ Not applicable (CLI automation engine).
 
 ---
 
+## 🛠️ Development
+
+Install the project with its dev extras (`pytest`, `ruff`) in a virtual environment:
+
+```bash
+python -m pip install -e ".[dev]"
+```
+
+Run tests and lint locally before opening a pull request:
+
+```bash
+pytest
+ruff check src tests
+```
+
+Coding guidelines:
+
+- Keep changes small and scoped.
+- Preserve offline-first and audit-first behavior.
+- Prefer deterministic logic in planning/scoring paths.
+- Update docs/config examples when behavior changes, and keep config examples matching runtime behavior.
+- Never commit secrets (`.env`, App private keys, live tokens).
+- New functionality should include tests in the automated suite when practical.
+
+In the pull request, describe what changed, why it changed and how it was tested. Use the [Gitcord thread](https://discord.com/channels/1022871757289422898/1465995983791063140) on the AOSSIE Discord for project-specific questions. Agents and AI contributors: see [`AGENTS.md`](AGENTS.md) for architecture constraints and safety rules.
+
+---
+
 ## 🙌 Contributing
 
 Thank you for considering contributing to this project! Contributions are highly appreciated and welcomed. To ensure smooth collaboration, please refer to our [Contribution Guidelines](CONTRIBUTING.md).

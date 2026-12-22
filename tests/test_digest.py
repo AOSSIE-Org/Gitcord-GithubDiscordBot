@@ -154,6 +154,44 @@ def test_build_digest_report_quiet_week_and_bot_filter(tmp_path) -> None:
     assert "Needs attention" in embed["description"]
     assert "open PRs Gitcord is tracking" in embed["description"]
 
+def test_build_digest_report_reads_contributions_once(tmp_path, monkeypatch) -> None:
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+
+    end = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+    start = end - timedelta(days=7)
+    mid = end - timedelta(days=1)
+
+    storage.record_contributions(
+        [
+            _ev("alice", "pr_merged", "RepoA", mid, pr_number=1),
+            _ev("alice", "issue_opened", "RepoA", mid, issue_number=2),
+        ]
+    )
+
+    original_list_contributions = storage.list_contributions
+    read_count = 0
+
+    def counted_list_contributions(since):
+        nonlocal read_count
+        read_count += 1
+        return original_list_contributions(since)
+
+    monkeypatch.setattr(storage, "list_contributions", counted_list_contributions)
+
+    report = build_digest_report(
+        storage,
+        org="AOSSIE-Org",
+        period_start=start,
+        period_end=end,
+        top_n=5,
+    )
+
+    assert read_count == 1
+    assert report.pulse.prs_merged == 1
+    assert [(item.github_user, item.prs_merged) for item in report.top_contributors] == [
+        ("alice", 1),
+    ]
 
 def test_quiet_week_message(tmp_path) -> None:
     storage = SqliteStorage(tmp_path / "state.db")
@@ -415,13 +453,15 @@ def test_digest_preview_cli_does_not_modify_database(tmp_path, monkeypatch, caps
     )
     db = data_dir / "state.db"
     before = hashlib.sha256(db.read_bytes()).hexdigest()
-    files_before = sorted(p.name for p in data_dir.iterdir())
+    # Read-only opens on a WAL-mode DB create -wal/-shm sidecars; ignore them here
+    # since the test's intent is that state.db content itself is not modified.
+    files_before = sorted(p.name for p in data_dir.iterdir() if not p.name.endswith(("-wal", "-shm")))
 
     _run_cli(monkeypatch, _preview_config(tmp_path, data_dir))
 
     assert "1. `alice` — 1 merged" in capsys.readouterr().out
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
-    assert sorted(p.name for p in data_dir.iterdir()) == files_before
+    assert sorted(p.name for p in data_dir.iterdir() if not p.name.endswith(("-wal", "-shm"))) == files_before
 
 
 def test_digest_preview_cli_missing_db_creates_nothing(tmp_path, monkeypatch) -> None:
