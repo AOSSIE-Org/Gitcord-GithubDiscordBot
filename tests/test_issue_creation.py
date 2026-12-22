@@ -76,7 +76,7 @@ def test_format_issue_creation_audit_context() -> None:
     assert ctx["github_user"] == "user"
 
 def test_list_org_repo_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    adapter = GitHubRestAdapter("token", "org", "http://api")
+    adapter = GitHubRestAdapter("token", "org", "https://api")
     
     # Mock _list_repos to return some dicts
     def mock_list_repos():
@@ -90,7 +90,7 @@ def test_list_org_repo_names(monkeypatch: pytest.MonkeyPatch) -> None:
     assert names == ["repo1", "repo2"]
 
 def test_list_org_repo_names_caching(monkeypatch: pytest.MonkeyPatch) -> None:
-    adapter = GitHubRestAdapter("token", "org", "http://api")
+    adapter = GitHubRestAdapter("token", "org", "https://api")
     
     call_count = 0
     def mock_list_repos():
@@ -117,7 +117,7 @@ def test_list_org_repo_names_caching(monkeypatch: pytest.MonkeyPatch) -> None:
     assert call_count == 2
 
 def test_create_issue_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    adapter = GitHubRestAdapter("token", "org", "http://api")
+    adapter = GitHubRestAdapter("token", "org", "https://api")
     
     mock_response = MagicMock()
     mock_response.status_code = 201
@@ -137,7 +137,7 @@ def test_create_issue_success(monkeypatch: pytest.MonkeyPatch) -> None:
     assert kwargs["json"] == {"title": "Test", "body": "Body", "labels": ["bug"]}
 
 def test_create_issue_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    adapter = GitHubRestAdapter("token", "org", "http://api")
+    adapter = GitHubRestAdapter("token", "org", "https://api")
     
     mock_response = MagicMock()
     mock_response.status_code = 403

@@ -126,6 +126,29 @@ def main() -> None:
     export_p.add_argument("--from", dest="from_time", type=str, default=None, help="Filter from time (ISO-8601 UTC)")
     export_p.add_argument("--to", dest="to_time", type=str, default=None, help="Filter to time (ISO-8601 UTC)")
 
+    doctor_p = sub.add_parser("doctor", help="Inspect SQLite, config safety, routes, and optionally prune stale records")
+    doctor_p.add_argument(
+        "--prune",
+        action="store_true",
+        help="Prune expired claims and old non-replayable notifications (use --dry-run to preview; run SQLite VACUUM afterward if file size must shrink)",
+    )
+    doctor_p.add_argument(
+        "--dry-run",
+        dest="prune_dry_run",
+        action="store_true",
+        help="Preview --prune counts without deleting any database rows",
+    )
+    doctor_p.add_argument(
+        "--prune-contributions",
+        action="store_true",
+        help="Also prune non-merge contributions older than --retention-days when --prune is set (may affect /summary and role history)",
+    )
+    doctor_p.add_argument("--retention-days", type=int, default=365, help="Contribution retention window in days (default: 365)")
+    doctor_p.add_argument("--notification-retention-days", type=int, default=180, help="Notification dedupe key retention window in days (default: 180; cursor-replayable keys are preserved)")
+    doctor_p.add_argument("--claim-grace-days", type=int, default=7, help="Grace period in days before expired unverified claims are pruned (default: 7)")
+    doctor_p.add_argument("--check-network", action="store_true", help="Probe GitHub API /rate_limit headroom and remote config")
+    doctor_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
     args = parser.parse_args()
     if args.command == "validate":
         raise SystemExit(run_validate(args.config))
@@ -241,6 +264,171 @@ def main() -> None:
                 Path(args.output).write_text(out, encoding="utf-8")
             else:
                 print(out)
+        elif args.command == "doctor":
+            from datetime import datetime, timezone
+
+            from ghdcbot.config.loader import (
+                OfflineRemoteConfigUnavailableError,
+                get_last_remote_fetch_warning,
+            )
+            from ghdcbot.engine.diagnostics import (
+                DiagnosticCheck,
+                DoctorReport,
+                format_doctor_report,
+                run_diagnostics,
+            )
+
+            try:
+                config = load_config(
+                    args.config,
+                    offline_remote_only=not bool(args.check_network),
+                    strict_cache_source=True,
+                )
+            except (OfflineRemoteConfigUnavailableError, ConfigError, RuntimeError, ValueError) as exc:
+                import yaml
+                from pydantic import ValidationError
+
+                check_name = (
+                    "remote_config"
+                    if isinstance(exc, OfflineRemoteConfigUnavailableError)
+                    else "config"
+                )
+                val_err = exc if isinstance(exc, ValidationError) else (
+                    exc.__cause__ if isinstance(exc.__cause__, ValidationError) else None
+                )
+                yaml_err = exc if isinstance(exc, yaml.YAMLError) else (
+                    exc.__cause__ if isinstance(exc.__cause__, yaml.YAMLError) else None
+                )
+                if val_err is not None:
+                    parts = [
+                        f"{'.'.join(str(loc) for loc in err.get('loc', ()))}: {err.get('msg', '')} [{err.get('type', '')}]"
+                        for err in val_err.errors(include_input=False)
+                    ]
+                    detail = f"Invalid configuration ({len(parts)} error(s)): {'; '.join(parts)}"
+                elif yaml_err is not None:
+                    problem = getattr(yaml_err, "problem", None) or type(yaml_err).__name__
+                    mark = getattr(yaml_err, "problem_mark", None)
+                    loc = (
+                        f" at line {mark.line + 1}, column {mark.column + 1}"
+                        if mark is not None
+                        else ""
+                    )
+                    detail = f"Invalid YAML ({type(yaml_err).__name__}): {problem}{loc}"
+                else:
+                    detail = str(exc)
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name=check_name,
+                            status="fail",
+                            detail=detail,
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+                print(format_doctor_report(report, as_json=bool(args.as_json)))
+                raise SystemExit(1)
+
+            configure_logging(config.runtime.log_level)
+            data_dir_path = Path(config.runtime.data_dir)
+            try:
+                is_bad_data_dir = (
+                    data_dir_path.exists() or data_dir_path.is_symlink()
+                ) and not data_dir_path.is_dir()
+            except OSError as exc:
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name="data_dir",
+                            status="fail",
+                            detail=f"Unable to inspect data_dir {config.runtime.data_dir}: {exc}",
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+                print(format_doctor_report(report, as_json=bool(args.as_json)))
+                raise SystemExit(1) from exc
+            if is_bad_data_dir:
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name="data_dir",
+                            status="fail",
+                            detail=f"data_dir path exists and is not a directory: {config.runtime.data_dir}",
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+                print(format_doctor_report(report, as_json=bool(args.as_json)))
+                raise SystemExit(1)
+
+            read_only_inspect = not bool(args.prune) or bool(args.prune_dry_run)
+            try:
+                if config.runtime.storage_adapter in {
+                    "sqlite",
+                    "ghdcbot.adapters.storage.sqlite:SqliteStorage",
+                }:
+                    from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+                    storage_adapter = SqliteStorage(
+                        data_dir=config.runtime.data_dir,
+                        read_only=read_only_inspect,
+                    )
+                else:
+                    storage_adapter = build_adapter(
+                        config.runtime.storage_adapter,
+                        data_dir=config.runtime.data_dir,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                report = DoctorReport(
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    checks=(
+                        DiagnosticCheck(
+                            name="data_dir",
+                            status="fail",
+                            detail=f"Storage initialization failed at {config.runtime.data_dir}: {exc}",
+                        ),
+                    ),
+                    storage_stats={},
+                    prune_result=None,
+                )
+            else:
+                report = run_diagnostics(
+                    config,
+                    storage_adapter,
+                    prune=bool(args.prune),
+                    prune_dry_run=bool(args.prune_dry_run),
+                    prune_contributions=bool(args.prune_contributions),
+                    contribution_retention_days=int(args.retention_days),
+                    notification_retention_days=int(args.notification_retention_days),
+                    expired_claim_grace_days=int(args.claim_grace_days),
+                    check_network=bool(args.check_network),
+                )
+                if args.check_network:
+                    remote_warn = get_last_remote_fetch_warning()
+                    if remote_warn:
+                        report = DoctorReport(
+                            checked_at=report.checked_at,
+                            checks=(
+                                DiagnosticCheck(
+                                    name="remote_config",
+                                    status="warn",
+                                    detail=remote_warn,
+                                ),
+                                *report.checks,
+                            ),
+                            storage_stats=report.storage_stats,
+                            prune_result=report.prune_result,
+                        )
+            print(format_doctor_report(report, as_json=bool(args.as_json)))
+            if report.has_failures:
+                raise SystemExit(1)
         elif args.command == "identity":
             config = load_config(args.config)
             configure_logging(config.runtime.log_level)
