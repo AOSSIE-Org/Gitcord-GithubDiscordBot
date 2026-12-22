@@ -284,22 +284,31 @@ class Orchestrator:
                     )
 
         # Persist the GitHub cursor now that notifications have been dispatched.
-        # If the sync crashed during notifications above, the cursor stays at
-        # prior_cursor and the next run will re-fetch and re-notify those events.
-        if retry_supported:
-            _save_repo_retry_cursors(
-                self.storage,
-                incomplete_repos,
-                retry_from,
-                prior_cursor,
-                period_start,
-                logger,
+        # In dry-run/observer mode, leave cursors untouched so events are still
+        # eligible when switching to active mode. In active mode, if the sync
+        # crashed during notifications above, the cursor stays at prior_cursor
+        # and the next run will re-fetch and re-notify those events.
+        if policy.mode in {RunMode.DRY_RUN, RunMode.OBSERVER}:
+            cursor_after = prior_cursor
+            logger.info(
+                "Skipping GitHub cursor advancement in non-active mode",
+                extra={"mode": policy.mode.value, "prior_cursor": prior_cursor.isoformat()},
             )
-        if cursor_after > prior_cursor:
-            self.storage.set_cursor("github", cursor_after)
-        # A cut-short repo listing hides which repos were read, so keep every restart point.
-        if retry_supported and not repo_listing_incomplete:
-            _clear_repo_retry_cursors(self.storage, incomplete_repos, retry_from)
+        else:
+            if retry_supported:
+                _save_repo_retry_cursors(
+                    self.storage,
+                    incomplete_repos,
+                    retry_from,
+                    prior_cursor,
+                    period_start,
+                    logger,
+                )
+            if cursor_after > prior_cursor:
+                self.storage.set_cursor("github", cursor_after)
+            # A cut-short repo listing hides which repos were read, so keep every restart point.
+            if retry_supported and not repo_listing_incomplete:
+                _clear_repo_retry_cursors(self.storage, incomplete_repos, retry_from)
 
         if not issues and not prs and not contributions:
             logging.getLogger("Planning").info(
