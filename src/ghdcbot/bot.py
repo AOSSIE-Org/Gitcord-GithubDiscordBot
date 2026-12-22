@@ -65,9 +65,11 @@ from ghdcbot.engine.open_prs import (
     list_open_prs_for_author,
 )
 from ghdcbot.engine.pr_context import (
+    MAX_PR_PREVIEW_URLS,
+    PRPreviewRateLimiter,
     build_pr_embed,
     fetch_pr_context,
-    parse_pr_url,
+    parse_pr_urls,
 )
 from ghdcbot.engine.pr_list import (
     clamp_pr_list_args,
@@ -1710,70 +1712,108 @@ def run_bot(config_path: str) -> None:
             getattr(member, "name", "?"),
         )
 
+    pr_preview_rate_limiter = PRPreviewRateLimiter()
+
     @client.event
     async def on_message(message: discord.Message) -> None:
         """Handle passive PR URL detection in configured channels."""
-        # Ignore bot messages
-        if message.author.bot:
+        # Ignore bot messages and DMs / other guilds
+        if getattr(message.author, "bot", False):
             return
-        
+        msg_guild = getattr(message, "guild", None)
+        if msg_guild is None or str(msg_guild.id) != str(guild_id):
+            return
+
         # Check if passive detection is enabled
         pr_preview_channels = getattr(config.discord, "pr_preview_channels", None)
         if not pr_preview_channels:
             return
-        
+
         # Check if message is in a configured channel
         channel_name = message.channel.name if hasattr(message.channel, "name") else None
         if channel_name not in pr_preview_channels:
             return
-        
-        # Look for PR URLs in message content
+
+        # Extract capped, validated PR URLs scoped to configured org and repo filter
         content = message.content or ""
-        parsed = parse_pr_url(content)
-        if not parsed:
+        configured_org = (getattr(config.github, "org", "") or "").strip().lower()
+        repo_filter = getattr(config.github, "repos", None)
+        candidates = [
+            (owner, repo, pr_number)
+            for owner, repo, pr_number in parse_pr_urls(content, limit=MAX_PR_PREVIEW_URLS)
+            if configured_org
+            and owner.lower() == configured_org
+            and is_repo_allowed(repo_filter, repo)
+        ]
+        if not candidates:
             return
-        
-        owner, repo, pr_number = parsed
-        
-        # Fetch and send PR preview
-        try:
-            pr, reviews, ci_status, last_commit_time = await asyncio.to_thread(
-                fetch_pr_context, github_adapter, owner, repo, pr_number
-            )
-        except Exception:
-            logger.exception(
-                "Failed to fetch PR context from message",
-                extra={"owner": owner, "repo": repo, "pr_number": pr_number},
-            )
+
+        # Per-(channel, user) cooldown to prevent spam and API quota exhaustion
+        channel_key = str(getattr(message.channel, "id", channel_name or ""))
+        user_key = str(getattr(message.author, "id", ""))
+        if not pr_preview_rate_limiter.allow(channel_key, user_key):
             return
-        
-        if not pr:
-            # Silently fail for passive detection
-            return
-        
-        # Get Discord mention if author is linked
-        author_github = pr.get("user", {}).get("login", "")
-        discord_mention = None
-        if author_github:
-            discord_id = await asyncio.to_thread(
-                resolve_github_to_discord, storage, author_github
+
+        for owner, repo, pr_number in candidates:
+            # Skip private repos before sending anything to Discord
+            get_repo = getattr(github_adapter, "get_repository", None)
+            if callable(get_repo):
+                try:
+                    repo_meta = await asyncio.to_thread(get_repo, owner, repo)
+                    if isinstance(repo_meta, dict) and repo_meta.get("private") is True:
+                        continue
+                except Exception:
+                    logger.debug(
+                        "Skipping passive PR preview: repo visibility check failed",
+                        extra={"owner": owner, "repo": repo},
+                    )
+                    continue
+
+            # Fetch and send PR preview
+            try:
+                pr, reviews, ci_status, last_commit_time = await asyncio.to_thread(
+                    fetch_pr_context, github_adapter, owner, repo, pr_number
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to fetch PR context from message",
+                    extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+                )
+                continue
+
+            if not pr:
+                continue
+
+            base_repo = (pr.get("base") or {}).get("repo") or {}
+            if pr.get("private") is True or base_repo.get("private") is True:
+                continue
+
+            # Get Discord mention if author is linked (offload sync SQLite read)
+            author_github = (pr.get("user") or {}).get("login", "")
+            discord_mention = None
+            if author_github:
+                discord_id = await asyncio.to_thread(
+                    resolve_github_to_discord, storage, author_github
+                )
+                if discord_id:
+                    discord_mention = f"<@{discord_id}>"
+
+            # Build and send embed with mentions disabled
+            embed_dict = build_pr_embed(
+                pr=pr,
+                owner=owner,
+                repo=repo,
+                reviews=reviews,
+                ci_status=ci_status,
+                last_commit_time=last_commit_time,
+                discord_mention=discord_mention,
             )
-            if discord_id:
-                discord_mention = f"<@{discord_id}>"
-        
-        # Build and send embed
-        embed_dict = build_pr_embed(
-            pr=pr,
-            owner=owner,
-            repo=repo,
-            reviews=reviews,
-            ci_status=ci_status,
-            last_commit_time=last_commit_time,
-            discord_mention=discord_mention,
-        )
-        
-        embed = discord.Embed.from_dict(embed_dict)
-        await message.channel.send(embed=embed)
+
+            embed = discord.Embed.from_dict(embed_dict)
+            await message.channel.send(
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     @tree.command(
         name="pr-status",
