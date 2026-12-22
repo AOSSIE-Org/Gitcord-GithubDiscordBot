@@ -22,7 +22,7 @@ github:
     write: true
   user_fallback: false
   # Repo allowlist — shared: config/aussie-repos.yaml
-  repos: !include ../aussie-repos.yaml
+  repos: !include aussie-repos.yaml
 
 discord:
   guild_id: "1022871757289422898"

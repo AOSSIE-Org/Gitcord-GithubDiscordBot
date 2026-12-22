@@ -28,17 +28,38 @@ _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 class _ConfigLoader(yaml.SafeLoader):
     """YAML loader with !include relative to the config file directory."""
 
-    def __init__(self, stream, *, config_dir: Path) -> None:
+    def __init__(
+        self,
+        stream,
+        *,
+        config_dir: Path,
+        root_dir: Path,
+        include_stack: frozenset[Path],
+    ) -> None:
         super().__init__(stream)
         self.config_dir = config_dir
+        self.root_dir = root_dir
+        self.include_stack = include_stack
 
 
 def _construct_include(loader: _ConfigLoader, node: yaml.Node) -> Any:
     relative = loader.construct_scalar(node)
+    if not isinstance(relative, str) or not relative.strip():
+        raise ConfigError("!include requires a non-empty relative file path")
+    if Path(relative).is_absolute():
+        raise ConfigError(f"!include must be a relative path: {relative}")
     include_path = (loader.config_dir / relative).resolve()
+    if not include_path.is_relative_to(loader.root_dir):
+        raise ConfigError(f"Included config file is outside the config directory: {relative}")
+    if include_path in loader.include_stack:
+        raise ConfigError(f"Circular !include detected: {relative}")
     if not include_path.is_file():
         raise ConfigError(f"Included config file does not exist: {relative}")
-    return _load_yaml(include_path)
+    return _load_yaml(
+        include_path,
+        root_dir=loader.root_dir,
+        include_stack=loader.include_stack | {include_path},
+    )
 
 
 _ConfigLoader.add_constructor("!include", _construct_include)
@@ -68,12 +89,31 @@ def _sanitize_windows_yaml_paths(content: str) -> str:
     return re.sub(pattern, _fix_windows_path, content)
 
 
-def _load_yaml(config_path: Path) -> Any:
+def _load_yaml(
+    config_path: Path,
+    *,
+    root_dir: Path | None = None,
+    include_stack: frozenset[Path] = frozenset(),
+) -> Any:
+    config_path = Path(config_path)
     config_dir = config_path.parent
+    # Everything a config file pulls in through !include has to stay inside the
+    # directory of the config file the caller named. Without that boundary an
+    # include could walk out with `../` or an absolute path and read any file
+    # the process can reach.
+    if root_dir is None:
+        root_dir = config_dir.resolve()
+    if not include_stack:
+        include_stack = frozenset({config_path.resolve()})
 
     class Loader(_ConfigLoader):
         def __init__(self, stream) -> None:
-            super().__init__(stream, config_dir=config_dir)
+            super().__init__(
+                stream,
+                config_dir=config_dir,
+                root_dir=root_dir,
+                include_stack=include_stack,
+            )
 
     try:
         content = config_path.read_text(encoding="utf-8")
