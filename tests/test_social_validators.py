@@ -124,6 +124,17 @@ class TestXProfileValidator:
         
         assert result["normalized"] == "user123"
 
+    def test_lowercase_normalization(self):
+        """Should normalize X usernames and display URLs to lowercase."""
+        validator = XProfileValidator()
+        for raw in ("@Alice", "https://x.com/Alice", "Alice"):
+            result = validator.validate(raw)
+            assert result["normalized"] == "alice"
+            assert result["display"] == "https://x.com/alice"
+
+        with pytest.raises(ValueError):
+            validator.validate("İ")
+
 
 class TestLinkedInProfileValidator:
     """Tests for LinkedIn profile validator"""

@@ -78,6 +78,7 @@ class XProfile(BaseModel):
     @field_validator("username")
     @classmethod
     def validate_username(cls, value: str) -> str:
+        value = value.lower()
         if not value or len(value) < 1 or len(value) > 15:
             raise ValueError("X username must be 1-15 characters")
         # Allow only alphanumeric and underscore
