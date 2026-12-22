@@ -83,7 +83,8 @@ class GitHubIdentityReader:
             # valid JSON but not a list, so GitHub wasn't really checked
             return None, ERROR_UNAVAILABLE
 
-        candidates = [g for g in gists[:20] if isinstance(g, dict) and g.get("id")]
+        entries = gists[:20]
+        candidates = [g for g in entries if isinstance(g, dict) and g.get("id")]
 
         # descriptions are already in the list response, so check them all before
         # fetching any gist files
@@ -93,7 +94,8 @@ class GitHubIdentityReader:
                 location = f"gist:{gist['id']}:description"
                 return VerificationMatch(found=True, location=location), None
 
-        worst: str | None = None
+        # entries we can't read mean part of the list was never checked
+        worst: str | None = ERROR_UNAVAILABLE if len(candidates) < len(entries) else None
         for gist in candidates:
             gist_id = gist["id"]
 

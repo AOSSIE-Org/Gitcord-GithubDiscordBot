@@ -264,3 +264,14 @@ def test_gists_payload_not_a_list_is_unavailable_not_code_missing() -> None:
     match = _reader(handler).search_verification_code("octocat", CODE)
     assert match.found is False
     assert match.error == ERROR_UNAVAILABLE
+
+
+def test_gists_list_with_only_malformed_entries_is_unavailable() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        return httpx.Response(200, json=[None])
+
+    match = _reader(handler).search_verification_code("octocat", CODE)
+    assert match.found is False
+    assert match.error == ERROR_UNAVAILABLE
