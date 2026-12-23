@@ -622,6 +622,38 @@ assignments:
     assert parsed == []
 
 
+def test_markdown_sorts_events_by_instant_across_offsets() -> None:
+    earlier = "2026-01-02T00:15:00+02:00"
+    later = "2026-01-01T23:00:00Z"
+    events = [{"event_type": "sync", "timestamp": value} for value in (later, earlier)]
+
+    report = format_audit_markdown(events)
+
+    assert report.index(earlier) < report.index(later)
+
+
+def test_markdown_keeps_undated_and_unparseable_rows() -> None:
+    events = [
+        {"event_type": "sync", "actor_type": "undated"},
+        {"event_type": "sync", "timestamp": "invalid"},
+        {"event_type": "sync", "timestamp": "2026-01-01T00:00:00Z"},
+    ]
+
+    report = format_audit_markdown(events)
+
+    assert report.index("2026-01-01") < report.index("undated") < report.index("invalid")
+
+
+def test_markdown_sorts_maximum_timestamp_before_invalid_rows() -> None:
+    timestamps = ["invalid", "9999-12-31T23:59:59.999999Z", "", "9999-12-31T23:59:59.999999+00:00"]
+    events = [{"timestamp": ts, "actor_type": f"row{i}"} for i, ts in enumerate(timestamps)]
+
+    report = format_audit_markdown(events)
+
+    actors = [line.split(" | ")[1] for line in report.splitlines() if " | row" in line]
+    assert actors == ["row1", "row3", "row0", "row2"]
+
+
 @pytest.mark.parametrize("bad_context", [None, "raw-string", ["unexpected"]])
 def test_audit_export_handles_none_and_non_dict_context(bad_context: object) -> None:
     """filter_audit_events, format_audit_csv, and format_audit_markdown must not crash on None/non-dict context."""

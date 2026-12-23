@@ -75,16 +75,18 @@ from ghdcbot.engine.pr_list import (
     select_recent_prs,
 )
 from ghdcbot.engine.pr_status import (
-    PR_STATUS_MAX_PRS,
-    fetch_all_open_pr_health,
     fetch_pr_health,
     filter_repo_suggestions,
-    format_all_pr_status,
     format_single_pr_status,
     get_configured_repo_names,
     get_repo_suggestions,
     is_repo_allowed,
     resolve_repo_for_pr,
+    sanitize_discord_title,
+)
+from ghdcbot.engine.repo_health import (
+    compute_repo_health,
+    format_repo_health_embed,
 )
 from ghdcbot.engine.social_profiles import SocialProfileService
 from ghdcbot.help_link import (
@@ -100,11 +102,17 @@ from ghdcbot.help_link import (
 )
 from ghdcbot.logging.setup import configure_logging
 from ghdcbot.plugins.registry import build_adapter
+from ghdcbot.pr_status_dashboard import (
+    PRStatusView,
+    build_pr_status_initial_embed,
+    send_single_pr_status,
+)
 
 SLASH_CMD_SYNC = "sync"
 SLASH_CMD_PR_STATUS = "pr-status"
 SLASH_CMD_CREATE_ISSUE = "create-issue"
 SLASH_CMD_HELP_LINK = HELP_LINK_COMMAND_NAME
+SLASH_CMD_REPO_HEALTH = "repo-health"
 
 logger = logging.getLogger("ghdcbot.bot")
 
@@ -539,7 +547,13 @@ class PRStatusModal(discord.ui.Modal, title="Check Specific PR"):
         finally:
             _release_pr_status_fetch(user_id)
 
-    async def _lookup(self, interaction: discord.Interaction, pr_num: int) -> None:
+    async def _lookup(
+        self,
+        interaction: discord.Interaction,
+        pr_num: int,
+        *,
+        use_embed: bool = False,
+    ) -> None:
         repo_name, err = await resolve_repo_for_pr(
             self.config, self.github_adapter, pr_num, repo=self.repo
         )
@@ -585,7 +599,7 @@ class PRStatusModal(discord.ui.Modal, title="Check Specific PR"):
                 logging.getLogger("ghdcbot.bot").debug("Failed to fetch issue details for fallback check: %s", exc)
 
             if issue_info and "pull_request" not in issue_info:
-                issue_title = (issue_info.get("title") or "").strip()
+                issue_title = sanitize_discord_title((issue_info.get("title") or "").strip())
                 issue_state = issue_info.get("state") or "unknown"
                 state_label = "Closed 🔴" if issue_state == "closed" else "Open 🟢"
                 await interaction.followup.send(
@@ -603,111 +617,12 @@ class PRStatusModal(discord.ui.Modal, title="Check Specific PR"):
             )
             return
 
+        if use_embed:
+            await send_single_pr_status(interaction, health, self.config.github.org)
+            return
+
         message = format_single_pr_status(health, self.config.github.org)
         await interaction.followup.send(message, ephemeral=True, suppress_embeds=True)
-
-
-class PRStatusView(discord.ui.View):
-    def __init__(self, repo: str | None, config: Any, github_adapter: Any, timeout: float = 300.0) -> None:
-        super().__init__(timeout=timeout)
-        self.repo = repo
-        self.config = config
-        self.github_adapter = github_adapter
-        self.skip = 0
-        self.total = 0
-        self.message: discord.Message | None = None
-        self._sync_next_button()
-
-    def _sync_next_button(self) -> None:
-        for item in self.children:
-            if isinstance(item, discord.ui.Button) and item.custom_id == "pr_status_next_page":
-                item.disabled = self.total <= 0 or (self.skip + PR_STATUS_MAX_PRS) >= self.total
-                break
-
-    async def _send_dashboard(self, interaction: discord.Interaction, *, skip: int) -> None:
-        user_id = interaction.user.id
-        refusal = _claim_pr_status_fetch(user_id)
-        if refusal:
-            await interaction.response.send_message(refusal, ephemeral=True)
-            return
-        try:
-            await interaction.response.defer(ephemeral=True)
-            await self._fetch_and_send_dashboard(interaction, skip=skip)
-        finally:
-            _release_pr_status_fetch(user_id)
-
-    async def _fetch_and_send_dashboard(self, interaction: discord.Interaction, *, skip: int) -> None:
-        notification_config = getattr(self.config.discord, "notifications", None)
-        coderabbit_logins = (
-            getattr(notification_config, "coderabbit_bot_logins", None) if notification_config else None
-        )
-
-        try:
-            statuses, total = await asyncio.to_thread(
-                fetch_all_open_pr_health,
-                self.github_adapter,
-                self.config.github.org,
-                coderabbit_logins,
-                PR_STATUS_MAX_PRS,
-                skip,
-                self.repo,
-            )
-        except Exception:
-            logging.getLogger("ghdcbot.bot").exception("Failed to fetch all open PR health")
-            await interaction.followup.send(
-                "❌ Error fetching PR dashboard. Please try again later.",
-                ephemeral=True,
-            )
-            return
-
-        self.skip = skip
-        self.total = total
-        self._sync_next_button()
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except Exception:
-                logging.getLogger("ghdcbot.bot").debug(
-                    "Could not refresh PRStatusView buttons after dashboard fetch",
-                    exc_info=True,
-                )
-
-        messages = format_all_pr_status(
-            statuses, self.config.github.org, skip=skip, total=total
-        )
-        for msg in messages:
-            await interaction.followup.send(msg, ephemeral=True, suppress_embeds=True)
-
-    @discord.ui.button(label="Show All Open PRs", style=discord.ButtonStyle.primary, emoji="📄")
-    async def show_all(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self._send_dashboard(interaction, skip=0)
-
-    @discord.ui.button(
-        label="Next page",
-        style=discord.ButtonStyle.secondary,
-        emoji="➡️",
-        custom_id="pr_status_next_page",
-        disabled=True,
-    )
-    async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self._send_dashboard(interaction, skip=self.skip + PR_STATUS_MAX_PRS)
-
-    @discord.ui.button(label="Check Specific PR", style=discord.ButtonStyle.secondary, emoji="🔍")
-    async def specific_pr(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(PRStatusModal(self.repo, self.config, self.github_adapter))
-
-    async def on_timeout(self) -> None:
-        for item in self.children:
-            item.disabled = True
-        if self.message is None:
-            return
-        try:
-            await self.message.edit(view=self)
-        except Exception:
-            logging.getLogger("ghdcbot.bot").debug(
-                "Could not disable PRStatusView after timeout",
-                exc_info=True,
-            )
 
 
 async def handle_app_command_error(
@@ -905,7 +820,12 @@ def run_bot(config_path: str) -> None:
         if getattr(config, "identity", None) is not None:
             max_age_days = getattr(config.identity, "verified_max_age_days", None)
         try:
-            claim = service.create_claim(discord_user_id, github_username, max_age_days=max_age_days)
+            claim = await asyncio.to_thread(
+                service.create_claim,
+                discord_user_id,
+                github_username,
+                max_age_days=max_age_days,
+            )
         except ValueError as e:
             await interaction.followup.send(
                 f"Cannot create link: {e}",
@@ -917,7 +837,7 @@ def run_bot(config_path: str) -> None:
             service=service,
             storage=storage,
             discord_user_id=discord_user_id,
-            github_user=github_username,
+            github_user=claim.github_user,
             profile_settings_url=profile_settings_url,
         )
         await interaction.followup.send(embed=embed, view=view, ephemeral=True)
@@ -1771,21 +1691,60 @@ def run_bot(config_path: str) -> None:
     )
     @app_commands.describe(
         repo="Repository name (optional; auto-detected from config if omitted)",
+        pr_number="Pull Request number (optional; checks specific PR if provided)",
     )
     @app_commands.checks.cooldown(1, 5.0)
     @app_commands.check(command_permission_check(SLASH_CMD_PR_STATUS, allow_all_by_default=True))
     async def pr_status_cmd(
         interaction: discord.Interaction,
         repo: str | None = None,
+        pr_number: int | None = None,
     ) -> None:
         """Show health status of a pull request or all open PRs."""
-        repo_display = f"`{repo}`" if repo else "auto-detected repository"
-        view = PRStatusView(repo, config, github_adapter)
-        await interaction.response.send_message(
-            f"Select an option for **{repo_display}** (or the org dashboard):",
-            view=view,
-            ephemeral=True
-        )
+        cleaned_repo = repo.strip() if repo and repo.strip() else None
+        if cleaned_repo is not None:
+            repo_filter = cfg_get(cfg_get(config, "github"), "repos")
+            if not is_repo_allowed(repo_filter, cleaned_repo):
+                await interaction.response.send_message(
+                    f"❌ Repository **{cleaned_repo}** is not allowed by Gitcord configuration.",
+                    ephemeral=True,
+                )
+                return
+
+        if pr_number is not None:
+            if pr_number <= 0:
+                await interaction.response.send_message(
+                    "❌ PR number must be a positive integer.", ephemeral=True
+                )
+                return
+            user_id = interaction.user.id
+            refusal = _claim_pr_status_fetch(user_id)
+            if refusal:
+                await interaction.response.send_message(refusal, ephemeral=True)
+                return
+            try:
+                await interaction.response.defer(ephemeral=True)
+                modal = PRStatusModal(cleaned_repo, config, github_adapter)
+                await modal._lookup(interaction, pr_number, use_embed=True)
+            finally:
+                _release_pr_status_fetch(user_id)
+            return
+
+        repo_display = f"`{cleaned_repo}`" if cleaned_repo else "auto-detected repository"
+        view = PRStatusView(cleaned_repo, config, github_adapter)
+        initial_embed = build_pr_status_initial_embed(cleaned_repo, config.github.org)
+        try:
+            await interaction.response.send_message(
+                embed=initial_embed,
+                view=view,
+                ephemeral=True,
+            )
+        except Exception:
+            await interaction.response.send_message(
+                f"Select an option for **{repo_display}** (or the org dashboard):",
+                view=view,
+                ephemeral=True,
+            )
         try:
             view.message = await interaction.original_response()
         except Exception:
@@ -1802,6 +1761,49 @@ def run_bot(config_path: str) -> None:
             current,
             suggestions,
         )
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
+
+    @tree.command(
+        name=SLASH_CMD_REPO_HEALTH,
+        description="Show repository throughput, review/merge latency, and contributor retention",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        repo="Repository name (optional; shows org-wide metrics when omitted)",
+        days="Lookback window in days (7-180, default 30)",
+    )
+    @app_commands.checks.cooldown(1, 10.0)
+    @app_commands.check(command_permission_check(SLASH_CMD_REPO_HEALTH, allow_all_by_default=False))
+    async def repo_health_cmd(
+        interaction: discord.Interaction,
+        repo: str | None = None,
+        days: app_commands.Range[int, 7, 180] = 30,
+    ) -> None:
+        clean_repo = repo.strip() if isinstance(repo, str) and repo.strip() else None
+        if clean_repo and not is_repo_allowed(getattr(config.github, "repos", None), clean_repo):
+            await interaction.response.send_message(
+                f"❌ Repository `{clean_repo}` is not allowed by Gitcord configuration.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        report = await asyncio.to_thread(
+            compute_repo_health,
+            storage,
+            org=config.github.org,
+            repo=clean_repo,
+            days=days,
+            repo_filter=getattr(config.github, "repos", None),
+        )
+        embed = discord.Embed.from_dict(format_repo_health_embed(report))
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @repo_health_cmd.autocomplete("repo")
+    async def repo_health_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        suggestions = await get_repo_suggestions(config, github_adapter, current)
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 
     @tree.command(
@@ -2289,7 +2291,16 @@ def run_bot(config_path: str) -> None:
 
         await interaction.response.defer(ephemeral=True)
         
-        assignees = [a for a in (assignee_1, assignee_2, assignee_3) if a is not None]
+        assignees = []
+        seen_discord_ids: set[str] = set()
+        for candidate in (assignee_1, assignee_2, assignee_3):
+            if candidate is None:
+                continue
+            candidate_id = str(candidate.id)
+            if candidate_id not in seen_discord_ids:
+                seen_discord_ids.add(candidate_id)
+                assignees.append(candidate)
+
         github_assignees = []
         for assignee in assignees:
             github_username = resolve_discord_to_github(storage, str(assignee.id))
