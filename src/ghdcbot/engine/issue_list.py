@@ -128,6 +128,11 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
         raise ValueError("max_chars must be at least 1")
 
     continuation = "*(continued)*"
+    non_empty_indexes = [index for index, line in enumerate(lines) if line]
+    if not non_empty_indexes:
+        return [""]
+    first_non_empty = non_empty_indexes[0]
+    last_non_empty = non_empty_indexes[-1]
 
     chunks: list[str] = []
     current: list[str] = []
@@ -137,13 +142,20 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
         nonlocal current, current_len
         if not current:
             return
-        chunks.append("\n".join(current).rstrip())
+        chunks.append("\n".join(current).rstrip("\n"))
         current = []
         current_len = 0
 
-    for raw_line in lines:
+    for index, raw_line in enumerate(lines):
         line = raw_line
+        if not line and (index <= first_non_empty or index >= last_non_empty):
+            continue
         if not line:
+            if current and current_len + 1 <= limit:
+                current.append(line)
+                current_len += 1
+            else:
+                flush()
             continue
         if len(line) > limit:
             line = line[: limit - 1] + "…" if limit > 1 else "…"
