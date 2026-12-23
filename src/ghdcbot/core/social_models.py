@@ -83,7 +83,7 @@ class XProfile(BaseModel):
         # Allow only alphanumeric and underscore
         if not all(c.isalnum() or c == "_" for c in value):
             raise ValueError("X username can only contain letters, numbers, and underscores")
-        return value
+        return value.lower()
     
     def display_url(self) -> str:
         return f"https://x.com/{self.username}"

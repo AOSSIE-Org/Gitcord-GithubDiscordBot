@@ -6,7 +6,7 @@ Unit tests for X/Twitter, LinkedIn, Bluesky, and Mastodon profile validators
 
 import pytest
 
-from ghdcbot.core.social_models import LinkedInProfile, parse_linkedin_profile_url
+from ghdcbot.core.social_models import LinkedInProfile, XProfile, parse_linkedin_profile_url
 from ghdcbot.core.social_validators import (
     XProfileValidator,
     LinkedInProfileValidator,
@@ -123,6 +123,31 @@ class TestXProfileValidator:
         result = validator.validate("user123")
         
         assert result["normalized"] == "user123"
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Alice", "alice"),
+            ("@Alice", "alice"),
+            ("https://x.com/Alice", "alice"),
+            ("https://twitter.com/AlIcE_123", "alice_123"),
+        ],
+    )
+    def test_lowercase_username_normalization(self, raw, expected):
+        """Should lowercase mixed-case usernames and display URLs"""
+        validator = XProfileValidator()
+        result = validator.validate(raw)
+
+        assert result["normalized"] == expected
+        assert result["display"] == f"https://x.com/{expected}"
+        assert result["platform"] == "x"
+
+    def test_x_profile_model_lowercases_username(self):
+        """XProfile model should normalize username to lowercase"""
+        profile = XProfile(username="Alice_123")
+
+        assert profile.username == "alice_123"
+        assert profile.display_url() == "https://x.com/alice_123"
 
 
 class TestLinkedInProfileValidator:
