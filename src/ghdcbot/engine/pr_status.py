@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
-from ghdcbot.engine.notifications import _sanitize_discord_title
+from ghdcbot.engine.notifications import _sanitize_discord_title, is_completed_checklist_only
 from ghdcbot.engine.pr_context import current_review_states
 
 logger = logging.getLogger(__name__)
@@ -260,14 +260,17 @@ class PRHealthStatus:
     coderabbit_comment_count: int
     is_draft: bool
     state: str = "open"  # "open" | "merged" | "closed"
+    data_unavailable: bool = False
 
     @property
     def health_indicator(self) -> str:
-        """Compute overall health: safe_to_merge | needs_attention | blocked | draft | merged | closed."""
+        """Compute overall health: safe_to_merge | needs_attention | blocked | draft | merged | closed | unavailable."""
         if self.state == "merged":
             return "merged"
         if self.state == "closed":
             return "closed"
+        if self.data_unavailable:
+            return "unavailable"
         if self.is_draft:
             return "draft"
         # Blocked conditions: CI failing or merge conflicts
@@ -334,11 +337,43 @@ def fetch_pr_health(
             state=state,
         )
 
+    # CI status from check runs
+    head_sha = (pr.get("head") or {}).get("sha")
+    ci_status = "unknown"
+    if head_sha:
+        check_runs = github_adapter.get_pull_request_check_runs(
+            owner, repo, head_sha
+        )
+        ci_status = _compute_ci_status(check_runs)
+
     # Reviews (separate human reviews and bot reviews)
     bot_logins = coderabbit_bot_logins or _DEFAULT_CODERABBIT_BOT_LOGINS
     bot_logins_lower = [x.strip().lower() for x in bot_logins if x]
 
     reviews = github_adapter.get_pull_request_reviews(owner, repo, pr_number)
+    if reviews is None or getattr(reviews, "incomplete", False):
+        logger.warning(
+            "Failed or incomplete reviews read for PR health; returning unavailable health result",
+            extra={"repo": repo, "pr_number": pr_number},
+        )
+        return PRHealthStatus(
+            repo=repo,
+            number=pr_number,
+            title=(pr.get("title") or "Untitled").strip(),
+            author=user.get("login") or "unknown",
+            html_url=pr.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pr_number}",
+            ci_status=ci_status,
+            mergeable=pr.get("mergeable"),
+            review_state="unknown",
+            approved_count=0,
+            changes_requested_count=0,
+            has_coderabbit_comments=False,
+            coderabbit_comment_count=0,
+            is_draft=bool(pr.get("draft", False)),
+            state="open",
+            data_unavailable=True,
+        )
+
     human_reviews = [
         r for r in reviews
         if ((r.get("user") or {}).get("login") or "").strip().lower() not in bot_logins_lower
@@ -366,15 +401,6 @@ def fetch_pr_health(
     else:
         review_state = "awaiting_review"
 
-    # CI status from check runs
-    head_sha = (pr.get("head") or {}).get("sha")
-    ci_status = "unknown"
-    if head_sha:
-        check_runs = github_adapter.get_pull_request_check_runs(
-            owner, repo, head_sha
-        )
-        ci_status = _compute_ci_status(check_runs)
-
     # Check if latest CodeRabbit review is APPROVED
     coderabbit_approved = False
     if coderabbit_reviews:
@@ -385,6 +411,7 @@ def fetch_pr_health(
 
     # CodeRabbit inline review comments & unresolved review threads
     coderabbit_count = 0
+    comments_unavailable = False
     if not coderabbit_approved:
         # First check GraphQL review threads (returns list of threads if supported/available, None on error)
         get_threads = getattr(github_adapter, "get_pull_request_review_threads", None)
@@ -399,6 +426,31 @@ def fetch_pr_health(
                 )
                 raw_threads = None
         if isinstance(raw_threads, list):
+            if bool(
+                getattr(raw_threads, "incomplete", False)
+                or getattr(raw_threads, "truncated", False)
+            ):
+                logger.debug(
+                    "Incomplete review threads read for PR health; returning unavailable health result",
+                    extra={"repo": repo, "pr_number": pr_number},
+                )
+                return PRHealthStatus(
+                    repo=repo,
+                    number=pr_number,
+                    title=(pr.get("title") or "Untitled").strip(),
+                    author=user.get("login") or "unknown",
+                    html_url=pr.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pr_number}",
+                    ci_status=ci_status,
+                    mergeable=pr.get("mergeable"),
+                    review_state=review_state,
+                    approved_count=approved_count,
+                    changes_requested_count=changes_requested_count,
+                    has_coderabbit_comments=False,
+                    coderabbit_comment_count=0,
+                    is_draft=bool(pr.get("draft", False)),
+                    state="open",
+                    data_unavailable=True,
+                )
             for t in raw_threads:
                 if isinstance(t, dict):
                     authors = t.get("authors") or []
@@ -411,7 +463,9 @@ def fetch_pr_health(
             if callable(get_comments):
                 try:
                     comments = get_comments(owner, repo, pr_number)
-                    if isinstance(comments, list):
+                    if comments is None:
+                        comments_unavailable = True
+                    elif isinstance(comments, list):
                         coderabbit_count = sum(
                             1
                             for c in comments
@@ -419,6 +473,7 @@ def fetch_pr_health(
                             and _is_active_coderabbit_comment(c, bot_logins_lower, head_sha)
                         )
                 except Exception as exc:
+                    comments_unavailable = True
                     logger.debug(
                         "Failed to fetch review comments for PR health",
                         extra={"repo": repo, "pr_number": pr_number, "error": str(exc)},
@@ -440,6 +495,7 @@ def fetch_pr_health(
         coderabbit_comment_count=coderabbit_count,
         is_draft=bool(pr.get("draft", False)),
         state="open",
+        data_unavailable=comments_unavailable,
     )
 
 
@@ -509,6 +565,7 @@ _HEALTH_EMOJI = {
     "needs_attention": "🟡",
     "blocked": "🔴",
     "draft": "⬜",
+    "unavailable": "⚠️",
 }
 HEALTH_EMOJI = _HEALTH_EMOJI
 
@@ -551,6 +608,7 @@ _HEALTH_LABEL = {
     "draft": "⬜ Draft",
     "merged": "🟣 Merged",
     "closed": "🔴 Closed",
+    "unavailable": "⚠️ Unavailable (review/thread data incomplete)",
 }
 HEALTH_LABEL = _HEALTH_LABEL
 
@@ -561,6 +619,7 @@ _HEALTH_SORT_ORDER = {
     "needs_attention": 1,
     "safe_to_merge": 2,
     "draft": 3,
+    "unavailable": 4,
 }
 HEALTH_SORT_ORDER = _HEALTH_SORT_ORDER
 
@@ -574,7 +633,7 @@ def sort_and_count_pr_statuses(
         statuses,
         key=lambda s: (_HEALTH_SORT_ORDER.get(s.health_indicator, 99), s.repo, s.number),
     )
-    counts = {"safe_to_merge": 0, "needs_attention": 0, "blocked": 0, "draft": 0}
+    counts = {"safe_to_merge": 0, "needs_attention": 0, "blocked": 0, "draft": 0, "unavailable": 0}
     for s in sorted_statuses:
         counts[s.health_indicator] = counts.get(s.health_indicator, 0) + 1
     if filter_health:
@@ -609,7 +668,9 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
     lines.append(f"{ci_emoji} **CI:** {ci_label}")
 
     # CodeRabbit
-    if status.has_coderabbit_comments:
+    if status.data_unavailable:
+        lines.append("⚠️ **CodeRabbit:** Unavailable (review/thread data incomplete)")
+    elif status.has_coderabbit_comments:
         lines.append(
             f"🟡 **CodeRabbit:** {status.coderabbit_comment_count} suggestion"
             f"{'s' if status.coderabbit_comment_count != 1 else ''} pending"
@@ -627,7 +688,11 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
 
     # Reviews
     review_emoji = _REVIEW_EMOJI.get(status.review_state, "❓")
-    review_label = _REVIEW_LABEL.get(status.review_state, "Unknown")
+    review_label = (
+        "Unavailable (read failed or incomplete)"
+        if status.data_unavailable and status.review_state == "unknown"
+        else _REVIEW_LABEL.get(status.review_state, "Unknown")
+    )
     review_detail = review_label
     if status.approved_count > 0:
         review_detail += f" ({status.approved_count} approval{'s' if status.approved_count != 1 else ''})"
@@ -739,6 +804,8 @@ def format_all_pr_status(
         summary_parts.append(f"🟢 {counts['safe_to_merge']} safe to merge")
     if counts["draft"] > 0:
         summary_parts.append(f"⬜ {counts['draft']} draft")
+    if counts.get("unavailable", 0) > 0:
+        summary_parts.append(f"⚠️ {counts['unavailable']} unavailable")
     if summary_parts:
         header_lines.append(" · ".join(summary_parts))
     if partial_loaded is not None and overall_total > partial_loaded:
@@ -769,7 +836,9 @@ def format_all_pr_status(
             ci_emoji = _CI_EMOJI.get(s.ci_status, "❓")
             detail_parts.append(f"CI {ci_emoji}")
 
-            if s.review_state == "approved":
+            if s.data_unavailable and s.review_state == "unknown":
+                detail_parts.append("Reviews: unavailable")
+            elif s.review_state == "approved":
                 detail_parts.append("Reviews ✅")
             elif s.review_state == "changes_requested":
                 detail_parts.append("Reviews: changes requested")
@@ -783,7 +852,9 @@ def format_all_pr_status(
             elif s.mergeable is True:
                 detail_parts.append("Mergeable ✅")
 
-            if s.has_coderabbit_comments:
+            if s.data_unavailable:
+                detail_parts.append("CodeRabbit: unavailable")
+            elif s.has_coderabbit_comments:
                 detail_parts.append(f"CodeRabbit: {s.coderabbit_comment_count} pending")
 
             if s.is_draft:
@@ -879,10 +950,8 @@ def _is_active_coderabbit_comment(
     if comment.get("resolved") is True or comment.get("is_resolved") is True:
         return False
 
-    # Body check: if CodeRabbit marked the item resolved
-    body = (comment.get("body") or "").strip()
-    if "[x]" in body and "[ ]" not in body:
-        # All checklist items were resolved
+    # Body check: if CodeRabbit marked all checklist items resolved without active text
+    if is_completed_checklist_only(comment.get("body") or ""):
         return False
 
     return True
