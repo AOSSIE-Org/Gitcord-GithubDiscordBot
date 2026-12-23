@@ -143,6 +143,8 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
 
     for raw_line in lines:
         line = raw_line
+        if not line:
+            continue
         if len(line) > limit:
             line = line[: limit - 1] + "…" if limit > 1 else "…"
 

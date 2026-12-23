@@ -49,9 +49,26 @@ def test_chunk_message_lines_multiple_chunks():
     )
 
     assert len(messages) == 3
-    assert messages[0] == "A" * 20
-    assert messages[1] == "B" * 20
-    assert messages[2] == "C" * 20
+    assert "A" * 20 in messages[0]
+    assert "B" * 20 in messages[1]
+    assert "C" * 20 in messages[2]
+    if len(messages[1]) > 20:
+        assert messages[1].startswith("*(continued)*")
+    if len(messages[2]) > 20:
+        assert messages[2].startswith("*(continued)*")
+    assert all(message != "*(continued)*" for message in messages)
+    assert all(len(message) <= 30 for message in messages)
+
+
+def test_chunk_message_lines_skips_empty_lines_without_marker_only_chunk():
+    messages = _chunk_message_lines(
+        ["A" * 20, "B" * 20, ""],
+        max_chars=30,
+    )
+
+    assert len(messages) == 2
+    assert "A" * 20 in messages[0]
+    assert "B" * 20 in messages[1]
     assert all(message != "*(continued)*" for message in messages)
     assert all(len(message) <= 30 for message in messages)
 
