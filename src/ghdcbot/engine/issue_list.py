@@ -137,14 +137,16 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
+    pending_continuation = False
 
     def flush() -> None:
-        nonlocal current, current_len
+        nonlocal current, current_len, pending_continuation
         if not current:
             return
         chunks.append("\n".join(current).rstrip("\n"))
         current = []
         current_len = 0
+        pending_continuation = True
 
     for index, raw_line in enumerate(lines):
         line = raw_line
@@ -160,15 +162,31 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
         if len(line) > limit:
             line = line[: limit - 1] + "…" if limit > 1 else "…"
 
+        if pending_continuation:
+            pending_continuation = False
+            if len(continuation) + 1 + len(line) <= limit:
+                current = [continuation]
+                current_len = len(continuation)
+                current.append(line)
+                current_len += 1 + len(line)
+                continue
+            current = [line]
+            current_len = len(line)
+            continue
+
         add_len = len(line) + (1 if current else 0)
         if current and current_len + add_len > limit:
             flush()
-            if line and len(continuation) + 1 + len(line) <= limit:
+            pending_continuation = False
+            if len(continuation) + 1 + len(line) <= limit:
                 current = [continuation]
                 current_len = len(continuation)
-                add_len = len(line) + 1
-            else:
-                add_len = len(line)
+                current.append(line)
+                current_len += 1 + len(line)
+                continue
+            current = [line]
+            current_len = len(line)
+            continue
 
         if current:
             current.append(line)

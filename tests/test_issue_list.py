@@ -26,6 +26,24 @@ def test_chunk_message_lines_reproduced_character_limit():
     assert len(messages[1]) <= 1900
 
 
+def test_chunk_message_lines_full_chunk_preserves_continuation_marker():
+    messages = _chunk_message_lines(["A" * 1900, "", "B"], max_chars=1900)
+
+    assert messages == ["A" * 1900, "*(continued)*\nB"]
+    assert all(len(message) <= 1900 for message in messages)
+
+
+def test_chunk_message_lines_multiple_blank_separators_preserve_marker():
+    messages = _chunk_message_lines(
+        ["A" * 1900, "", "", "B"],
+        max_chars=1900,
+    )
+
+    assert messages == ["A" * 1900, "*(continued)*\nB"]
+    assert all(message != "*(continued)*" for message in messages)
+    assert all(len(message) <= 1900 for message in messages)
+
+
 def test_chunk_message_lines_preserves_interior_blank_line():
     messages = _chunk_message_lines(["header", "", "issue"], max_chars=100)
 
@@ -129,6 +147,13 @@ def test_chunk_message_lines_never_exceeds_custom_limit():
     for lines, max_chars in cases:
         messages = _chunk_message_lines(lines, max_chars=max_chars)
         assert all(len(message) <= max_chars for message in messages)
+
+
+def test_chunk_message_lines_continuation_marker_uses_available_space():
+    messages = _chunk_message_lines(["A" * 14, "", "BB"], max_chars=16)
+
+    assert messages == ["A" * 14, "*(continued)*\nBB"]
+    assert all(len(message) <= 16 for message in messages)
 
 
 @pytest.mark.parametrize("max_chars", [0, -1])
