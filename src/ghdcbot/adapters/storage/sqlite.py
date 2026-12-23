@@ -1460,6 +1460,14 @@ class SqliteStorage:
         verified_int = 1 if verified else 0
         
         with self._connect() as conn:
+            # SQLite LOWER() only folds ASCII; register Python .lower() so
+            # legacy verified non-ASCII handles (e.g. "É" -> "é") stay verified.
+            conn.create_function(
+                "UNICODE_LOWER",
+                1,
+                lambda s: s.lower() if s is not None else None,
+                deterministic=True,
+            )
             # Preserve existing verified=1 only when the handle is unchanged
             # (case-insensitive) or caller explicitly sets verified=True.
             conn.execute(
@@ -1473,7 +1481,7 @@ class SqliteStorage:
                     display_value = excluded.display_value,
                     verified = CASE
                         WHEN excluded.verified = 1 THEN 1
-                        WHEN LOWER(social_profiles.profile_handle) = LOWER(excluded.profile_handle)
+                        WHEN UNICODE_LOWER(social_profiles.profile_handle) = UNICODE_LOWER(excluded.profile_handle)
                             THEN social_profiles.verified
                         ELSE 0
                     END,

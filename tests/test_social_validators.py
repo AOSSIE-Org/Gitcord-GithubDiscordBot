@@ -149,6 +149,15 @@ class TestXProfileValidator:
         assert profile.username == "alice_123"
         assert profile.display_url() == "https://x.com/alice_123"
 
+    @pytest.mark.parametrize("raw", ["\u0130", "\u0130" * 15])
+    def test_reject_username_invalid_after_lowercasing(self, raw):
+        """Should reject inputs whose lowercased form violates length or character rules"""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate(raw)
+        with pytest.raises(ValueError):
+            XProfile(username=raw)
+
 
 class TestLinkedInProfileValidator:
     """Tests for LinkedIn profile validator"""

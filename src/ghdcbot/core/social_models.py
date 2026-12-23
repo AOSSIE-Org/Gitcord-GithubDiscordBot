@@ -78,12 +78,13 @@ class XProfile(BaseModel):
     @field_validator("username")
     @classmethod
     def validate_username(cls, value: str) -> str:
-        if not value or len(value) < 1 or len(value) > 15:
+        normalized = value.lower()
+        if not normalized or len(normalized) < 1 or len(normalized) > 15:
             raise ValueError("X username must be 1-15 characters")
         # Allow only alphanumeric and underscore
-        if not all(c.isalnum() or c == "_" for c in value):
+        if not all(c.isalnum() or c == "_" for c in normalized):
             raise ValueError("X username can only contain letters, numbers, and underscores")
-        return value.lower()
+        return normalized
     
     def display_url(self) -> str:
         return f"https://x.com/{self.username}"
