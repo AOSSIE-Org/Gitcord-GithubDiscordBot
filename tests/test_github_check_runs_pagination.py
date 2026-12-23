@@ -276,3 +276,49 @@ def test_determine_mentor_signal_incomplete_ci_preserves_contributor_blockers() 
         )
         == "Waiting on reviewer"
     )
+
+
+def test_pending_page1_not_masked_by_success_on_page2() -> None:
+    pr_payload = {
+        "number": 42,
+        "title": "Approved PR",
+        "state": "open",
+        "draft": False,
+        "mergeable": True,
+        "user": {"login": "alice"},
+        "head": {"sha": "abc123"},
+        "html_url": "https://github.com/org/repo/pull/42",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    approved_reviews = [{"user": {"login": "maintainer"}, "state": "APPROVED"}]
+    page1_pending = [{"id": 1, "status": "in_progress", "conclusion": None}]
+    page2_success = [{"id": 2, "status": "completed", "conclusion": "success"}]
+
+    def _responses() -> list[httpx.Response]:
+        return [
+            httpx.Response(200, json=pr_payload, headers={"X-RateLimit-Remaining": "100"}),
+            httpx.Response(200, json=approved_reviews, headers={"X-RateLimit-Remaining": "100"}),
+            httpx.Response(
+                200,
+                json={"total_count": 101, "check_runs": page1_pending},
+                headers={
+                    "X-RateLimit-Remaining": "100",
+                    "Link": '<https://api.github.com/repos/org/repo/commits/abc123/check-runs?per_page=100&page=2>; rel="next"',
+                },
+            ),
+            httpx.Response(
+                200,
+                json={"total_count": 101, "check_runs": page2_success},
+                headers={"X-RateLimit-Remaining": "99"},
+            ),
+        ]
+
+    adapter_health, _ = _adapter_with_responses(_responses())
+    health = fetch_pr_health(adapter_health, "org", "repo", 42)
+    assert health is not None
+    assert health.ci_status == "pending"
+    assert health.health_indicator == "needs_attention"
+
+    adapter_ctx, _ = _adapter_with_responses(_responses())
+    _, _, ci_status, _ = fetch_pr_context(adapter_ctx, "org", "repo", 42)
+    assert ci_status == "pending"
