@@ -240,3 +240,109 @@ def test_write_activity_report(base_config: BotConfig, tmp_path: Path) -> None:
     assert path.exists()
     assert markdown == path.read_text()
     assert "No PR or issue activity" in markdown
+
+
+def test_orchestrator_posts_activity_feed_only_when_discord_mutations_allowed(
+    tmp_path: Path,
+) -> None:
+    from datetime import timedelta
+
+    from ghdcbot.adapters.storage.sqlite import SqliteStorage
+    from ghdcbot.config.models import DiscordConfig, GitHubConfig, PermissionConfig, RuntimeConfig
+    from ghdcbot.core.modes import RunMode
+    from ghdcbot.engine.orchestrator import Orchestrator
+
+    class _FakeGitHubReader:
+        def list_contributions(self, since, repo_since=None):
+            return [
+                ContributionEvent(
+                    github_user="alice",
+                    event_type="pr_opened",
+                    repo="repo-a",
+                    created_at=since + timedelta(minutes=1),
+                    payload={"pr_number": 10, "title": "Fix activity feed"},
+                )
+            ]
+
+        def list_open_issues(self):
+            return []
+
+        def list_open_pull_requests(self):
+            return []
+
+    class _FakeGitHubWriter:
+        def assign_issue(self, owner, repo, issue_number, assignee):
+            pass
+
+        def request_review(self, repo, pr_number, reviewer):
+            pass
+
+    class _FakeDiscordReader:
+        def list_member_roles(self):
+            return {}
+
+    class _FakeDiscordWriter:
+        def __init__(self) -> None:
+            self.messages: list[tuple[str, str]] = []
+
+        def add_role(self, discord_user_id: str, role_name: str) -> None:
+            pass
+
+        def remove_role(self, discord_user_id: str, role_name: str) -> None:
+            pass
+
+        def send_message(self, channel_id: str, content: str) -> bool:
+            self.messages.append((channel_id, content))
+            return True
+
+    run_counter = 0
+
+    def _run_with(mode: RunMode, *, discord_write: bool, channel_id: str | None) -> list[tuple[str, str]]:
+        nonlocal run_counter
+        run_counter += 1
+        data_dir = tmp_path / f"run_{run_counter}"
+        storage = SqliteStorage(str(data_dir))
+        writer = _FakeDiscordWriter()
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                mode=mode,
+                data_dir=str(data_dir),
+                github_adapter="rest",
+                discord_adapter="api",
+                storage_adapter="sqlite",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                token="ghp_test",
+                permissions=PermissionConfig(read=True, write=False),
+            ),
+            discord=DiscordConfig(
+                guild_id="123",
+                token="discord_test",
+                permissions=PermissionConfig(read=True, write=discord_write),
+                activity_channel_id=channel_id,
+            ),
+        )
+        Orchestrator(
+            github_reader=_FakeGitHubReader(),
+            github_writer=_FakeGitHubWriter(),
+            discord_reader=_FakeDiscordReader(),
+            discord_writer=writer,
+            storage=storage,
+            config=cfg,
+        ).run_once()
+        return writer.messages
+
+    # Dry-run and observer must never post to Discord even with discord write=True.
+    assert _run_with(RunMode.DRY_RUN, discord_write=True, channel_id="999") == []
+    assert _run_with(RunMode.OBSERVER, discord_write=True, channel_id="999") == []
+    # Active mode with discord write=False must not post.
+    assert _run_with(RunMode.ACTIVE, discord_write=False, channel_id="999") == []
+    # Active mode with blank channel_id must not post.
+    assert _run_with(RunMode.ACTIVE, discord_write=True, channel_id="   ") == []
+
+    # Active mode with discord write=True posts the activity feed summary.
+    posted = _run_with(RunMode.ACTIVE, discord_write=True, channel_id="999")
+    assert len(posted) == 1
+    assert posted[0][0] == "999"
+    assert "Fix activity feed" in posted[0][1]
