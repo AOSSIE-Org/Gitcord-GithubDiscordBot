@@ -2410,8 +2410,7 @@ def run_bot(config_path: str) -> None:
         discord_user_id = str(interaction.user.id)
         
         # 1. Verify user
-        from ghdcbot.config.models import NotificationConfig
-        from ghdcbot.core.modes import MutationPolicy, RunMode
+        from ghdcbot.core.modes import MutationPolicy
         from ghdcbot.engine.issue_creation import (
             build_created_issue_event,
             build_issue_created_embed,
@@ -2510,11 +2509,11 @@ def run_bot(config_path: str) -> None:
             pr_open_channels = getattr(config.discord, "pr_open_channels", None) or {}
             if pr_open_channels:
                 policy = MutationPolicy(
-                    mode=RunMode.ACTIVE,
-                    github_write_allowed=True,
-                    discord_write_allowed=True,
+                    mode=config.runtime.mode,
+                    github_write_allowed=config.github.permissions.write,
+                    discord_write_allowed=config.discord.permissions.write,
                 )
-                notif_config = getattr(config.discord, "notifications", None) or NotificationConfig()
+                notif_config = config.discord.notifications
                 try:
                     posted = await asyncio.to_thread(
                         send_issue_opened_channel_notification,

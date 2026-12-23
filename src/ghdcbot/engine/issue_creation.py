@@ -158,7 +158,7 @@ def _extract_label_names(raw_labels: Any, fallback_labels: list[str] | None = No
                 names.append(str(label["name"]).strip())
             elif isinstance(label, str) and label.strip():
                 names.append(label.strip())
-    if not names and fallback_labels:
+    if not isinstance(raw_labels, list) and fallback_labels:
         names = [str(lbl).strip() for lbl in fallback_labels if str(lbl or "").strip()]
     return [n for n in names if n]
 
