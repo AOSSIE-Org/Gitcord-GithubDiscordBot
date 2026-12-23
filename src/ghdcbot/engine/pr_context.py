@@ -207,7 +207,7 @@ def determine_mentor_signal(
         return "Waiting on contributor"
     
     if approved_count > 0 and mergeable is True:
-        if ci_status == "incomplete":
+        if ci_status in ("incomplete", "pending"):
             return "Waiting on reviewer"
         return "Ready to merge"
     

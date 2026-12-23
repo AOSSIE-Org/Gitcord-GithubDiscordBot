@@ -320,5 +320,7 @@ def test_pending_page1_not_masked_by_success_on_page2() -> None:
     assert health.health_indicator == "needs_attention"
 
     adapter_ctx, _ = _adapter_with_responses(_responses())
-    _, _, ci_status, _ = fetch_pr_context(adapter_ctx, "org", "repo", 42)
+    pr_ctx, reviews_ctx, ci_status, _ = fetch_pr_context(adapter_ctx, "org", "repo", 42)
     assert ci_status == "pending"
+    assert determine_mentor_signal(pr_ctx, reviews_ctx, ci_status, True) != "Ready to merge"
+    assert determine_mentor_signal(pr_ctx, reviews_ctx, ci_status, True) == "Waiting on reviewer"
