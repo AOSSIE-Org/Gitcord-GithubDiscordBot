@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from ghdcbot.core.models import ContributionEvent
 
@@ -175,6 +176,26 @@ def _parse_created_at(raw_created_at: Any) -> datetime:
     return datetime.now(UTC)
 
 
+def _canonical_repo_name(issue_data: dict[str, Any], fallback_repo: str) -> str:
+    """Extract GitHub's canonical repository name casing from issue_data URLs."""
+    fallback = (fallback_repo or "").strip()
+    repo_url = issue_data.get("repository_url")
+    if isinstance(repo_url, str) and "/repos/" in repo_url:
+        path = urlparse(repo_url).path.strip("/")
+        parts = path.split("/")
+        # Expected: repos/{owner}/{repo}
+        if len(parts) >= 3 and parts[0] == "repos" and parts[2].lower() == fallback.lower():
+            return parts[2]
+    html_url = issue_data.get("html_url")
+    if isinstance(html_url, str) and html_url.strip():
+        path = urlparse(html_url).path.strip("/")
+        parts = path.split("/")
+        # Expected: {owner}/{repo}/issues/{number}
+        if len(parts) >= 3 and parts[1].lower() == fallback.lower():
+            return parts[1]
+    return fallback
+
+
 def build_created_issue_event(
     issue_data: dict[str, Any],
     repo: str,
@@ -188,6 +209,7 @@ def build_created_issue_event(
     if issue_number is None:
         return None
 
+    canonical_repo = _canonical_repo_name(issue_data, repo)
     created_at = _parse_created_at(issue_data.get("created_at"))
     labels = _extract_label_names(issue_data.get("labels"), fallback_labels)
     title = str(issue_data.get("title") or fallback_title or "Untitled")
@@ -195,7 +217,7 @@ def build_created_issue_event(
     return ContributionEvent(
         github_user=creator_github,
         event_type="issue_opened",
-        repo=repo,
+        repo=canonical_repo,
         created_at=created_at,
         payload={
             "issue_number": int(issue_number),

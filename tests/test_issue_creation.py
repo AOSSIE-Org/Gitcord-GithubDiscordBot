@@ -324,6 +324,10 @@ def test_create_issue_posts_channel_announcement_and_tracks_lifecycle(tmp_path: 
     policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
     assert config.discord.notifications is not None
     assert config.discord.notifications.enabled is True
+    assert config.discord.notifications.update_issue_channel_on_lifecycle is True
+    assert config.discord.notifications.issue_assignment is False
+    assert config.discord.notifications.pr_review_requested is False
+    assert config.discord.notifications.pr_merged is False
     updated = update_issue_channel_announcement_for_event(
         close_event,
         storage,
@@ -524,3 +528,52 @@ def test_create_issue_skips_channel_post_when_discord_write_disabled(tmp_path: P
     fake_discord.create_message.assert_not_called()
     interaction.followup.send.assert_awaited_once()
     assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True
+
+
+def test_build_created_issue_event_uses_canonical_repo_name() -> None:
+    issue_data = {
+        "number": 88,
+        "title": "Case test",
+        "repository_url": "https://api.github.com/repos/test-org/My-Repo",
+        "html_url": "https://github.com/test-org/My-Repo/issues/88",
+        "created_at": "2026-12-21T10:00:00Z",
+    }
+    event = build_created_issue_event(issue_data, "my-repo", "alice")
+    assert event is not None
+    assert event.repo == "My-Repo"
+
+
+def test_explicit_null_notifications_does_not_enable_dms(tmp_path: Path) -> None:
+    config = BotConfig.model_validate(
+        {
+            "runtime": {
+                "mode": "active",
+                "data_dir": str(tmp_path),
+                "github_adapter": "ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                "discord_adapter": "ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                "storage_adapter": "ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            },
+            "github": {
+                "org": "test-org",
+                "token": "fake-token",
+                "api_base": "https://api.github.com",
+            },
+            "discord": {
+                "guild_id": "123",
+                "token": "fake-discord-token",
+                "notifications": None,
+            },
+            "assignments": {"review_roles": [], "issue_assignees": ["Mentor"]},
+            "identity_mappings": [],
+        }
+    )
+    notif = config.discord.notifications
+    assert notif.enabled is True
+    assert notif.update_issue_channel_on_lifecycle is True
+    assert notif.issue_assignment is False
+    assert notif.pr_review_requested is False
+    assert notif.pr_review_result is False
+    assert notif.pr_merged is False
+    assert notif.pr_closed is False
+    assert notif.issue_reopened is False
+    assert notif.pr_reopened is False

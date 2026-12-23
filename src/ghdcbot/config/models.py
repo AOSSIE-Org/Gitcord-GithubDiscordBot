@@ -184,6 +184,21 @@ class DigestConfig(BaseModel):
         return value
 
 
+def _omitted_notifications_default() -> NotificationConfig:
+    """Default when discord.notifications is omitted or null: keep lifecycle edits, no DMs."""
+    return NotificationConfig(
+        enabled=True,
+        issue_assignment=False,
+        pr_review_requested=False,
+        pr_review_result=False,
+        pr_merged=False,
+        pr_closed=False,
+        issue_reopened=False,
+        pr_reopened=False,
+        update_issue_channel_on_lifecycle=True,
+    )
+
+
 class DiscordConfig(BaseModel):
     guild_id: str
     token: str
@@ -199,13 +214,13 @@ class DiscordConfig(BaseModel):
     # Repo short name → Discord channel/thread ID for pr_opened / issue_opened channel posts.
     pr_open_channels: dict[str, str] = Field(default_factory=dict)
     # Optional: verified-only GitHub → Discord notifications
-    notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+    notifications: NotificationConfig = Field(default_factory=_omitted_notifications_default)
 
     @field_validator("notifications", mode="before")
     @classmethod
     def _default_notifications(cls, value: Any) -> Any:
         if value is None:
-            return NotificationConfig()
+            return _omitted_notifications_default()
         return value
     # Optional: per-command slash permission (keys: assign-issue, issue-requests, sync, pr-channel, create-issue;
     # pr-channel falls back to the sync rule; create-issue is open to all verified members when omitted).
