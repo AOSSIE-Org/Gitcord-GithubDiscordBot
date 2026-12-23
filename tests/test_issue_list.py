@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from ghdcbot.engine.issue_list import (
+    _chunk_message_lines,
     clamp_issue_limit,
     filter_open_issues,
     format_issue_list_messages,
@@ -12,6 +13,53 @@ from ghdcbot.engine.issue_list import (
     normalize_issue_labels,
     resolve_repo_for_issue,
 )
+
+
+def test_chunk_message_lines_reproduced_character_limit():
+    messages = _chunk_message_lines(["A" * 100, "B" * 1890], max_chars=1900)
+
+    assert len(messages) == 2
+    assert len(messages[0]) == 100
+    assert messages[1].startswith("*(continued)*")
+    assert len(messages[1]) <= 1900
+
+
+def test_chunk_message_lines_continuation_marker_close_to_boundary():
+    messages = _chunk_message_lines(["A", "B" * 16], max_chars=16)
+
+    assert len(messages) == 2
+    assert messages[1].startswith("*(continued)*")
+    assert len(messages[1]) == 16
+
+
+def test_chunk_message_lines_truncates_individually_long_line():
+    messages = _chunk_message_lines(["A" * 30], max_chars=20)
+
+    assert messages == ["A" * 19 + "…"]
+
+
+def test_chunk_message_lines_multiple_chunks():
+    messages = _chunk_message_lines(
+        ["A" * 20, "B" * 20, "C" * 20],
+        max_chars=30,
+    )
+
+    assert len(messages) >= 3
+    assert all(message.startswith("*(continued)*") for message in messages[1:])
+
+
+def test_chunk_message_lines_never_exceeds_custom_limit():
+    cases = [
+        ([], 20),
+        (["A" * 100, "B" * 1890], 1900),
+        (["A" * 50, "B" * 50, "C" * 50], 30),
+        (["A" * 20], 1),
+        (["A" * 20, "B" * 20], 14),
+    ]
+
+    for lines, max_chars in cases:
+        messages = _chunk_message_lines(lines, max_chars=max_chars)
+        assert all(len(message) <= max_chars for message in messages)
 
 
 def test_clamp_issue_limit():
