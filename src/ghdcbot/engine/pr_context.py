@@ -86,9 +86,10 @@ def parse_pr_urls(url: str, *, limit: int = MAX_PR_PREVIEW_URLS) -> list[tuple[s
         if pr_number <= 0:
             continue
         item = (owner, repo, pr_number)
-        if item in seen:
+        dedupe_key = (owner.lower(), repo.lower(), pr_number)
+        if dedupe_key in seen:
             continue
-        seen.add(item)
+        seen.add(dedupe_key)
         results.append(item)
         if len(results) >= limit:
             break

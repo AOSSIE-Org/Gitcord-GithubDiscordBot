@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -42,7 +41,7 @@ def _setup_on_message(
             "state": "open",
             "draft": False,
             "mergeable": True,
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": datetime.now(UTC).isoformat(),
             "user": {"login": "alice"},
             "head": {"sha": "abc123"},
             "base": {"repo": {"private": False}},
@@ -282,3 +281,80 @@ async def test_passive_preview_caps_urls_per_message(tmp_path: Path) -> None:
     assert len(parsed) == MAX_PR_PREVIEW_URLS
     assert parsed[0] == ("testorg", "allowed-repo", 1)
     assert parsed[-1] == ("testorg", "allowed-repo", MAX_PR_PREVIEW_URLS)
+
+    # Also verify cap is enforced through on_message
+    on_message, fake_gh, _ = _setup_on_message(tmp_path)
+    msg = _make_message(urls, user_id=4001)
+    await on_message(msg)
+    assert fake_gh.get_pull_request.call_count == MAX_PR_PREVIEW_URLS
+    assert msg.channel.send.await_count == MAX_PR_PREVIEW_URLS
+
+
+@pytest.mark.asyncio
+async def test_passive_preview_skips_private_pr_without_repo_metadata(tmp_path: Path) -> None:
+    fake_gh = MagicMock(
+        spec=[
+            "get_pull_request",
+            "get_pull_request_reviews",
+            "get_pull_request_check_runs",
+            "get_pull_request_commits",
+        ]
+    )
+    fake_gh.get_pull_request.return_value = {
+        "number": 1,
+        "user": {"login": "alice"},
+        "base": {"repo": {"private": True}},
+    }
+    fake_gh.get_pull_request_reviews.return_value = []
+    fake_gh.get_pull_request_check_runs.return_value = []
+    fake_gh.get_pull_request_commits.return_value = []
+    on_message, fake_gh, _ = _setup_on_message(tmp_path, fake_gh=fake_gh)
+    msg = _make_message("https://github.com/testorg/allowed-repo/pull/1", user_id=5001)
+
+    await on_message(msg)
+
+    fake_gh.get_pull_request.assert_called_once_with("testorg", "allowed-repo", 1)
+    msg.channel.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_passive_preview_filter_runs_before_url_cap(tmp_path: Path) -> None:
+    on_message, fake_gh, _ = _setup_on_message(tmp_path)
+    content = (
+        "https://github.com/otherorg/a/pull/1 "
+        "https://github.com/otherorg/b/pull/2 "
+        "https://github.com/testorg/secret-repo/pull/3 "
+        "https://github.com/testorg/allowed-repo/pull/7"
+    )
+    msg = _make_message(content, user_id=6001)
+
+    await on_message(msg)
+
+    fake_gh.get_pull_request.assert_called_once_with("testorg", "allowed-repo", 7)
+    msg.channel.send.assert_awaited_once()
+
+
+def test_parse_pr_urls_deduplicates_case_insensitively() -> None:
+    from ghdcbot.engine.pr_context import parse_pr_urls
+
+    text = (
+        "https://github.com/testorg/allowed-repo/pull/7 "
+        "https://github.com/TESTORG/Allowed-Repo/pull/7"
+    )
+    assert parse_pr_urls(text, limit=5) == [("testorg", "allowed-repo", 7)]
+
+
+@pytest.mark.asyncio
+async def test_passive_preview_continues_after_send_error(tmp_path: Path) -> None:
+    on_message, fake_gh, _ = _setup_on_message(tmp_path)
+    msg = _make_message(
+        "https://github.com/testorg/allowed-repo/pull/7 "
+        "https://github.com/testorg/allowed-repo/pull/8",
+        user_id=7001,
+    )
+    msg.channel.send.side_effect = [RuntimeError("discord blip"), None]
+
+    await on_message(msg)
+
+    assert fake_gh.get_pull_request.call_count == 2
+    assert msg.channel.send.await_count == 2

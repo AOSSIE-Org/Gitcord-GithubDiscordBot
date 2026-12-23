@@ -1740,11 +1740,11 @@ def run_bot(config_path: str) -> None:
         repo_filter = getattr(config.github, "repos", None)
         candidates = [
             (owner, repo, pr_number)
-            for owner, repo, pr_number in parse_pr_urls(content, limit=MAX_PR_PREVIEW_URLS)
+            for owner, repo, pr_number in parse_pr_urls(content, limit=len(content))
             if configured_org
             and owner.lower() == configured_org
             and is_repo_allowed(repo_filter, repo)
-        ]
+        ][:MAX_PR_PREVIEW_URLS]
         if not candidates:
             return
 
@@ -1792,11 +1792,17 @@ def run_bot(config_path: str) -> None:
             author_github = (pr.get("user") or {}).get("login", "")
             discord_mention = None
             if author_github:
-                discord_id = await asyncio.to_thread(
-                    resolve_github_to_discord, storage, author_github
-                )
-                if discord_id:
-                    discord_mention = f"<@{discord_id}>"
+                try:
+                    discord_id = await asyncio.to_thread(
+                        resolve_github_to_discord, storage, author_github
+                    )
+                    if discord_id:
+                        discord_mention = f"<@{discord_id}>"
+                except Exception:
+                    logger.debug(
+                        "Failed to resolve Discord mention for passive PR preview",
+                        extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+                    )
 
             # Build and send embed with mentions disabled
             embed_dict = build_pr_embed(
@@ -1810,10 +1816,17 @@ def run_bot(config_path: str) -> None:
             )
 
             embed = discord.Embed.from_dict(embed_dict)
-            await message.channel.send(
-                embed=embed,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            try:
+                await message.channel.send(
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to send passive PR preview embed",
+                    extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+                )
+                continue
 
     @tree.command(
         name="pr-status",
