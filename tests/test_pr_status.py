@@ -885,6 +885,112 @@ class TestFetchAllOpenPRHealth:
         assert total == 10
         assert len(results) == 3
 
+    def test_snapshot_is_reused_across_30_pr_batches(self) -> None:
+        """One snapshot preserves all 30 PRs even if the live list changes."""
+        prs = [{"repo": "repo", "number": i} for i in range(1, 31)]
+        adapter = MagicMock()
+        adapter.list_open_pull_requests.return_value = prs
+        adapter.get_pull_request.side_effect = lambda _owner, repo, number: _make_pr_data(
+            repo=repo,
+            number=number,
+            state="closed" if number == 26 else "open",
+        )
+        adapter.get_pull_request_reviews.return_value = []
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        snapshot: list[dict] = []
+        batch_1, total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=0,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=False,
+        )
+
+        adapter.list_open_pull_requests.return_value = prs[1:]
+
+        batch_2, total_2 = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=25,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=True,
+        )
+
+        all_results = batch_1 + batch_2
+        assert adapter.list_open_pull_requests.call_count == 1
+        assert total == 30
+        assert total_2 == 30
+        assert len(batch_1) == 25
+        assert len(batch_2) == 5
+        assert {status.number for status in all_results} == set(range(1, 31))
+
+    def test_snapshot_respects_smaller_and_exact_batch_boundaries(self) -> None:
+        """Smaller lists stay single-batch and 25 PRs do not trigger an empty batch."""
+        adapter = MagicMock()
+        prs = [{"repo": "repo", "number": i} for i in range(1, 26)]
+        adapter.list_open_pull_requests.return_value = prs
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = []
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        snapshot: list[dict] = []
+        results, total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=0,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=False,
+        )
+        empty_results, empty_total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=25,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=True,
+        )
+
+        assert adapter.list_open_pull_requests.call_count == 1
+        assert total == 25
+        assert len(results) == 25
+        assert empty_results == []
+        assert empty_total == 25
+
+    def test_empty_snapshot_is_listed_once_and_reused(self) -> None:
+        """An empty snapshot is populated once, then reused across repeated calls."""
+        adapter = MagicMock()
+        adapter.list_open_pull_requests.return_value = []
+        snapshot: list[dict] = []
+
+        first_results, first_total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=0,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=False,
+        )
+        second_results, second_total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=25,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=True,
+        )
+
+        assert adapter.list_open_pull_requests.call_count == 1
+        assert first_results == []
+        assert first_total == 0
+        assert second_results == []
+        assert second_total == 0
+
     def test_empty_org(self) -> None:
         adapter = MagicMock()
         adapter.list_open_pull_requests.return_value = []

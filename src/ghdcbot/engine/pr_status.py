@@ -450,14 +450,25 @@ def fetch_all_open_pr_health(
     max_prs: int | None = PR_STATUS_MAX_PRS,
     skip: int = 0,
     repo: str | None = None,
+    open_pr_snapshot: list[dict] | None = None,
+    open_pr_snapshot_initialized: bool = False,
 ) -> tuple[list[PRHealthStatus], int]:
     """Fetch health for open PRs in the configured org.
 
     When ``max_prs`` is ``None``, fetches all open PRs from ``skip`` onward so
     callers can filter and paginate across the complete org/repo set.
+    ``open_pr_snapshot`` is a mutable list holding the original open-PR snapshot.
+    ``open_pr_snapshot_initialized`` is False for the initial fetch and True for
+    subsequent calls that reuse the snapshot.
+    Without a snapshot, open PRs are listed normally for backward compatibility.
     Returns (health_list, total_open_count).
     """
-    all_open_prs = list(github_adapter.list_open_pull_requests())
+    if open_pr_snapshot is not None and open_pr_snapshot_initialized:
+        all_open_prs = list(open_pr_snapshot)
+    else:
+        all_open_prs = list(github_adapter.list_open_pull_requests())
+        if open_pr_snapshot is not None:
+            open_pr_snapshot[:] = all_open_prs
     if repo:
         clean_repo = repo.strip().lower()
         all_open_prs = [
