@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from ghdcbot.config.models import DigestConfig
 from ghdcbot.core.models import ContributionEvent
-from ghdcbot.engine.metrics import UserMetrics, get_contribution_metrics, rank_by_activity
+from ghdcbot.engine.metrics import (
+    UserMetrics,
+    aggregate_contribution_metrics,
+    rank_by_activity,
+)
 from ghdcbot.engine.notifications import _sanitize_discord_title
 
 if TYPE_CHECKING:
@@ -224,7 +228,7 @@ def build_digest_report(
     events = list(storage.list_contributions(period_start))
     in_window = _events_in_window(events, period_start, period_end)
     pulse = build_digest_pulse(in_window)
-    metrics = get_contribution_metrics(storage, period_start, period_end)
+    metrics = aggregate_contribution_metrics(in_window, period_start, period_end)
     top = build_top_contributors(metrics, top_n)
     attention = DigestAttention(
         open_tracked_prs=count_open_tracked_prs(storage),

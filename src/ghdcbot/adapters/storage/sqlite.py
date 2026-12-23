@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,6 +12,8 @@ from typing import Any, Iterable, Sequence
 
 from ghdcbot.config.models import IdentityMapping
 from ghdcbot.core.models import ContributionEvent, ContributionSummary, Score
+
+logger = logging.getLogger(__name__)
 
 
 class SqliteStorage:
@@ -28,10 +31,23 @@ class SqliteStorage:
             conn = sqlite3.connect(self._db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
+            if not self._read_only:
+                self._configure_wal(conn)
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    @staticmethod
+    def _configure_wal(conn: sqlite3.Connection) -> None:
+        try:
+            row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            mode = str(row[0]).lower() if row else ""
+            if mode != "wal":
+                logger.warning("SQLite journal_mode is %r (expected 'wal')", mode)
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error as exc:
+            logger.warning("Failed to configure SQLite WAL mode: %s", exc)
 
     def init_schema(self) -> None:
         with self._connect() as conn:
@@ -546,7 +562,7 @@ class SqliteStorage:
 
     def get_identity_link(self, discord_user_id: str, github_user: str) -> dict | None:
         self.init_schema()
-        gh_norm = github_user.strip().lower()
+        gh_norm = github_user.strip().removeprefix("@").strip().lower()
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -563,6 +579,7 @@ class SqliteStorage:
         now = datetime.now(timezone.utc).isoformat()
         gh_norm = github_user.strip().lower()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT discord_user_id
@@ -573,6 +590,16 @@ class SqliteStorage:
             ).fetchone()
             if row:
                 raise ValueError("github_user is already verified for another Discord user")
+            row = conn.execute(
+                """
+                SELECT github_user_normalized
+                FROM identity_links
+                WHERE discord_user_id = ? AND verified = 1 AND github_user_normalized != ?
+                """,
+                (discord_user_id, gh_norm),
+            ).fetchone()
+            if row:
+                raise ValueError("discord_user_id is already verified for another GitHub user")
             conn.execute(
                 """
                 UPDATE identity_links

@@ -181,9 +181,11 @@ def test_load_config_remote_merge_and_env_expand(
     assert config.remote_config.enabled is True
     assert (data_dir / "remote_config_cache.yaml").is_file()
 
-
+@pytest.mark.parametrize("error_type", [ConfigError, RuntimeError])
 def test_load_config_uses_cache_when_fetch_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception],
 ) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -214,7 +216,7 @@ def test_load_config_uses_cache_when_fetch_fails(
     monkeypatch.setenv("DISCORD_TOKEN", "discord_test")
 
     def _boom(**kwargs: object) -> None:
-        raise ConfigError("network down")
+        raise error_type("network down")
 
     monkeypatch.setattr("ghdcbot.config.loader.fetch_remote_config_yaml", _boom)
 
@@ -683,3 +685,44 @@ def test_cache_fallback_expands_cached_remote_env_vars(
     config = load_config(str(bootstrap_path))
     assert config.github.org == "CachedOrg"
     assert config.discord.activity_channel_id == "999888777666"
+
+def test_load_config_prefers_bootstrap_token_over_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    bootstrap = {
+        "runtime": {"data_dir": str(data_dir)},
+        "remote_config": {
+            "enabled": True,
+            "owner": "AOSSIE-Org",
+            "repo": ".github",
+            "path": "gitcord.yaml",
+        },
+        "github": {"token": "bootstrap_token"},
+        "discord": {"token": "discord_test"},
+    }
+
+    bootstrap_path = tmp_path / "bootstrap.yaml"
+    bootstrap_path.write_text(yaml.safe_dump(bootstrap), encoding="utf-8")
+
+    monkeypatch.setenv("GITHUB_TOKEN", "environment_token")
+
+    captured_args: dict[str, Any] = {}
+
+    def _mock_fetch(**kwargs: Any) -> MagicMock:
+        captured_args.update(kwargs)
+        return MagicMock(
+            data=_minimal_remote_dict(),
+            sha="token_test_sha",
+            source="AOSSIE-Org/.github/gitcord.yaml",
+        )
+
+    monkeypatch.setattr(
+        "ghdcbot.config.loader.fetch_remote_config_yaml", _mock_fetch
+    )
+
+    load_config(str(bootstrap_path))
+
+    assert captured_args["pat"] == "bootstrap_token"
