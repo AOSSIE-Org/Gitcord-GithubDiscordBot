@@ -53,6 +53,9 @@ class ReviewPlan:
     pr_number: int
     repo: str
     reviewer: str
+    selection_strategy: str = "workload_aware"
+    active_review_load: int = 0
+    excluded_ooo_count: int = 0
 
 
 @dataclass(frozen=True)

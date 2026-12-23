@@ -964,6 +964,7 @@ class TestFetchAllOpenPRHealth:
     def test_pagination_skip(self) -> None:
         """skip parameter skips the first N PRs."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "a", "number": 1},
             {"repo": "b", "number": 2},
@@ -981,6 +982,7 @@ class TestFetchAllOpenPRHealth:
     def test_max_prs_cap(self) -> None:
         """At most max_prs are returned."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         prs = [{"repo": f"repo-{i}", "number": i} for i in range(10)]
         adapter.list_open_pull_requests.return_value = prs
         adapter.get_pull_request.return_value = _make_pr_data()
@@ -996,6 +998,7 @@ class TestFetchAllOpenPRHealth:
         """One snapshot preserves all 30 PRs even if the live list changes."""
         prs = [{"repo": "repo", "number": i} for i in range(1, 31)]
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = prs
         adapter.get_pull_request.side_effect = lambda _owner, repo, number: _make_pr_data(
             repo=repo,
@@ -1038,6 +1041,7 @@ class TestFetchAllOpenPRHealth:
     def test_snapshot_respects_smaller_and_exact_batch_boundaries(self) -> None:
         """Smaller lists stay single-batch and 25 PRs do not trigger an empty batch."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         prs = [{"repo": "repo", "number": i} for i in range(1, 26)]
         adapter.list_open_pull_requests.return_value = prs
         adapter.get_pull_request.return_value = _make_pr_data()
@@ -1072,6 +1076,7 @@ class TestFetchAllOpenPRHealth:
     def test_empty_snapshot_is_listed_once_and_reused(self) -> None:
         """An empty snapshot is populated once, then reused across repeated calls."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = []
         snapshot: list[dict] = []
 
@@ -1100,6 +1105,7 @@ class TestFetchAllOpenPRHealth:
 
     def test_empty_org(self) -> None:
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = []
 
         results, total = fetch_all_open_pr_health(adapter, "org")
@@ -1109,6 +1115,7 @@ class TestFetchAllOpenPRHealth:
     def test_individual_pr_failure_skipped(self) -> None:
         """If one PR fails, others still succeed."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "a", "number": 1},
             {"repo": "b", "number": 2},
@@ -1135,6 +1142,7 @@ class TestFetchAllOpenPRHealth:
     def test_repo_filter_case_insensitive(self) -> None:
         """Repo filter is case-insensitive and strips whitespace."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "Gitcord-Bot", "number": 1},
             {"repo": "Other-Repo", "number": 2},

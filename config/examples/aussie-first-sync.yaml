@@ -71,5 +71,9 @@ assignments:
   review_roles: []
   issue_assignees: []
   issue_request_eligible_roles: []
+  # Default false (legacy round-robin). Enable after verifying in dry-run mode:
+  # skips drafts/already-requested PRs, excludes active /ooo users, balances by
+  # open-PR requested_reviewers count, and fails closed if OOO/identity/PR reads fail.
+  workload_aware_review_routing: false
 
 repo_contributor_roles: {}
