@@ -599,7 +599,9 @@ class PRStatusModal(discord.ui.Modal, title="Check Specific PR"):
                 logging.getLogger("ghdcbot.bot").debug("Failed to fetch issue details for fallback check: %s", exc)
 
             if issue_info and "pull_request" not in issue_info:
-                issue_title = sanitize_discord_title((issue_info.get("title") or "").strip())
+                issue_title = sanitize_discord_title(
+                    (issue_info.get("title") or "").strip(), max_len=None
+                )
                 issue_state = issue_info.get("state") or "unknown"
                 state_label = "Closed 🔴" if issue_state == "closed" else "Open 🟢"
                 await interaction.followup.send(

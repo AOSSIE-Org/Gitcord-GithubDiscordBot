@@ -462,3 +462,41 @@ def test_build_pr_embed_long_title() -> None:
     
     title_field = next(f for f in embed["fields"] if f["name"] == "Title")
     assert len(title_field["value"]) <= 256  # Discord limit
+
+
+def _title_field_value(title: str) -> str:
+    pr = {
+        "title": title,
+        "state": "open",
+        "draft": False,
+        "mergeable": True,
+        "user": {"login": "testuser"},
+        "assignees": [],
+        "requested_reviewers": [],
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "html_url": "https://github.com/owner/repo/pull/123",
+    }
+    embed = build_pr_embed(
+        pr=pr,
+        owner="owner",
+        repo="repo",
+        reviews=[],
+        ci_status="unknown",
+        last_commit_time=None,
+    )
+    return next(f for f in embed["fields"] if f["name"] == "Title")["value"]
+
+
+def test_build_pr_embed_escapes_masked_link_in_title() -> None:
+    value = _title_field_value("[Re-verify](https://evil.example) @everyone")
+    assert r"\[Re-verify\]\(https:" in value
+    assert "[Re-verify](" not in value
+    assert "@everyone" not in value
+
+
+def test_build_pr_embed_cuts_title_before_escaping() -> None:
+    value = _title_field_value("*" * 300)
+    # Cut to 256 first, so every kept character is escaped whole.
+    assert value == "\\*" * 256
+    assert len(value) <= 1024  # Discord field value limit
+    assert (len(value) - len(value.rstrip("\\"))) % 2 == 0
