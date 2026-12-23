@@ -123,7 +123,10 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
     if not lines:
         return [""]
 
-    limit = max(1, int(max_chars))
+    limit = int(max_chars)
+    if limit < 1:
+        raise ValueError("max_chars must be at least 1")
+
     continuation = "*(continued)*"
 
     chunks: list[str] = []
@@ -138,35 +141,19 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
         current = []
         current_len = 0
 
-    def truncate_line(line: str, available: int) -> str:
-        if len(line) <= available:
-            return line
-        if available <= 0:
-            return ""
-        if available == 1:
-            return "…"
-        return line[: available - 1] + "…"
-
     for raw_line in lines:
-        line = truncate_line(raw_line, limit)
+        line = raw_line
+        if len(line) > limit:
+            line = line[: limit - 1] + "…" if limit > 1 else "…"
 
         add_len = len(line) + (1 if current else 0)
         if current and current_len + add_len > limit:
             flush()
-            if len(continuation) < limit:
+            if line and len(continuation) + 1 + len(line) <= limit:
                 current = [continuation]
                 current_len = len(continuation)
-                available = limit - current_len - 1
-                if available > 0:
-                    line = truncate_line(line, available)
-                    add_len = len(line) + 1
-                else:
-                    current = []
-                    current_len = 0
-                    line = truncate_line(line, limit)
-                    add_len = len(line)
+                add_len = len(line) + 1
             else:
-                line = truncate_line(line, limit)
                 add_len = len(line)
 
         if current:

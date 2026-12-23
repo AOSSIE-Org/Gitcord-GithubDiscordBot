@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from ghdcbot.engine.issue_list import (
     _chunk_message_lines,
     clamp_issue_limit,
@@ -20,16 +22,18 @@ def test_chunk_message_lines_reproduced_character_limit():
 
     assert len(messages) == 2
     assert len(messages[0]) == 100
-    assert messages[1].startswith("*(continued)*")
+    assert messages[1] == "B" * 1890
     assert len(messages[1]) <= 1900
 
 
 def test_chunk_message_lines_continuation_marker_close_to_boundary():
-    messages = _chunk_message_lines(["A", "B" * 16], max_chars=16)
+    messages = _chunk_message_lines(["A" * 14, "BB"], max_chars=16)
 
     assert len(messages) == 2
     assert messages[1].startswith("*(continued)*")
     assert len(messages[1]) == 16
+    assert messages[1].endswith("BB")
+    assert messages[1] != "*(continued)*"
 
 
 def test_chunk_message_lines_truncates_individually_long_line():
@@ -44,8 +48,12 @@ def test_chunk_message_lines_multiple_chunks():
         max_chars=30,
     )
 
-    assert len(messages) >= 3
-    assert all(message.startswith("*(continued)*") for message in messages[1:])
+    assert len(messages) == 3
+    assert messages[0] == "A" * 20
+    assert messages[1] == "B" * 20
+    assert messages[2] == "C" * 20
+    assert all(message != "*(continued)*" for message in messages)
+    assert all(len(message) <= 30 for message in messages)
 
 
 def test_chunk_message_lines_never_exceeds_custom_limit():
@@ -55,11 +63,30 @@ def test_chunk_message_lines_never_exceeds_custom_limit():
         (["A" * 50, "B" * 50, "C" * 50], 30),
         (["A" * 20], 1),
         (["A" * 20, "B" * 20], 14),
+        (["A", "B", "C"], 5),
     ]
 
     for lines, max_chars in cases:
         messages = _chunk_message_lines(lines, max_chars=max_chars)
         assert all(len(message) <= max_chars for message in messages)
+
+
+@pytest.mark.parametrize("max_chars", [0, -1])
+def test_chunk_message_lines_rejects_non_positive_limit(max_chars):
+    with pytest.raises(ValueError, match="max_chars must be at least 1"):
+        _chunk_message_lines(["A"], max_chars=max_chars)
+
+
+def test_chunk_message_lines_supports_one_character_limit():
+    assert _chunk_message_lines(["AA", "BB"], max_chars=1) == ["…", "…"]
+
+
+def test_chunk_message_lines_supports_normal_positive_limit():
+    messages = _chunk_message_lines(["alpha", "beta", "gamma"], max_chars=12)
+
+    assert len(messages) == 2
+    assert messages == ["alpha\nbeta", "gamma"]
+    assert all(len(message) <= 12 for message in messages)
 
 
 def test_clamp_issue_limit():
