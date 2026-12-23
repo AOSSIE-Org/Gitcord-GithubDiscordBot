@@ -3492,3 +3492,55 @@ def test_issue_opened_channel_notification_matches_repo_key_case_insensitively()
 
     assert result is True
     assert discord_writer.messages_sent[0][0] == "1465995983791063140"
+
+def test_channel_send_failure_returns_false() -> None:
+    """Test that failed Discord channel sends are not marked as delivered."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+
+    discord_writer = MockDiscordWriter()
+
+    # Simulate a failed Discord channel message.
+    discord_writer.send_message = lambda channel_id, message: False
+
+    config = NotificationConfig(
+        enabled=True,
+        issue_assignment=True,
+        channel_id="1234",
+    )
+
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE,
+        github_write_allowed=True,
+        discord_write_allowed=True,
+    )
+
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123, "title": "Test"},
+    )
+
+    result = send_notification_for_event(
+        event,
+        storage,
+        discord_writer,
+        policy,
+        config,
+        "test-org",
+    )
+
+    assert result is False
+
+    # Failed notifications must not be marked as delivered.
+    assert len(storage.notifications_sent) == 0
+
+    # Failed notifications must not generate success audit events.
+    assert not any(
+        audit_event.get("event_type") == "github_notification_sent"
+        for audit_event in storage.audit_events
+    )

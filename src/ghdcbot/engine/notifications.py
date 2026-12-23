@@ -2041,8 +2041,7 @@ def _send_discord_notification(
         send_msg = getattr(discord_writer, "send_message", None)
         if callable(send_msg):
             try:
-                send_msg(channel_id, message)
-                return True
+                return bool(send_msg(channel_id, message))
             except Exception as exc:
                 logger.warning("Failed to send channel notification", exc_info=True, extra={"error": str(exc)})
                 return False
