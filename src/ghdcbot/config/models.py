@@ -252,6 +252,9 @@ class AssignmentConfig(BaseModel):
     issue_assignees: list[str] = Field(default_factory=list)
     # Roles that make a contributor eligible for issue assignment (for /request-issue review). Empty = any verified user.
     issue_request_eligible_roles: list[str] = Field(default_factory=list)
+    # Opt-in flag for workload/OOO-aware review routing (default False preserves legacy round-robin).
+    # Load is measured from open-PR requested_reviewers counts plus assignments planned in the run.
+    workload_aware_review_routing: bool = False
 
 
 class IdentityMapping(BaseModel):

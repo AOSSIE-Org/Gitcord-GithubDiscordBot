@@ -522,7 +522,32 @@ def fetch_all_open_pr_health(
     if open_pr_snapshot is not None and open_pr_snapshot_initialized:
         all_open_prs = list(open_pr_snapshot)
     else:
-        all_open_prs = list(github_adapter.list_open_pull_requests())
+        incomplete_repos: frozenset[str] | None = None
+        with_status = getattr(github_adapter, "list_open_pull_requests_with_status", None)
+        if callable(with_status):
+            try:
+                res = with_status(repo=repo)
+            except TypeError:
+                res = with_status()
+            if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], bool):
+                all_open_prs, incomplete, incomplete_repos = list(res[0]), res[1], frozenset(res[2])
+            elif isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], bool):
+                all_open_prs, incomplete = list(res[0]), res[1]
+            else:
+                all_open_prs = list(github_adapter.list_open_pull_requests())
+                incomplete = False
+        else:
+            all_open_prs = list(github_adapter.list_open_pull_requests())
+            incomplete = False
+        if repo:
+            clean_repo = repo.strip().lower()
+            if incomplete_repos is not None:
+                if "*" in incomplete_repos or clean_repo in incomplete_repos:
+                    raise RuntimeError("Open pull request listing is incomplete; please retry.")
+            elif incomplete:
+                raise RuntimeError("Open pull request listing is incomplete; please retry.")
+        elif incomplete:
+            raise RuntimeError("Open pull request listing is incomplete; please retry.")
         if open_pr_snapshot is not None:
             open_pr_snapshot[:] = all_open_prs
     if repo:

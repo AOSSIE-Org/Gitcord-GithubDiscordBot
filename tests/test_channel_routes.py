@@ -259,10 +259,18 @@ def test_list_all_org_repo_names_ignores_filter_and_skips_archived(tmp_path, mon
     adapter = GitHubRestAdapter(token="fake", org="test-org", api_base="https://api.github.com")
     try:
         repos = [{"name": "Agora"}, {"name": "Website"}, {"name": "Old", "archived": True}]
-        monkeypatch.setattr(adapter, "_list_repos_from_path", lambda path: (repos, 200))
+        monkeypatch.setattr(
+            adapter,
+            "_list_repos_from_path_with_status",
+            lambda path: (repos, 200, False),
+        )
         assert adapter.list_all_org_repo_names() == ["Agora", "Website"]
 
-        monkeypatch.setattr(adapter, "_list_repos_from_path", lambda path: ([], 403))
+        monkeypatch.setattr(
+            adapter,
+            "_list_repos_from_path_with_status",
+            lambda path: ([], 403, True),
+        )
         with pytest.raises(RuntimeError):
             adapter.list_all_org_repo_names()
     finally:

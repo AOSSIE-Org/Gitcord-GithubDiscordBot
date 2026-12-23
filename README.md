@@ -303,7 +303,16 @@ Contributor-facing cheat sheet: [`QUICK_START_GUIDE.txt`](QUICK_START_GUIDE.txt)
 - `/issue` - List recent open issues in the project channel or specified repository (excluding PRs) with optional `repo` (with autocomplete), `limit` (default 10, max 50), `label` (e.g. good first issue) and `unassigned`
 - `/create-issue` - Create a GitHub issue directly from Discord (requires verified link and `github.permissions.write: true`; optionally gateable via `discord.command_permissions.create-issue`).
 - `/assign-issue` - Assign a GitHub issue to up to 3 verified Discord users (requires permissions configured via `discord.command_permissions.assign-issue`).
+- `/ooo set|clear|status` - Manage contributor out-of-office windows (1–90 days; requires a verified `/link` + `/verify-link` identity). When `assignments.workload_aware_review_routing: true` is enabled, OOO contributors are skipped during automated review assignment.
 - `/pr-status` - Show PR health (CI, CodeRabbit review threads, merge conflicts, approval state) via an interactive menu: **Show All Open PRs**, **Next page**, or **Check Specific PR** (modal). Optional `repo:` scopes auto-detect / modal lookup. Accessible to all server members by default (cooldown: one invocation per user every 5 seconds); optionally gateable via `discord.command_permissions.pr-status`. Dashboard requests are capped at 25 PRs per page. Each PR uses a small number of REST calls (pull request, reviews, check runs) plus paginated GraphQL queries for review threads, so a full dashboard page costs roughly 100 or more API requests. When checking a specific PR without `repo:`, Gitcord probes each configured repository with one additional REST call to auto-detect the repository (capped at 25 candidate repositories, resulting in a maximum of 25 probe calls).
+
+### Workload- & Availability-Aware Review Routing (Optional)
+
+By default, automated review planning uses legacy round-robin (`assignments.workload_aware_review_routing: false`). To enable workload- and OOO-aware routing safely:
+
+1. Test in `runtime.mode: "dry-run"` with `assignments.workload_aware_review_routing: true` and inspect `<data_dir>/reports/audit.md` / `audit.json` before enabling `active` mode.
+2. **Workload definition**: Load counts each reviewer's current open-PR `requested_reviewers` entries across scanned repositories plus plans made in the same run (submitted-but-unfinished reviews and team review requests are not counted; draft PRs and PRs that already have `requested_reviewers` or `requested_teams` are skipped).
+3. **Fail-closed safety**: If the OOO lookup, verified identity lookup, or open-PR listing fails or is incomplete during a run, review planning is suppressed for that run (logged as a warning; recorded under `review_planning_suppressed_reasons` in `audit.json` in `dry-run`/`observer` modes, and in `<data_dir>/audit_events.jsonl` in `active` mode with SQLite storage) rather than falling back to unguarded assignment.
 
 ### Sync (mentor-only)
 

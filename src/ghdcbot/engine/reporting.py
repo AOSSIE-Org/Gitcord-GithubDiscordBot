@@ -27,6 +27,7 @@ def write_reports(
     config: BotConfig,
     repo_count: int | None = None,
     contribution_summaries: Sequence[ContributionSummary] | None = None,
+    review_suppression_reasons: Sequence[str] | None = None,
 ) -> tuple[Path, Path]:
     """Generate audit JSON and Markdown reports in data_dir/reports."""
     report_dir = Path(config.runtime.data_dir) / "reports"
@@ -35,7 +36,12 @@ def write_reports(
     json_path = report_dir / "audit.json"
     md_path = report_dir / "audit.md"
 
-    payload = build_audit_payload(discord_plans, github_plans, config)
+    payload = build_audit_payload(
+        discord_plans,
+        github_plans,
+        config,
+        review_suppression_reasons=review_suppression_reasons,
+    )
     json_path.write_text(
         json.dumps(payload, indent=2, sort_keys=True),
         encoding="utf-8",
@@ -47,6 +53,7 @@ def write_reports(
         config,
         repo_count,
         contribution_summaries=contribution_summaries,
+        review_suppression_reasons=review_suppression_reasons,
     )
     md_path.write_text(markdown, encoding="utf-8")
 
@@ -66,6 +73,7 @@ def build_audit_payload(
     discord_plans: Sequence[DiscordRolePlan],
     github_plans: Sequence[GitHubAssignmentPlan],
     config: BotConfig,
+    review_suppression_reasons: Sequence[str] | None = None,
 ) -> dict:
     """Build a deterministic, machine-readable audit payload."""
     discord_entries = [asdict(plan) for plan in sorted(discord_plans, key=_discord_key)]
@@ -78,7 +86,7 @@ def build_audit_payload(
         else None
     )
 
-    return {
+    payload: dict = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "runtime_mode": config.runtime.mode.value,
         "org": config.github.org,
@@ -90,6 +98,9 @@ def build_audit_payload(
         "discord_role_plans": discord_entries,
         "github_assignment_plans": github_entries,
     }
+    if review_suppression_reasons:
+        payload["review_planning_suppressed_reasons"] = list(review_suppression_reasons)
+    return payload
 
 
 def render_markdown_report(
@@ -98,6 +109,7 @@ def render_markdown_report(
     config: BotConfig,
     repo_count: int | None = None,
     contribution_summaries: Sequence[ContributionSummary] | None = None,
+    review_suppression_reasons: Sequence[str] | None = None,
 ) -> str:
     """Render a human-readable Markdown report for review workflows."""
     discord_sorted = sorted(discord_plans, key=_discord_key)
@@ -119,6 +131,10 @@ def render_markdown_report(
         summary_lines.append("- Repo filter: `all`")
     if repo_count == 0:
         summary_lines.append("- Repositories discovered: 0 (new or empty organization)")
+    if review_suppression_reasons:
+        summary_lines.append(
+            f"- ⚠️ Review planning suppressed (fail-closed): `{', '.join(review_suppression_reasons)}`"
+        )
 
     sections = [
         "\n".join(summary_lines),
