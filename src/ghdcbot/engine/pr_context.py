@@ -356,7 +356,7 @@ def fetch_pr_context(
             
             if any(c == "failure" for c in conclusions):
                 ci_status = "failing"
-            elif any(s == "in_progress" or s == "queued" for s in statuses):
+            elif any(s in ("in_progress", "queued", "waiting", "requested", "pending") for s in statuses):
                 ci_status = "pending"
             elif any(c == "success" for c in conclusions):
                 ci_status = "success"
