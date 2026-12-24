@@ -38,8 +38,9 @@ def filter_audit_events(
         filtered = [
             e
             for e in filtered
-            if _parse_timestamp(e.get("timestamp", "")) != max_datetime
-            and _parse_timestamp(e.get("timestamp", "")) >= from_time_utc
+            if (ts := _try_parse_timestamp(e.get("timestamp", ""))) is not None
+            and ts != max_datetime
+            and ts >= from_time_utc
         ]
     if to_time:
         to_time_utc = _ensure_utc(to_time)
@@ -47,8 +48,9 @@ def filter_audit_events(
         filtered = [
             e
             for e in filtered
-            if _parse_timestamp(e.get("timestamp", "")) != max_datetime
-            and _parse_timestamp(e.get("timestamp", "")) <= to_time_utc
+            if (ts := _try_parse_timestamp(e.get("timestamp", ""))) is not None
+            and ts != max_datetime
+            and ts <= to_time_utc
         ]
     return filtered
 
@@ -156,6 +158,16 @@ def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _try_parse_timestamp(value: object) -> datetime | None:
+    """Parse an audit event timestamp, returning None if non-string or malformed."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return _parse_timestamp(value)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _parse_timestamp(value: str) -> datetime:

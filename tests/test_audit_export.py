@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -652,6 +652,20 @@ def test_markdown_sorts_maximum_timestamp_before_invalid_rows() -> None:
 
     actors = [line.split(" | ")[1] for line in report.splitlines() if " | row" in line]
     assert actors == ["row1", "row3", "row0", "row2"]
+
+
+def test_filter_audit_events_skips_malformed_timestamps() -> None:
+    events = [
+        {"event_type": "identity_verified", "timestamp": "2026-06-01T12:00:00Z", "context": {}},
+        {"event_type": "identity_verified", "timestamp": "not-a-timestamp", "context": {}},
+        {"event_type": "identity_verified", "timestamp": 12345, "context": {}},
+    ]
+    from_dt = datetime(2026, 1, 1, tzinfo=UTC)
+    to_dt = datetime(2026, 12, 31, tzinfo=UTC)
+
+    filtered = filter_audit_events(events, from_time=from_dt, to_time=to_dt)
+    assert len(filtered) == 1
+    assert filtered[0]["timestamp"] == "2026-06-01T12:00:00Z"
 
 
 @pytest.mark.parametrize("bad_context", [None, "raw-string", ["unexpected"]])
