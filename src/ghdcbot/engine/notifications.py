@@ -1808,6 +1808,10 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
         reopened_at = event.payload.get("reopened_at") or event.created_at.isoformat()
         return f"{event.event_type}:{event.repo}:{target}:{user_key}:{reopened_at}"
 
+    if event.event_type == "issue_assigned":
+        # The same user can be unassigned and assigned again; each assignment is a new event.
+        return f"{event.event_type}:{event.repo}:{target}:{user_key}:{event.created_at.isoformat()}"
+
     return f"{event.event_type}:{event.repo}:{target}:{user_key}"
 
 

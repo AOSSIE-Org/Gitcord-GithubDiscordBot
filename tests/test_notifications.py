@@ -1,6 +1,6 @@
 """Tests for verified-only GitHub → Discord notifications."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Thread
 from unittest.mock import MagicMock
 
@@ -186,12 +186,13 @@ def test_build_dedupe_key() -> None:
         created_at=datetime.now(UTC),
         payload={"issue_number": 123},
     )
+    assigned_at = event.created_at.isoformat()
     key = _build_dedupe_key(event, "alice")
-    assert key == "issue_assigned:test-repo:123:alice"
+    assert key == f"issue_assigned:test-repo:123:alice:{assigned_at}"
     
     # Different target user (for pr_reviewed)
     key2 = _build_dedupe_key(event, "bob")
-    assert key2 == "issue_assigned:test-repo:123:bob"
+    assert key2 == f"issue_assigned:test-repo:123:bob:{assigned_at}"
 
 
 def test_build_notification_message_issue_assigned() -> None:
@@ -536,7 +537,6 @@ def test_send_notification_deduplication() -> None:
     storage.verified_mappings = [
         {"discord_user_id": "discord123", "github_user": "alice"},
     ]
-    storage.notifications_sent.add("issue_assigned:test-repo:123:alice")
     discord_writer = MockDiscordWriter()
     config = NotificationConfig(enabled=True, issue_assignment=True)
     policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
@@ -549,12 +549,41 @@ def test_send_notification_deduplication() -> None:
         payload={"issue_number": 123, "title": "Test"},
     )
     
+    storage.notifications_sent.add(_build_dedupe_key(event, "alice"))
+
     result = send_notification_for_event(
         event, storage, discord_writer, policy, config, "test-org"
     )
     
     assert result is False
     assert len(discord_writer.dms_sent) == 0
+
+
+def test_send_notification_when_issue_is_assigned_again() -> None:
+    """A second assignment of the same issue is a new event, so it gets its own DM."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+    first = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def assign(when: datetime) -> bool:
+        event = ContributionEvent(
+            github_user="alice",
+            event_type="issue_assigned",
+            repo="test-repo",
+            created_at=when,
+            payload={"issue_number": 123, "title": "Test", "assigned_by": "mentor"},
+        )
+        return send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert assign(first) is True
+    assert assign(first) is False  # same event read again by the next sync
+    assert assign(first + timedelta(days=20)) is True
+    assert len(discord_writer.dms_sent) == 2
 
 
 def test_send_notification_dry_run() -> None:
