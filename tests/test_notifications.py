@@ -586,6 +586,23 @@ def test_send_notification_when_issue_is_assigned_again() -> None:
     assert len(discord_writer.dms_sent) == 2
 
 
+def test_notification_sent_at(tmp_path) -> None:
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123},
+    )
+    assert storage.notification_sent_at("key") is None
+
+    before = datetime.now(UTC)
+    storage.claim_notification_sent("key", event, "discord123", None)
+    assert before <= storage.notification_sent_at("key") <= datetime.now(UTC)
+
+
 def test_send_notification_dry_run() -> None:
     """Test that notifications are skipped in dry-run mode."""
     storage = MockStorage()
