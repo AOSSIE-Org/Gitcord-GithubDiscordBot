@@ -114,18 +114,18 @@ def test_apply_plan_success_case_insensitive_login(
     ],
 )
 @pytest.mark.parametrize(
-    "body_kind",
+    ("body_kind", "expected_result"),
     [
-        "empty_list",
-        "other_user_only",
-        "missing_key",
-        "non_list_field",
-        "invalid_entry_non_dict",
-        "invalid_entry_missing_login",
-        "invalid_entry_empty_login",
-        "invalid_entry_non_string_login",
-        "non_dict_response",
-        "none_response",
+        ("empty_list", "failed (ignored by github)"),
+        ("other_user_only", "failed (ignored by github)"),
+        ("missing_key", "failed (unverified response)"),
+        ("non_list_field", "failed (unverified response)"),
+        ("invalid_entry_non_dict", "failed (unverified response)"),
+        ("invalid_entry_missing_login", "failed (unverified response)"),
+        ("invalid_entry_empty_login", "failed (unverified response)"),
+        ("invalid_entry_non_string_login", "failed (unverified response)"),
+        ("non_dict_response", "failed (unverified response)"),
+        ("none_response", "failed (unverified response)"),
     ],
 )
 def test_apply_plan_rejects_unconfirmed_or_invalid_response(
@@ -133,6 +133,7 @@ def test_apply_plan_rejects_unconfirmed_or_invalid_response(
     action: str,
     response_key: str,
     body_kind: str,
+    expected_result: str,
 ) -> None:
     bodies: dict[str, Any] = {
         "empty_list": {response_key: []},
@@ -149,8 +150,7 @@ def test_apply_plan_rejects_unconfirmed_or_invalid_response(
     plan = _make_plan(action, assignee="octocat")
     records = _run_plan_with_response(caplog, plan, _json_response(bodies[body_kind]))
     assert len(records) == 1
-    assert records[0].result != "applied"
-    assert records[0].result.startswith("failed (")
+    assert records[0].result == expected_result
 
 
 @pytest.mark.parametrize("action", ["assign", "request_review"])
