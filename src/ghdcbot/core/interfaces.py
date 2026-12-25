@@ -112,8 +112,8 @@ class DiscordReader(Protocol):
 
 
 class DiscordWriter(Protocol):
-    def add_role(self, discord_user_id: str, role_name: str) -> None:
-        """Assign a role to a Discord user."""
+    def add_role(self, discord_user_id: str, role_name: str) -> bool | None:
+        """Assign a role to a Discord user. Return False when assignment failed."""
 
     def remove_role(self, discord_user_id: str, role_name: str) -> None:
         """Remove a role from a Discord user."""
