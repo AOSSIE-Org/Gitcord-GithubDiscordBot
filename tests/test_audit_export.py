@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
+from ghdcbot.cli import main
 from ghdcbot.engine.audit_export import (
     filter_audit_events,
     format_audit_csv,
@@ -806,3 +810,25 @@ def test_filter_audit_events_matches_issue_assigned_subjects() -> None:
     assert filter_audit_events(events, user="2002") == [events[0]]
     assert filter_audit_events(events, user="other-user") == []
 
+
+@pytest.mark.parametrize(
+    ("to_value", "expected"),
+    [("2026-12-25", 1), ("2026-12-25T00:00:00Z", 0)],
+)
+def test_export_audit_cli_to_bound(tmp_path, monkeypatch, capsys, to_value, expected):
+    monkeypatch.setenv("GITHUB_TOKEN", "x")
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    example = Path(__file__).parents[1] / "config" / "example.yaml"
+    data = yaml.safe_load(example.read_text(encoding="utf-8"))
+    data["runtime"]["data_dir"] = str(tmp_path)
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump(data), encoding="utf-8")
+    event = {"event_type": "x", "timestamp": "2026-12-25T10:00:00+00:00", "context": {}}
+    (tmp_path / "audit_events.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "argv", ["ghdcbot", "--config", str(config), "export-audit", "--to", to_value]
+    )
+
+    main()
+
+    assert len(json.loads(capsys.readouterr().out)) == expected
