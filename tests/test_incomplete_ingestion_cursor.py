@@ -522,3 +522,62 @@ def test_merges_of_different_prs_or_repos_are_all_stored(tmp_path) -> None:
         [merged("repo-a", 5), merged("repo-a", 6), merged("repo-b", 5)]
     )
     assert stored == 3
+
+
+def test_cursor_does_not_pass_the_sync_start(tmp_path) -> None:
+    # An event created while the sync was still reading other repos.
+    during_sync = datetime.now(UTC) + timedelta(minutes=10)
+    reader = _FakeReader([_event("repo-b", during_sync)])
+    orchestrator, storage = _orchestrator(tmp_path, reader)
+    storage.set_cursor("github", datetime.now(UTC) - timedelta(days=2))
+
+    orchestrator.run_once()
+
+    cursor = storage.get_cursor("github")
+    assert cursor <= datetime.now(UTC)
+    assert cursor < during_sync
+
+
+def test_cursor_still_moves_to_newest_old_event(tmp_path) -> None:
+    now = datetime.now(UTC)
+    newest = now - timedelta(days=1)
+    reader = _FakeReader([_event("repo-a", now - timedelta(days=3)), _event("repo-b", newest)])
+    orchestrator, storage = _orchestrator(tmp_path, reader)
+    storage.set_cursor("github", now - timedelta(days=5))
+
+    orchestrator.run_once()
+
+    assert storage.get_cursor("github") == newest
+
+
+def test_event_in_already_read_repo_is_ingested_next_sync(tmp_path, monkeypatch) -> None:
+    now = datetime.now(UTC)
+
+    def stamp(delta: timedelta) -> str:
+        return (now + delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    issues ={"repo-a": [], "repo-b": [_issue(7, stamp(timedelta(seconds=50)))]}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        for repo, body in issues.items():
+            if request.url.path == f"/repos/org/{repo}/issues":
+                page = request.url.params.get("page", "1")
+                return httpx.Response(200, json=body if page == "1" else [])
+        return httpx.Response(200, json=[])
+
+    adapter = _adapter(handle, monkeypatch)
+    orchestrator, storage = _orchestrator(tmp_path, adapter)
+    storage.set_cursor("github", now - timedelta(days=1))
+
+    orchestrator.run_once()
+    # Created in repo-a after repo-a was read, but before repo-b's newest event.
+    issues["repo-a"] = [_issue(3, stamp(timedelta(seconds=20)))]
+    adapter._sync_cached_repos = list(_REPOS)
+    orchestrator.run_once()
+
+    opened = [
+        e for e in storage.list_contributions(now - timedelta(days=1))
+        if e.event_type == "issue_opened"
+    ]
+    assert [e.repo for e in opened].count("repo-a") == 1
+    assert [e.repo for e in opened].count("repo-b") == 1
