@@ -915,3 +915,106 @@ def test_pr_review_requested_survives_malformed_timeline_items(monkeypatch) -> N
 
     assert len(events) == 1
     assert events[0].payload["requested_at"] == "2024-01-05T10:00:00Z"
+
+
+def test_pr_review_requested_cancelled_by_removal_in_same_second(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            _review_request_removed("Bob", "2024-01-05T10:00:00Z"),
+        ],
+    )
+
+    assert events == []
+
+
+def test_pr_review_requested_again_in_same_second_as_removal(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-03T10:00:00Z"),
+            _review_request_removed("Bob", "2024-01-05T10:00:00Z"),
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+        ],
+    )
+
+    assert len(events) == 1
+    assert events[0].payload["requested_at"] == "2024-01-05T10:00:00Z"
+
+
+def test_pr_review_requested_uses_timeline_reopen_over_stale_pr_state(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"], state="closed"),
+        [
+            {"event": "closed", "created_at": "2024-01-03T10:00:00Z", "actor": {"login": "alice"}},
+            {"event": "reopened", "created_at": "2024-01-04T10:00:00Z", "actor": {"login": "alice"}},
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+        ],
+    )
+
+    assert len(events) == 1
+
+
+def test_pr_review_requested_dropped_when_timeline_shows_pr_closed(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Bob"]),
+        [
+            _review_requested("Bob", "2024-01-05T10:00:00Z"),
+            {"event": "closed", "created_at": "2024-01-06T10:00:00Z", "actor": {"login": "alice"}},
+        ],
+    )
+
+    assert events == []
+
+
+def _two_page_timeline_adapter(monkeypatch, second_page: httpx.Response) -> GitHubRestAdapter:
+    from ghdcbot.adapters.github import rest as rest_module
+
+    monkeypatch.setattr(rest_module.time, "sleep", lambda _seconds: None)
+    timeline_path = "/repos/owner/repo/issues/30/timeline"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/owner/repo/pulls":
+            return httpx.Response(200, json=[_open_pr_with_reviewers(["Bob"])])
+        if request.url.path == timeline_path:
+            if request.url.params.get("page", "1") == "1":
+                return httpx.Response(
+                    200,
+                    json=[_review_requested("Bob", "2024-01-05T10:00:00Z")],
+                    headers={"Link": f'<https://api.github.com{timeline_path}?page=2>; rel="next"'},
+                )
+            return second_page
+        return httpx.Response(200, json=[])
+
+    adapter = GitHubRestAdapter(token="t", org="org", api_base="https://api.github.com")
+    monkeypatch.setattr(
+        adapter,
+        "_list_repos",
+        lambda: [{"name": "repo", "owner": {"login": "owner"}, "full_name": "owner/repo"}],
+    )
+    adapter._client = httpx.Client(
+        base_url="https://api.github.com", transport=httpx.MockTransport(handle)
+    )
+    return adapter
+
+
+def test_pr_review_requested_skipped_when_timeline_read_is_cut_short(monkeypatch) -> None:
+    adapter = _two_page_timeline_adapter(monkeypatch, httpx.Response(403, json={"message": "nope"}))
+
+    events = list(adapter.list_contributions(datetime.fromisoformat("2024-01-01T00:00:00Z")))
+
+    assert [e for e in events if e.event_type == "pr_review_requested"] == []
+    assert "repo" in adapter.sync_incomplete_repos
+
+
+def test_pr_review_requested_emitted_when_timeline_has_two_full_pages(monkeypatch) -> None:
+    adapter = _two_page_timeline_adapter(monkeypatch, httpx.Response(200, json=[]))
+
+    events = list(adapter.list_contributions(datetime.fromisoformat("2024-01-01T00:00:00Z")))
+
+    assert len([e for e in events if e.event_type == "pr_review_requested"]) == 1
