@@ -603,6 +603,38 @@ def test_notification_sent_at(tmp_path) -> None:
     assert before <= storage.notification_sent_at("key") <= datetime.now(UTC)
 
 
+def test_assignment_sent_with_old_key_is_not_sent_again(tmp_path) -> None:
+    """Records saved before the key had the event time still stop a repeat DM."""
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    storage.list_verified_identity_mappings = lambda: [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    def assigned(when: datetime) -> ContributionEvent:
+        return ContributionEvent(
+            github_user="alice",
+            event_type="issue_assigned",
+            repo="test-repo",
+            created_at=when,
+            payload={"issue_number": 123, "title": "Test", "assigned_by": "mentor"},
+        )
+
+    now = datetime.now(UTC)
+    old = assigned(now - timedelta(hours=1))
+    storage.claim_notification_sent("issue_assigned:test-repo:123:alice", old, "discord123", None)
+
+    def send(event: ContributionEvent) -> bool:
+        return send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert send(old) is False  # already sent with the old key
+    assert send(assigned(now + timedelta(hours=1))) is True  # assigned again later
+    assert len(discord_writer.dms_sent) == 1
+
+
 def test_send_notification_dry_run() -> None:
     """Test that notifications are skipped in dry-run mode."""
     storage = MockStorage()

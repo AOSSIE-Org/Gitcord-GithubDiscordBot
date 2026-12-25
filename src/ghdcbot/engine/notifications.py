@@ -153,7 +153,9 @@ def send_notification_for_event(
     
     # Deduplication: check if we already sent this notification
     dedupe_key = _build_dedupe_key(event, target_github_user)
-    if _was_notification_sent(storage, dedupe_key):
+    if _was_notification_sent(storage, dedupe_key) or _was_assignment_sent_with_old_key(
+        storage, event, target_github_user
+    ):
         logger.info(
             "Skipping duplicate notification",
             extra={
@@ -1821,6 +1823,24 @@ def _was_notification_sent(storage: Storage, dedupe_key: str) -> bool:
     if callable(check):
         return check(dedupe_key)
     return False
+
+
+def _was_assignment_sent_with_old_key(
+    storage: Storage, event: ContributionEvent, target_github_user: str
+) -> bool:
+    """Check if this assignment was notified before its dedupe key had the event time.
+
+    A record older than the event belongs to an earlier assignment, so it does not count.
+    """
+    if event.event_type != "issue_assigned":
+        return False
+    sent_at = getattr(storage, "notification_sent_at", None)
+    if not callable(sent_at):
+        return False
+    user_key = (target_github_user or "").strip().lower()
+    old_key = f"issue_assigned:{event.repo}:{event.payload.get('issue_number')}:{user_key}"
+    old_sent_at = sent_at(old_key)
+    return old_sent_at is not None and old_sent_at >= event.created_at
 
 
 def _claim_notification_sent(
