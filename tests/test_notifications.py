@@ -3183,6 +3183,13 @@ def test_same_second_reopen_and_close_ends_closed(tmp_path) -> None:
     assert status == "closed"
 
 
+def test_same_second_close_and_reopen_ends_open(tmp_path) -> None:
+    status = _status_after_same_second_close_and_reopen(
+        tmp_path, "open", ["issue_reopened", "issue_closed"]
+    )
+    assert status == "open"
+
+
 def test_pr_opened_github_link_comment_concurrent_claim(tmp_path) -> None:
     storage = SqliteStorage(str(tmp_path))
     storage.init_schema()
