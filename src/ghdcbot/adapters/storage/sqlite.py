@@ -590,8 +590,6 @@ class SqliteStorage:
         *,
         expected_verification_code: str | None = None,
     ) -> None:
-        now_dt = datetime.now(timezone.utc)
-        now = now_dt.isoformat()
         gh_norm = github_user.strip().lower()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -615,6 +613,8 @@ class SqliteStorage:
             ).fetchone()
             if row:
                 raise ValueError("discord_user_id is already verified for another GitHub user")
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.isoformat()
             if expected_verification_code is not None:
                 cursor = conn.execute(
                     """

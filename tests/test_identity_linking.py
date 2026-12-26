@@ -303,6 +303,72 @@ def test_unlink_succeeds_after_cooldown(tmp_path: Path) -> None:
     assert row is not None
     assert row["verified"] == 0
     assert row["unlinked_at"] is not None
+
+
+def test_verify_claim_captures_expiry_timestamp_after_acquiring_write_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import contextmanager
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    claim = svc.create_claim("d1", "octocat")
+    competing = svc.create_claim("d2", "octocat")
+
+    before_lock_time = claim.expires_at - timedelta(seconds=1)
+    after_lock_time = claim.expires_at + timedelta(seconds=1)
+    lock_acquired = False
+    original_connect = storage._connect
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after_lock_time if lock_acquired else before_lock_time
+
+    class _TrackingConnection:
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+
+        def execute(self, sql: str, *args, **kwargs):
+            nonlocal lock_acquired
+            if sql.strip().upper() == "BEGIN IMMEDIATE":
+                holder = sqlite3.connect(storage._db_path, timeout=5.0)
+                try:
+                    holder.execute("BEGIN IMMEDIATE")
+                    holder.commit()
+                finally:
+                    holder.close()
+                result = self._conn.execute(sql, *args, **kwargs)
+                lock_acquired = True
+                return result
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def _tracking_connect():
+        with original_connect() as conn:
+            yield _TrackingConnection(conn)
+
+    monkeypatch.setattr("ghdcbot.adapters.storage.sqlite.datetime", _FakeDateTime)
+    monkeypatch.setattr(storage, "_connect", _tracking_connect)
+
+    ok, location = svc.verify_claim("d1", "octocat")
+    assert lock_acquired is True
+    assert (ok, location) == (False, "expired")
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verification_code"] == claim.verification_code
+    competing_row = storage.get_identity_link("d2", "octocat")
+    assert competing_row is not None
+    assert competing_row["verification_code"] == competing.verification_code
+    assert competing_row["verified"] == 0
     assert len(storage.list_verified_identity_mappings()) == 0
 
 
@@ -1405,3 +1471,135 @@ def test_mark_identity_verified_rejects_unlinked_row_with_expected_code(tmp_path
     assert row is not None
     assert row["verified"] == 0
     assert row["unlinked_at"] is not None
+
+
+def test_verify_claim_captures_expiry_timestamp_after_acquiring_write_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import contextmanager
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    claim = svc.create_claim("d1", "octocat")
+    competing = svc.create_claim("d2", "octocat")
+
+    before_lock_time = claim.expires_at - timedelta(seconds=1)
+    after_lock_time = claim.expires_at + timedelta(seconds=1)
+    lock_acquired = False
+    original_connect = storage._connect
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after_lock_time if lock_acquired else before_lock_time
+
+    class _TrackingConnection:
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+
+        def execute(self, sql: str, *args, **kwargs):
+            nonlocal lock_acquired
+            if sql.strip().upper() == "BEGIN IMMEDIATE":
+                holder = sqlite3.connect(storage._db_path, timeout=5.0)
+                try:
+                    holder.execute("BEGIN IMMEDIATE")
+                    holder.commit()
+                finally:
+                    holder.close()
+                result = self._conn.execute(sql, *args, **kwargs)
+                lock_acquired = True
+                return result
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def _tracking_connect():
+        with original_connect() as conn:
+            yield _TrackingConnection(conn)
+
+    monkeypatch.setattr("ghdcbot.adapters.storage.sqlite.datetime", _FakeDateTime)
+    monkeypatch.setattr(storage, "_connect", _tracking_connect)
+
+    ok, location = svc.verify_claim("d1", "octocat")
+    assert lock_acquired is True
+    assert (ok, location) == (False, "expired")
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verification_code"] == claim.verification_code
+    competing_row = storage.get_identity_link("d2", "octocat")
+    assert competing_row is not None
+    assert competing_row["verification_code"] == competing.verification_code
+    assert competing_row["verified"] == 0
+
+
+def test_verify_claim_captures_expiry_timestamp_after_acquiring_write_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import contextmanager
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    claim = svc.create_claim("d1", "octocat")
+    competing = svc.create_claim("d2", "octocat")
+
+    before_lock_time = claim.expires_at - timedelta(seconds=1)
+    after_lock_time = claim.expires_at + timedelta(seconds=1)
+    lock_acquired = False
+    original_connect = storage._connect
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after_lock_time if lock_acquired else before_lock_time
+
+    class _TrackingConnection:
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+
+        def execute(self, sql: str, *args, **kwargs):
+            nonlocal lock_acquired
+            if sql.strip().upper() == "BEGIN IMMEDIATE":
+                holder = sqlite3.connect(storage._db_path, timeout=5.0)
+                try:
+                    holder.execute("BEGIN IMMEDIATE")
+                    holder.commit()
+                finally:
+                    holder.close()
+                result = self._conn.execute(sql, *args, **kwargs)
+                lock_acquired = True
+                return result
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def _tracking_connect():
+        with original_connect() as conn:
+            yield _TrackingConnection(conn)
+
+    monkeypatch.setattr("ghdcbot.adapters.storage.sqlite.datetime", _FakeDateTime)
+    monkeypatch.setattr(storage, "_connect", _tracking_connect)
+
+    ok, location = svc.verify_claim("d1", "octocat")
+    assert lock_acquired is True
+    assert (ok, location) == (False, "expired")
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verification_code"] == claim.verification_code
+    competing_row = storage.get_identity_link("d2", "octocat")
+    assert competing_row is not None
+    assert competing_row["verification_code"] == competing.verification_code
+    assert competing_row["verified"] == 0
