@@ -846,6 +846,203 @@ class TestReviewThreadsGraphQLAdapter:
         assert sorted(threads[0]["authors"]) == ["dev1", "dev2"]
         assert mock_client.post.call_count == 2
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "data": {"repository": None},
+                "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible"}],
+            },
+            {
+                "data": {"repository": {"pullRequest": None}},
+                "errors": [{"type": "NOT_FOUND", "message": "Could not resolve PR"}],
+            },
+            {
+                "data": {"repository": {"pullRequest": {"reviewThreads": None}}},
+                "errors": [{"message": "Something went wrong"}],
+            },
+            {"data": {"repository": None}},
+            {"data": {"repository": {"pullRequest": None}}},
+            {"data": {"repository": {"pullRequest": {"reviewThreads": None}}}},
+            {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": None}}}}},
+            {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [None]}}}}},
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "nodes": [{"id": "t1", "comments": None}],
+                            }
+                        }
+                    }
+                }
+            },
+        ],
+    )
+    def test_review_threads_partial_or_null_graphql_data_returns_none(
+        self, payload: dict[str, Any]
+    ) -> None:
+        from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+        adapter = GitHubRestAdapter(token="t", org="o", api_base="https://api.github.com")
+        mock_client = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = payload
+        mock_client.post.return_value = mock_resp
+        adapter._client = mock_client
+
+        assert adapter.get_pull_request_review_threads("o", "r", 1) is None
+
+    def test_review_threads_genuine_empty_threads_returns_empty_list(self) -> None:
+        from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+        adapter = GitHubRestAdapter(token="t", org="o", api_base="https://api.github.com")
+        mock_client = MagicMock()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [],
+                        }
+                    }
+                }
+            }
+        }
+        mock_client.post.return_value = mock_resp
+        adapter._client = mock_client
+
+        assert adapter.get_pull_request_review_threads("o", "r", 1) == []
+
+    def test_review_threads_page2_graphql_error_returns_none(self) -> None:
+        from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+        adapter = GitHubRestAdapter(token="t", org="o", api_base="https://api.github.com")
+        mock_client = MagicMock()
+
+        page1 = MagicMock()
+        page1.status_code = 200
+        page1.json.return_value = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                            "nodes": [
+                                {
+                                    "id": "t1",
+                                    "isResolved": True,
+                                    "isOutdated": False,
+                                    "comments": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                                }
+                            ],
+                        }
+                    }
+                }
+            }
+        }
+        page2 = MagicMock()
+        page2.status_code = 200
+        page2.json.return_value = {
+            "data": {"repository": None},
+            "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}],
+        }
+        mock_client.post.side_effect = [page1, page2]
+        adapter._client = mock_client
+
+        assert adapter.get_pull_request_review_threads("o", "r", 1) is None
+
+    def test_thread_comments_graphql_error_returns_none(self) -> None:
+        from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+        adapter = GitHubRestAdapter(token="t", org="o", api_base="https://api.github.com")
+        mock_client = MagicMock()
+
+        threads_resp = MagicMock()
+        threads_resp.status_code = 200
+        threads_resp.json.return_value = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "id": "t1",
+                                    "isResolved": False,
+                                    "isOutdated": False,
+                                    "comments": {
+                                        "pageInfo": {"hasNextPage": True, "endCursor": "cur1"},
+                                        "nodes": [{"author": {"login": "dev1"}}],
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                }
+            }
+        }
+        comm_err_resp = MagicMock()
+        comm_err_resp.status_code = 200
+        comm_err_resp.json.return_value = {
+            "data": {"node": None},
+            "errors": [{"type": "FORBIDDEN", "message": "Denied"}],
+        }
+        mock_client.post.side_effect = [threads_resp, comm_err_resp]
+        adapter._client = mock_client
+
+        assert adapter.get_pull_request_review_threads("o", "r", 1) is None
+
+    def test_fetch_pr_health_falls_back_to_rest_on_graphql_null_data_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+        adapter = GitHubRestAdapter(token="t", org="org", api_base="https://api.github.com")
+        mock_client = MagicMock()
+        graphql_resp = MagicMock()
+        graphql_resp.status_code = 200
+        graphql_resp.json.return_value = {
+            "data": {"repository": None},
+            "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}],
+        }
+        mock_client.post.return_value = graphql_resp
+        adapter._client = mock_client
+
+        monkeypatch.setattr(adapter, "get_pull_request", lambda _o, _r, _n: _make_pr_data())
+        monkeypatch.setattr(
+            adapter,
+            "get_pull_request_reviews",
+            lambda _o, _r, _n: [{"state": "APPROVED", "user": {"login": "reviewer1"}}],
+        )
+        monkeypatch.setattr(
+            adapter,
+            "get_pull_request_check_runs",
+            lambda _o, _r, _sha: [{"status": "completed", "conclusion": "success"}],
+        )
+        monkeypatch.setattr(
+            adapter,
+            "get_pull_request_review_comments",
+            lambda _o, _r, _n: [
+                {
+                    "user": {"login": "coderabbitai[bot]"},
+                    "position": 4,
+                    "original_position": 4,
+                    "commit_id": "abc123",
+                    "body": "Fix bug here",
+                }
+            ],
+        )
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.has_coderabbit_comments is True
+        assert health.coderabbit_comment_count == 1
+        assert health.health_indicator == "needs_attention"
 
 
 # ===================================================================
