@@ -754,3 +754,41 @@ def test_audit_export_handles_none_and_non_dict_context(bad_context: object) -> 
     assert "## test_event" in md_output
     assert "| 2026-11-20T00:00:00Z | system:alex |  | — |" in md_output
     assert "| 2026-11-20T00:01:00Z | system:other |  | — |" in md_output
+
+
+def test_filter_audit_events_matches_issue_assigned_subjects() -> None:
+    """issue_assigned events match assigned GitHub logins, Discord IDs, and mentor actor_id."""
+    events = [
+        {
+            "event_type": "issue_assigned",
+            "actor_type": "discord_user",
+            "actor_id": "2002",
+            "timestamp": "2026-12-13T00:00:00+00:00",
+            "context": {
+                "owner": "testorg",
+                "repo": "public-repo",
+                "issue_number": 1,
+                "assignees": ["NormUser"],
+                "discord_ids": ["1001"],
+            },
+        },
+        {
+            "event_type": "issue_assigned",
+            "actor_type": "discord_user",
+            "actor_id": "9999",
+            "timestamp": "2026-12-13T00:01:00+00:00",
+            "context": {
+                "owner": "testorg",
+                "repo": "public-repo",
+                "issue_number": 2,
+                "assignees": None,
+                "discord_ids": "not-a-list",
+            },
+        },
+    ]
+
+    assert filter_audit_events(events, user="normuser") == [events[0]]
+    assert filter_audit_events(events, user="1001") == [events[0]]
+    assert filter_audit_events(events, user="2002") == [events[0]]
+    assert filter_audit_events(events, user="other-user") == []
+
