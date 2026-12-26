@@ -6,12 +6,13 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 
 import httpx
 
-from ghdcbot.adapters.github.app_auth import build_github_httpx_client
+from ghdcbot.adapters.github.app_auth import build_github_httpx_client, token_mint_deadline
 from ghdcbot.config.loader import get_active_config
 from ghdcbot.config.models import RepoFilterConfig
 from ghdcbot.core.models import ContributionEvent
@@ -45,6 +46,14 @@ class ReviewList(list):
         is_inc = bool(incomplete or truncated)
         self.incomplete = is_inc
         self.truncated = is_inc
+
+
+class ReviewRequestList(list):
+    """List of review request PRs with search completeness status."""
+
+    def __init__(self, iterable: Iterable[dict] = (), *, incomplete: bool = False) -> None:
+        super().__init__(iterable)
+        self.incomplete = incomplete
 
 
 _GITHUB_RETRY_MAX_ATTEMPTS = 4
@@ -158,6 +167,7 @@ class GitHubRestAdapter:
         self._ingesting_repo: str | None = None
         self._successful_issue_listing_repos: set[str] = set()
         self._failed_issue_listing_repos: set[str] = set()
+        self._deadline_local = threading.local()
         self._client = build_github_httpx_client(token, api_base=api_base, timeout=30.0)
 
     def close(self) -> None:
@@ -203,6 +213,46 @@ class GitHubRestAdapter:
 
     def _increment_sync_request_count(self) -> None:
         self._sync_request_count += 1
+
+    def _get_deadline_local(self) -> threading.local:
+        local = getattr(self, "_deadline_local", None)
+        if local is None:
+            local = threading.local()
+            self._deadline_local = local
+        return local
+
+    @contextmanager
+    def request_deadline(self, timeout_seconds: float | None) -> Iterator[None]:
+        if timeout_seconds is None:
+            yield
+            return
+        local = self._get_deadline_local()
+        prev = getattr(local, "deadline", None)
+        new_deadline = time.monotonic() + max(0.0, timeout_seconds)
+        local.deadline = new_deadline if prev is None else min(prev, new_deadline)
+        try:
+            with token_mint_deadline(timeout_seconds):
+                yield
+        finally:
+            local.deadline = prev
+
+    def _remaining_deadline_seconds(self) -> float | None:
+        local = getattr(self, "_deadline_local", None)
+        deadline = getattr(local, "deadline", None) if local is not None else None
+        if deadline is None:
+            return None
+        return max(0.0, deadline - time.monotonic())
+
+    def _sleep_within_deadline(self, sleep_seconds: float, path: str) -> bool:
+        remaining = self._remaining_deadline_seconds()
+        if remaining is not None and sleep_seconds > remaining:
+            self._logger.warning(
+                "GitHub request aborted: retry sleep exceeds command deadline",
+                extra={"path": path, "sleep_seconds": sleep_seconds, "remaining_seconds": remaining},
+            )
+            return False
+        time.sleep(sleep_seconds)
+        return True
 
     def list_contributions(
         self,
@@ -340,6 +390,289 @@ class GitHubRestAdapter:
             order="desc",
             repo=repo,
         )
+
+    def list_review_requests_for_user(
+        self,
+        github_user: str,
+        *,
+        repo: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> ReviewRequestList:
+        """List open PRs requesting review from github_user via GitHub Search API.
+
+        Results are limited to the configured org and filtered by active repo
+        allowlist/denylist. When ``repo`` is set, search is limited to that repository.
+        When ``timeout_seconds`` is set, requests and retry/rate-limit waits abort if
+        the deadline would be exceeded.
+        """
+        with self.request_deadline(timeout_seconds):
+            return self._list_review_requests_for_user_impl(github_user, repo=repo)
+
+    def _list_review_requests_for_user_impl(
+        self, github_user: str, *, repo: str | None = None
+    ) -> ReviewRequestList:
+        user = (github_user or "").strip()
+        if not user:
+            return ReviewRequestList([])
+
+        repo_filter = _load_repo_filter()
+        allowed_names: set[str] | None = None
+        denied_names: set[str] = set()
+        if repo_filter is not None:
+            names = {name.strip() for name in repo_filter.names if name and name.strip()}
+            if repo_filter.mode == "allow":
+                allowed_names = names
+            else:
+                denied_names = names
+
+        allowed_lower = (
+            {n.lower() for n in allowed_names} if allowed_names is not None else None
+        )
+        denied_lower = {n.lower() for n in denied_names}
+
+        repo_name = (repo or "").strip()
+        if repo_name:
+            if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+                return ReviewRequestList([])
+            if allowed_lower is not None and repo_name.lower() not in allowed_lower:
+                return ReviewRequestList([])
+            if repo_name.lower() in denied_lower:
+                return ReviewRequestList([])
+            scope = f"repo:{self._org}/{repo_name}"
+        else:
+            scope = f"org:{self._org}"
+
+        query = f"is:pr is:open review-requested:{user} {scope}"
+        queries = _build_author_pr_search_queries(query)
+
+        results: list[dict] = []
+        seen: set[tuple[str, object]] = set()
+
+        def _execute_search(q: str) -> tuple[list[dict], bool]:
+            page = 1
+            items_found: list[dict] = []
+            capped = False
+            while page <= _GITHUB_SEARCH_MAX_PAGES:
+                params: dict[str, str | int] = {
+                    "q": q,
+                    "sort": "created",
+                    "order": "asc",
+                    "per_page": 100,
+                    "page": page,
+                }
+                response = self._request("GET", "/search/issues", params=params)
+                if response is None or response.status_code != 200:
+                    status_code = response.status_code if response is not None else "no_response"
+                    self._logger.warning(
+                        "GitHub search failed for review requests",
+                        extra={
+                            "status_code": status_code,
+                            "github_user": user,
+                            "org": self._org,
+                        },
+                    )
+                    raise RuntimeError(f"GitHub search failed for review requests (status: {status_code})")
+                payload = response.json() if isinstance(response.json(), dict) else {}
+                raw_total_count = payload.get("total_count")
+                total_count = (
+                    int(raw_total_count)
+                    if not isinstance(raw_total_count, bool)
+                    and isinstance(raw_total_count, (int, float))
+                    else 0
+                )
+                incomplete_results = bool(payload.get("incomplete_results", False))
+                if incomplete_results:
+                    capped = True
+                items = payload.get("items")
+                if not isinstance(items, list) or not items:
+                    break
+                items_found.extend(items)
+                if page == _GITHUB_SEARCH_MAX_PAGES:
+                    if total_count > 0:
+                        if total_count > len(items_found):
+                            capped = True
+                    elif len(items) == 100:
+                        capped = True
+                if len(items) < 100:
+                    break
+                page += 1
+            return items_found, capped
+
+        def _ingest_items(items: list[dict]) -> None:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                r_name = _repo_name_from_search_issue(item, self._org)
+                if not r_name:
+                    continue
+                repo_key = r_name.lower()
+                if allowed_lower is not None and repo_key not in allowed_lower:
+                    continue
+                if repo_key in denied_lower:
+                    continue
+                dedupe_key = (r_name, item.get("number"))
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                pr_user = item.get("user") if isinstance(item.get("user"), dict) else {}
+                pr_num = item.get("number")
+                row: dict = {
+                    "repo": r_name,
+                    "number": pr_num,
+                    "author": pr_user.get("login") or "unknown",
+                    "title": item.get("title") or "No title",
+                    "html_url": item.get("html_url") or "",
+                    "created_at": item.get("created_at"),
+                    "updated_at": item.get("updated_at"),
+                    "draft": bool(item.get("draft")),
+                    "requested_at": item.get("requested_at"),
+                }
+                results.append(row)
+
+        search_capped = False
+        for q in queries:
+            q_items, q_capped = _execute_search(q)
+            _ingest_items(q_items)
+            if q_capped:
+                search_capped = True
+
+        # If broad org search capped and allowed repos are configured, re-run narrower
+        # searches per allowed repository so that allowed repos aren't drowned out.
+        if search_capped and not repo_name and allowed_names:
+            results.clear()
+            seen.clear()
+            search_capped = False
+            for target_repo in sorted(allowed_names):
+                target_clean = target_repo.strip()
+                if not target_clean or target_clean.lower() in denied_lower:
+                    continue
+                repo_query = f"is:pr is:open review-requested:{user} repo:{self._org}/{target_clean}"
+                repo_queries = _build_author_pr_search_queries(repo_query)
+                for rq in repo_queries:
+                    rq_items, rq_capped = _execute_search(rq)
+                    _ingest_items(rq_items)
+                    if rq_capped:
+                        search_capped = True
+
+        # Hydrate requested_at only for the final selected PRs to avoid wasted/duplicate timeline calls.
+        local = self._get_deadline_local()
+        prev_cache = getattr(local, "team_membership_cache", None)
+        local.team_membership_cache = {}
+        hydrated_results: list[dict] = []
+        has_custom_fetcher = "_fetch_active_review_requested_at" in self.__dict__
+        try:
+            for row in results:
+                if not row.get("requested_at") and isinstance(row.get("number"), int):
+                    if has_custom_fetcher:
+                        req_at = self._fetch_active_review_requested_at(
+                            self._org, row["repo"], row["number"], user
+                        )
+                        removed = False
+                    else:
+                        req_at, removed = self._resolve_active_review_request_status(
+                            self._org, row["repo"], row["number"], user
+                        )
+                    if removed:
+                        continue
+                    row["requested_at"] = req_at or row.get("created_at")
+                elif not row.get("requested_at"):
+                    row["requested_at"] = row.get("created_at")
+                hydrated_results.append(row)
+        finally:
+            local.team_membership_cache = prev_cache
+
+        def _sort_key(r: dict) -> datetime:
+            val = r.get("requested_at") or r.get("created_at")
+            parsed = _parse_iso8601(val) if isinstance(val, str) else None
+            return parsed or datetime.max.replace(tzinfo=UTC)
+
+        hydrated_results.sort(key=_sort_key)
+        return ReviewRequestList(hydrated_results, incomplete=search_capped)
+
+    def _is_user_in_team(self, org: str, team_slug: str, user: str) -> bool | None:
+        """Return True if active member, False if confirmed non-member (404/inactive), None on error."""
+        slug = (team_slug or "").strip()
+        login = (user or "").strip()
+        if not org or not slug or not login:
+            return False
+        try:
+            response = self._request(
+                "GET", f"/orgs/{org}/teams/{slug}/memberships/{login}", allow_404=True
+            )
+            if response is None:
+                return None
+            if response.status_code == 404:
+                return False
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+            return isinstance(payload, dict) and payload.get("state") == "active"
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _fetch_active_review_requested_at(
+        self, owner: str, repo: str, pr_number: int, user: str
+    ) -> str | None:
+        """Find the oldest active review_requested timestamp for user (or a matching requested_team) on a PR."""
+        ts, _ = self._resolve_active_review_request_status(owner, repo, pr_number, user)
+        return ts
+
+    def _resolve_active_review_request_status(
+        self, owner: str, repo: str, pr_number: int, user: str
+    ) -> tuple[str | None, bool]:
+        """Return (oldest_active_timestamp, affirmatively_removed) for user on a PR."""
+        target = user.strip().lower()
+        try:
+            events = self._fetch_issue_timeline(owner, repo, pr_number, raise_on_error=True)
+            active_requests: dict[str, str] = {}
+            saw_matching_event = False
+            local = self._get_deadline_local()
+            shared_cache = getattr(local, "team_membership_cache", None)
+            cache: dict[str, bool | None] = shared_cache if shared_cache is not None else {}
+
+            def _parse_ts(ts: str) -> datetime:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+            for ev in events:
+                event_type = ev.get("event")
+                if event_type not in {"review_requested", "review_request_removed"}:
+                    continue
+                key: str | None = None
+                reviewer = ev.get("requested_reviewer")
+                if isinstance(reviewer, dict):
+                    if (reviewer.get("login") or "").strip().lower() == target:
+                        key = "user"
+                elif isinstance(ev.get("requested_team"), dict):
+                    slug = (ev["requested_team"].get("slug") or "").strip()
+                    if slug:
+                        cache_key = slug.lower()
+                        if cache_key not in cache:
+                            cache[cache_key] = self._is_user_in_team(owner, slug, user)
+                        membership = cache[cache_key]
+                        if membership is None:
+                            # Inconclusive team lookup: fall back to PR created_at rather than risking stale direct timestamp
+                            return None, False
+                        if membership:
+                            key = f"team:{cache_key}"
+                if key is None:
+                    continue
+                saw_matching_event = True
+                if event_type == "review_request_removed":
+                    active_requests.pop(key, None)
+                    continue
+                created_at = ev.get("created_at")
+                if isinstance(created_at, str) and created_at.strip():
+                    ts_val = created_at.strip()
+                    existing = active_requests.get(key)
+                    if existing is None or _parse_ts(ts_val) > _parse_ts(existing):
+                        active_requests[key] = ts_val
+
+            if not active_requests:
+                return None, saw_matching_event
+            return min(active_requests.values(), key=_parse_ts), False
+        except Exception:  # noqa: BLE001
+            return None, False
 
     def _search_pull_requests_for_author(
         self,
@@ -1883,17 +2216,26 @@ class GitHubRestAdapter:
                 },
             )
 
-    def _fetch_issue_timeline(self, owner: str, repo: str, issue_number: int) -> list[dict]:
+    def _fetch_issue_timeline(
+        self,
+        owner: str,
+        repo: str,
+        issue_number: int,
+        *,
+        raise_on_error: bool = False,
+    ) -> list[dict]:
         params = {"per_page": 100}
         timeline_events: list[dict] = []
         for page in self._paginate(
-            f"/repos/{owner}/{repo}/issues/{issue_number}/timeline", params=params
+            f"/repos/{owner}/{repo}/issues/{issue_number}/timeline",
+            params=params,
+            raise_on_error=raise_on_error,
         ):
             timeline_events.extend(page)
         return sorted(
             timeline_events,
             key=lambda item: (
-                _parse_iso8601(item.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)
+                _parse_iso8601(item.get("created_at")) or datetime.min.replace(tzinfo=UTC)
             ),
         )
 
@@ -2450,11 +2792,20 @@ class GitHubRestAdapter:
 
             rate_limit_recovery_count = 0
             while True:
+                remaining = self._remaining_deadline_seconds()
+                if remaining is not None and remaining <= 0:
+                    self._logger.warning("GitHub request aborted: command deadline exceeded", extra={"path": path})
+                    return None
                 try:
                     self._increment_sync_request_count()
-                    response = self._client.request(
-                        method, path, params=params, json=json_body
-                    )
+                    if remaining is not None:
+                        response = self._client.request(
+                            method, path, params=params, json=json_body, timeout=min(15.0, remaining)
+                        )
+                    else:
+                        response = self._client.request(
+                            method, path, params=params, json=json_body
+                        )
                     transport_error = None
                 except httpx.TimeoutException:
                     transport_error = "Timeout"
@@ -2498,7 +2849,8 @@ class GitHubRestAdapter:
                     self._log_github_rate_limit_exhausted(
                         path, 0, reset_timestamp, sleep_seconds
                     )
-                    time.sleep(sleep_seconds)
+                    if not self._sleep_within_deadline(sleep_seconds, path):
+                        return None
                     self._log_github_rate_limit_recovered(path, attempt)
                     continue
 
@@ -2513,7 +2865,8 @@ class GitHubRestAdapter:
                 self._log_github_request_retry(
                     path, attempt + 1, _GITHUB_RETRY_MAX_ATTEMPTS, last_reason, sleep_seconds
                 )
-                time.sleep(sleep_seconds)
+                if not self._sleep_within_deadline(sleep_seconds, path):
+                    return None
                 continue
 
             if response is None:
@@ -2528,7 +2881,8 @@ class GitHubRestAdapter:
                 self._log_github_request_retry(
                     path, attempt + 1, _GITHUB_RETRY_MAX_ATTEMPTS, last_reason, sleep_seconds
                 )
-                time.sleep(sleep_seconds)
+                if not self._sleep_within_deadline(sleep_seconds, path):
+                    return None
                 continue
 
             return response

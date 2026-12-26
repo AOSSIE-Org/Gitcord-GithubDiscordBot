@@ -89,6 +89,7 @@ from ghdcbot.engine.repo_health import (
     compute_repo_health,
     format_repo_health_embed,
 )
+from ghdcbot.engine.review_queue import build_review_queue_embed
 from ghdcbot.engine.social_profiles import SocialProfileService
 from ghdcbot.help_link import (
     HELP_LINK_COMMAND_NAME,
@@ -1415,6 +1416,153 @@ def run_bot(config_path: str) -> None:
             current,
             suggestions,
         )
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
+
+    @tree.command(
+        name="reviews",
+        description="View pull requests currently awaiting review (read-only)",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        contributor="Discord member whose pending review queue to view (defaults to yourself)",
+        repo="Repository name (optional; omit for all configured repos)",
+        page="Page number to view (optional, default 1)",
+    )
+    @app_commands.checks.cooldown(1, 15.0)
+    async def reviews_cmd(
+        interaction: discord.Interaction,
+        contributor: discord.Member | None = None,
+        repo: str | None = None,
+        page: app_commands.Range[int, 1, None] = 1,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        if (
+            contributor is not None
+            and contributor.id != interaction.user.id
+            and not slash_command_allowed(interaction, config, "reviews", allow_all_by_default=False)
+        ):
+            await interaction.followup.send(
+                format_slash_command_permission_denied(config, "reviews"),
+                ephemeral=True,
+            )
+            return
+
+        target_member = contributor if contributor is not None else interaction.user
+        github_user = await asyncio.to_thread(
+            resolve_discord_to_github, storage, str(target_member.id)
+        )
+        if not github_user:
+            if contributor is None:
+                msg = "❌ You have not verified your GitHub identity. Use `/link` and `/verify-link` first."
+            else:
+                msg = f"❌ {contributor.mention} has not verified their GitHub identity. Use `/link` and `/verify-link` first."
+            await interaction.followup.send(msg, ephemeral=True)
+            return
+
+        repo_name = (repo or "").strip() or None
+        if repo_name:
+            repo_filter = getattr(getattr(config, "github", None), "repos", None)
+            if not is_repo_allowed(repo_filter, repo_name):
+                await interaction.followup.send(
+                    f"❌ Repository **{repo_name}** is not allowed by Gitcord configuration.",
+                    ephemeral=True,
+                )
+                return
+        page_num = int(page) if page is not None else 1
+        logger.info(
+            "/reviews requested",
+            extra={
+                "github_user": github_user,
+                "discord_user_id": str(target_member.id),
+                "repo": repo_name,
+                "page": page_num,
+            },
+        )
+
+        try:
+            list_reviews = getattr(github_adapter, "list_review_requests_for_user", None)
+            if not callable(list_reviews):
+                await interaction.followup.send(
+                    "❌ This GitHub adapter cannot list review requests.",
+                    ephemeral=True,
+                )
+                return
+            from contextlib import nullcontext
+
+            deadline_fn = getattr(github_adapter, "request_deadline", None)
+
+            def _call_with_deadline(fn, *args, **kwargs):
+                ctx = deadline_fn(120.0) if callable(deadline_fn) else nullcontext()
+                with ctx:
+                    return fn(*args, **kwargs)
+
+            try:
+                review_prs = await asyncio.wait_for(
+                    asyncio.to_thread(_call_with_deadline, list_reviews, github_user, repo=repo_name),
+                    timeout=125.0,
+                )
+            except TypeError:
+                from ghdcbot.adapters.github.rest import ReviewRequestList
+
+                unscoped = await asyncio.wait_for(
+                    asyncio.to_thread(_call_with_deadline, list_reviews, github_user),
+                    timeout=125.0,
+                )
+                filtered = (
+                    filter_prs_by_repo(unscoped, repo_name) if repo_name else list(unscoped)
+                )
+                review_prs = ReviewRequestList(
+                    filtered,
+                    incomplete=bool(getattr(unscoped, "incomplete", False)),
+                )
+        except Exception:
+            logger.exception(
+                "Failed to list review requests for /reviews",
+                extra={
+                    "github_user": github_user,
+                    "discord_user_id": str(target_member.id),
+                    "repo": repo_name,
+                },
+            )
+            await interaction.followup.send(
+                "❌ Error fetching review requests. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        current_repo_filter = getattr(getattr(config, "github", None), "repos", None)
+        if current_repo_filter is not None:
+            filtered_rows = [
+                row for row in review_prs if is_repo_allowed(current_repo_filter, str(row.get("repo") or ""))
+            ]
+        else:
+            filtered_rows = list(review_prs)
+
+        incomplete = getattr(review_prs, "incomplete", False)
+        raw_api_base = getattr(getattr(config, "github", None), "api_base", None)
+        embed_dict = build_review_queue_embed(
+            reviews=filtered_rows,
+            github_user=github_user,
+            target_mention=target_member.mention,
+            org=config.github.org,
+            page=page_num,
+            incomplete=incomplete,
+            api_base=str(raw_api_base) if raw_api_base is not None else None,
+        )
+        embed = discord.Embed.from_dict(embed_dict)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @reviews_cmd.autocomplete("repo")
+    async def reviews_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        repo_filter = getattr(getattr(config, "github", None), "repos", None)
+        configured_repos = [
+            r for r in get_configured_repo_names(config) if is_repo_allowed(repo_filter, r)
+        ]
+        suggestions = filter_repo_suggestions(configured_repos, current)
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 
     @tree.command(
