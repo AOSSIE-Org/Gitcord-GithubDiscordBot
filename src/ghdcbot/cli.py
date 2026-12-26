@@ -300,6 +300,7 @@ def main() -> None:
                 print("Unlinked. You can use /link or the link command again to relink.")
             except ValueError as e:
                 print(str(e))
+                raise SystemExit(1) from e
         elif args.command in {"link", "verify-link"}:
             config = load_config(args.config)
             configure_logging(config.runtime.log_level)
