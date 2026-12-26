@@ -662,6 +662,9 @@ async def test_batched_loading_marks_partial_until_complete() -> None:
     assert mock_fetch.call_count == 2
     assert mock_fetch.call_args_list[0].args[3:5] == (25, 0)
     assert mock_fetch.call_args_list[1].args[3:5] == (25, 25)
+    assert mock_fetch.call_args_list[0].args[6] is mock_fetch.call_args_list[1].args[6]
+    assert mock_fetch.call_args_list[0].args[7] is False
+    assert mock_fetch.call_args_list[1].args[7] is True
     assert view._is_loading_more is False
     assert len(view.statuses) == 27
 
