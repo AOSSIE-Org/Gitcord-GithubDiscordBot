@@ -144,3 +144,48 @@ def test_provider_repr_hides_secrets() -> None:
     text = repr(provider)
     assert "SECRET_PEM_MATERIAL" not in text
     assert "SECRET_TOKEN" not in text
+
+
+@pytest.mark.parametrize(
+    "json_exc",
+    [ValueError("Expecting value"), TypeError("bad type"), AttributeError("bad attribute")],
+)
+def test_mint_installation_token_rejects_invalid_json(
+    monkeypatch: pytest.MonkeyPatch,
+    json_exc: Exception,
+) -> None:
+    provider = GitHubAppTokenProvider(
+        app_id="1",
+        installation_id="2",
+        private_key_pem="-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----",
+    )
+    monkeypatch.setattr(provider, "_app_jwt", lambda: "jwt")
+
+    response = MagicMock()
+    response.status_code = 200
+    response.json.side_effect = json_exc
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value.post.return_value = response
+        with pytest.raises(RuntimeError, match="invalid JSON"):
+            provider._mint_installation_token()
+
+
+@pytest.mark.parametrize("payload", [[], ["tok"], None, "tok", 123])
+def test_mint_installation_token_rejects_non_dict_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: object,
+) -> None:
+    provider = GitHubAppTokenProvider(
+        app_id="1",
+        installation_id="2",
+        private_key_pem="-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----",
+    )
+    monkeypatch.setattr(provider, "_app_jwt", lambda: "jwt")
+
+    response = MagicMock()
+    response.status_code = 201
+    response.json.return_value = payload
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value.post.return_value = response
+        with pytest.raises(RuntimeError, match=r"unexpected payload type.*status=201"):
+            provider._mint_installation_token()
