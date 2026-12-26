@@ -124,6 +124,7 @@ def test_pr_opened_and_comment_dedup(monkeypatch) -> None:
             {
                 "id": 500,
                 "submitted_at": "2024-01-06T00:00:00Z",
+                "commit_id": "abc123",
                 "state": "APPROVED",
                 "user": {"login": "dana"},
             }
@@ -167,4 +168,5 @@ def test_pr_opened_and_comment_dedup(monkeypatch) -> None:
     assert len(pr_opened) == 2
     assert len(pr_merged) == 1
     assert len(pr_reviewed) == 1
+    assert pr_reviewed[0].payload["commit_id"] == "abc123"
     assert len(comments) == 1
