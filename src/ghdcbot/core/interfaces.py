@@ -107,8 +107,8 @@ class DiscordReader(Protocol):
         using the result for mutation decisions.
         """
 
-    def list_roles_for_member(self, discord_user_id: str) -> Sequence[str]:
-        """Return role names for a single guild member (cheap, one API call)."""
+    def list_roles_for_member(self, discord_user_id: str) -> Sequence[str] | None:
+        """Return role names for a single guild member, or None when unavailable/malformed."""
 
 
 class DiscordWriter(Protocol):
