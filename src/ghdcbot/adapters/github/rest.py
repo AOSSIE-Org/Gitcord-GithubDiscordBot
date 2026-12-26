@@ -152,6 +152,8 @@ class GitHubRestAdapter:
         # Repos whose event discovery hit a fetch failure during the current sync. The
         # orchestrator must not advance the sync cursor past these repos' events.
         self._sync_incomplete_repos: set[str] = set()
+        # Page reads that failed; callers compare it before and after a fetch to see if it was cut short.
+        self._ingestion_failure_count = 0
         # True when the org repo listing was cut short, so some repos were never ingested.
         self._repo_listing_incomplete = False
         self._repo_names_lock = threading.Lock()
@@ -1807,18 +1809,54 @@ class GitHubRestAdapter:
     def _pull_request_timeline_lifecycle_events(
         self, owner: str, repo: str, pr: dict, pr_author: str | None = None, since: datetime | None = None
     ) -> Iterable[ContributionEvent]:
-        """Emit pr_closed and pr_reopened events from a single PR timeline fetch."""
+        """Emit pr_closed, pr_reopened and pr_review_requested events from a single PR timeline fetch.
+
+        pr_review_requested is emitted once per reviewer (latest request in the window), only
+        while the request is still pending and the PR is open. Both are decided from the
+        timeline, not from the PR dict (which can be older): open or closed comes from the
+        closed and reopened items, falling back to the PR dict's state; review_request_removed
+        items cancel a request in timeline order, so a removal in the same second still counts;
+        a reviewed item for that reviewer submitted after the request ends it too. If the
+        timeline read was cut short, no review requests are emitted (the repo is retried on
+        the next sync). Team requests are skipped because there is no single user to DM. Bot
+        reviewers are skipped.
+        """
         if not since:
             return
         pr_number = pr.get("number")
         if not pr_number:
             return
         try:
+            failures_before = self._ingestion_failure_count
             timeline_events = self._fetch_issue_timeline(owner, repo, pr_number)
+            timeline_complete = self._ingestion_failure_count == failures_before
             author = pr_author or (pr.get("user") or {}).get("login")
             if not author:
                 author = "<deleted>"
             merged_at = _parse_iso8601(pr.get("merged_at"))
+            # The PR dict can be older than the timeline, so replay closed/reopened in order.
+            pr_is_open = pr.get("state") == "open"
+            for item in timeline_events:
+                if item.get("event") == "closed":
+                    pr_is_open = False
+                elif item.get("event") == "reopened":
+                    pr_is_open = True
+            # Latest review each reviewer submitted. Reviewed items have submitted_at and no
+            # created_at, so they cannot be replayed in timeline order with the other items.
+            reviewed_at: dict[str, datetime] = {}
+            for item in timeline_events:
+                if item.get("event") != "reviewed":
+                    continue
+                user, submitted_raw = item.get("user"), item.get("submitted_at")
+                if not isinstance(user, dict) or not isinstance(submitted_raw, str):
+                    continue
+                login = (user.get("login") or "").strip().lower()
+                submitted_at = _parse_iso8601(submitted_raw)
+                if not login or not submitted_at or submitted_at.tzinfo is None:
+                    continue
+                if login not in reviewed_at or submitted_at > reviewed_at[login]:
+                    reviewed_at[login] = submitted_at
+            latest_review_requests: dict[str, ContributionEvent] = {}
 
             for index, event in enumerate(timeline_events):
                 event_type = event.get("event")
@@ -1871,6 +1909,69 @@ class GitHubRestAdapter:
                         created_at=created_at,
                         payload=payload,
                     )
+                elif event_type == "review_requested":
+                    requested_reviewer = event.get("requested_reviewer")
+                    if not isinstance(requested_reviewer, dict):
+                        # A team review request has requested_team and no requested_reviewer:
+                        # there is no single user to DM, so it is skipped on purpose.
+                        requested_team = event.get("requested_team")
+                        extra = {"repo": repo, "pr_number": pr_number}
+                        if isinstance(requested_team, dict):
+                            extra["requested_team"] = requested_team.get("slug")
+                        self._logger.debug(
+                            "Skipping review request: team request, no individual reviewer to DM",
+                            extra=extra,
+                        )
+                        continue
+                    reviewer = (requested_reviewer.get("login") or "").strip()
+                    if not reviewer or _is_bot_user(requested_reviewer):
+                        continue
+                    last_review = reviewed_at.get(reviewer.lower())
+                    if last_review and last_review > created_at:
+                        continue
+                    previous = latest_review_requests.get(reviewer.lower())
+                    if previous and previous.created_at > created_at:
+                        continue
+                    payload = {
+                        "pr_number": pr_number,
+                        "title": pr.get("title"),
+                        "pr_title": pr.get("title"),
+                        "pr_author": author,
+                        "repository": repo,
+                        "html_url": pr.get("html_url"),
+                        "requested_at": event.get("created_at"),
+                    }
+                    requested_by = (
+                        (event.get("review_requester") or {}).get("login")
+                        or (event.get("actor") or {}).get("login")
+                        or ""
+                    ).strip()
+                    if requested_by:
+                        payload["requested_by"] = requested_by
+                    latest_review_requests[reviewer.lower()] = ContributionEvent(
+                        github_user=reviewer,
+                        event_type="pr_review_requested",
+                        repo=repo,
+                        created_at=created_at,
+                        payload=payload,
+                    )
+                elif event_type == "review_request_removed":
+                    # Applied in timeline order, so a removal in the same second cancels the request.
+                    removed = event.get("requested_reviewer")
+                    if isinstance(removed, dict):
+                        latest_review_requests.pop((removed.get("login") or "").strip().lower(), None)
+            if not timeline_complete:
+                if latest_review_requests:
+                    self._logger.debug(
+                        "Skipping review requests: PR timeline read was cut short",
+                        extra={
+                            "repo": repo,
+                            "pr_number": pr_number,
+                            "reviewers": sorted(latest_review_requests),
+                        },
+                    )
+            elif pr_is_open:
+                yield from latest_review_requests.values()
         except Exception as e:
             self._logger.debug(
                 "Failed to fetch PR timeline for lifecycle events",
@@ -2367,6 +2468,7 @@ class GitHubRestAdapter:
 
     def _mark_ingestion_incomplete(self, path: str) -> None:
         """Record that a page read failed while a repo was being ingested."""
+        self._ingestion_failure_count += 1
         repo_name = self._ingesting_repo
         if repo_name is None:
             return

@@ -3622,3 +3622,89 @@ def test_issue_opened_channel_notification_matches_repo_key_case_insensitively()
 
     assert result is True
     assert discord_writer.messages_sent[0][0] == "1465995983791063140"
+
+
+def _review_requested_event(requested_at: str) -> ContributionEvent:
+    return ContributionEvent(
+        github_user="Bob",
+        event_type="pr_review_requested",
+        repo="Gitcord",
+        created_at=datetime.fromisoformat(requested_at),
+        payload={
+            "pr_number": 30,
+            "title": "Add review DMs",
+            "pr_title": "Add review DMs",
+            "pr_author": "alice",
+            "requested_at": requested_at,
+            "requested_by": "alice",
+        },
+    )
+
+
+def _dispatch_review_requested(
+    events: list[ContributionEvent], *, enabled: bool = True
+) -> tuple[MockStorage, MockDiscordWriter]:
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    storage = MockStorage()
+    storage.verified_mappings = [{"discord_user_id": "discord-bob", "github_user": "bob"}]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_requested=enabled)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+    for event in events:
+        _send_notifications_for_new_events([event], storage, discord_writer, policy, config, "AOSSIE-Org")
+    return storage, discord_writer
+
+
+def test_sync_sends_pr_review_requested_dm_to_reviewer() -> None:
+    _, discord_writer = _dispatch_review_requested([_review_requested_event("2024-01-05T10:00:00Z")])
+
+    assert len(discord_writer.dms_sent) == 1
+    assert discord_writer.dms_sent[0][0] == "discord-bob"
+    assert "PR Review Requested" in discord_writer.dms_sent[0][1]
+
+
+def test_sync_does_not_repeat_pr_review_requested_dm() -> None:
+    event = _review_requested_event("2024-01-05T10:00:00Z")
+    _, discord_writer = _dispatch_review_requested([event, event])
+
+    assert len(discord_writer.dms_sent) == 1
+
+
+def test_sync_sends_new_dm_when_review_requested_again() -> None:
+    _, discord_writer = _dispatch_review_requested(
+        [
+            _review_requested_event("2024-01-05T10:00:00Z"),
+            _review_requested_event("2024-01-08T10:00:00Z"),
+        ]
+    )
+
+    assert len(discord_writer.dms_sent) == 2
+
+
+def test_sync_skips_pr_review_requested_when_disabled() -> None:
+    _, discord_writer = _dispatch_review_requested(
+        [_review_requested_event("2024-01-05T10:00:00Z")], enabled=False
+    )
+
+    assert discord_writer.dms_sent == []
+
+
+def test_sync_skips_pr_review_requested_for_unlinked_reviewer() -> None:
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    storage = MockStorage()
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_requested=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+
+    _send_notifications_for_new_events(
+        [_review_requested_event("2024-01-05T10:00:00Z")],
+        storage,
+        discord_writer,
+        policy,
+        config,
+        "AOSSIE-Org",
+    )
+
+    assert discord_writer.dms_sent == []
