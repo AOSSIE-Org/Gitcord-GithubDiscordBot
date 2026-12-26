@@ -67,9 +67,11 @@ class GitHubPlanWriter:
         if plan.action == "assign":
             path = f"/repos/{self._org}/{plan.repo}/issues/{plan.target_number}/assignees"
             payload = {"assignees": [plan.assignee]}
+            response_key = "assignees"
         elif plan.action == "request_review":
             path = f"/repos/{self._org}/{plan.repo}/pulls/{plan.target_number}/requested_reviewers"
             payload = {"reviewers": [plan.assignee]}
+            response_key = "requested_reviewers"
         else:
             self._log_plan(plan, result="failed (unknown action)")
             return
@@ -85,6 +87,57 @@ class GitHubPlanWriter:
             return
         if response.status_code >= 300:
             self._log_plan(plan, result="failed (http error)", status=response.status_code)
+            return
+
+        try:
+            response_data = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._log_plan(
+                plan,
+                result="failed (unverified response)",
+                status=response.status_code,
+                error=str(exc),
+            )
+            return
+
+        if not isinstance(response_data, dict) or response_key not in response_data:
+            self._log_plan(
+                plan,
+                result="failed (unverified response)",
+                status=response.status_code,
+                error=f"missing '{response_key}' field",
+            )
+            return
+
+        actual_entries = response_data[response_key]
+        if not isinstance(actual_entries, list):
+            self._log_plan(
+                plan,
+                result="failed (unverified response)",
+                status=response.status_code,
+                error=f"'{response_key}' field is not a list",
+            )
+            return
+
+        returned_logins: list[str] = []
+        for entry in actual_entries:
+            login = entry.get("login") if isinstance(entry, dict) else None
+            if not isinstance(login, str) or not login.strip():
+                self._log_plan(
+                    plan,
+                    result="failed (unverified response)",
+                    status=response.status_code,
+                    error=f"invalid entry in '{response_key}'",
+                )
+                return
+            returned_logins.append(login.lower())
+
+        if plan.assignee.strip().lower() not in returned_logins:
+            self._log_plan(
+                plan,
+                result="failed (ignored by github)",
+                status=response.status_code,
+            )
             return
 
         self._log_plan(plan, result="applied")
