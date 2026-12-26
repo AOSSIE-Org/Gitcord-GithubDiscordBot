@@ -16,6 +16,10 @@ from ghdcbot.core.models import ContributionEvent, ContributionSummary, Score
 logger = logging.getLogger(__name__)
 
 
+class IdentityClaimExpiredError(ValueError):
+    """Raised when a pending identity claim expires before verification commits."""
+
+
 class SqliteStorage:
     def __init__(self, data_dir: str, *, read_only: bool = False) -> None:
         self._db_path = Path(data_dir) / "state.db"
@@ -586,7 +590,8 @@ class SqliteStorage:
         *,
         expected_verification_code: str | None = None,
     ) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         gh_norm = github_user.strip().lower()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -624,10 +629,39 @@ class SqliteStorage:
                       AND verified = 0
                       AND unlinked_at IS NULL
                       AND verification_code = ?
+                      AND expires_at IS NOT NULL
+                      AND expires_at > ?
                     """,
-                    (now, discord_user_id, gh_norm, expected_verification_code),
+                    (now, discord_user_id, gh_norm, expected_verification_code, now),
                 )
                 if cursor.rowcount != 1:
+                    current = conn.execute(
+                        """
+                        SELECT verified, verification_code, expires_at, unlinked_at
+                        FROM identity_links
+                        WHERE discord_user_id = ? AND github_user_normalized = ?
+                        """,
+                        (discord_user_id, gh_norm),
+                    ).fetchone()
+                    if (
+                        current
+                        and int(current["verified"] or 0) == 1
+                        and current["unlinked_at"] is None
+                    ):
+                        return
+                    if (
+                        current
+                        and int(current["verified"] or 0) == 0
+                        and current["unlinked_at"] is None
+                        and current["verification_code"] == expected_verification_code
+                        and (
+                            not current["expires_at"]
+                            or _parse_utc(current["expires_at"]) <= now_dt
+                        )
+                    ):
+                        raise IdentityClaimExpiredError(
+                            "Identity verification code expired during verification; please try again."
+                        )
                     raise ValueError(
                         "Pending identity claim changed or was replaced during verification; please try again."
                     )
