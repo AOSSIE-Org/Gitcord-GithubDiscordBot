@@ -754,7 +754,9 @@ def apply_discord_roles(
                     )
                     break
         for role in newly_added_roles:
-            discord_writer.add_role(mapping.discord_user_id, role)
+            added = discord_writer.add_role(mapping.discord_user_id, role)
+            if added is False:
+                continue
             # Send congratulatory message for newly assigned roles
             _send_role_congratulation(
                 discord_writer=discord_writer,
