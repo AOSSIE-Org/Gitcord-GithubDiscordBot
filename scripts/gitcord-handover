@@ -200,12 +200,24 @@ stop_stacks() {
   fi
 }
 
-start_stacks() {
+require_aossie_pem_mount() {
   local pem_host="${1:-${GITCORD_PEM_HOST:-}}"
   [[ -n "$pem_host" ]] || die "GITCORD_PEM_HOST is not set"
+  [[ -f docker-compose.github-app.yml ]] \
+    || die "Missing docker-compose.github-app.yml (required to mount GitHub App PEM for AOSSIE)."
+  local rendered
+  rendered="$(GITCORD_PEM_HOST="$pem_host" docker compose -f docker-compose.yml -f docker-compose.github-app.yml config 2>/dev/null)" \
+    || die "Failed to render AOSSIE Compose config with docker-compose.github-app.yml."
+  grep -q '/secrets/gitcordapp\.pem' <<<"$rendered" \
+    || die "AOSSIE Compose config does not mount /secrets/gitcordapp.pem."
+}
+
+start_stacks() {
+  local pem_host="${1:-${GITCORD_PEM_HOST:-}}"
+  require_aossie_pem_mount "$pem_host"
   export GITCORD_PEM_HOST="$pem_host"
   info "Starting AOSSIE…"
-  docker compose -p gitcord-githubdiscordbot --profile scheduler up -d --build || return 1
+  docker compose -p gitcord-githubdiscordbot -f docker-compose.yml -f docker-compose.github-app.yml --profile scheduler up -d --build || return 1
   info "Starting Stability Nexus…"
   docker compose -p gitcord-stability \
     -f docker-compose.stability-nexus.yml \
@@ -243,6 +255,7 @@ cmd_pack() {
   local pem
   pem="$(detect_pem)"
   [[ -n "$pem" ]] || die "GitHub App key (.pem) not found. Set GITCORD_PEM_HOST=/full/path/to/key.pem"
+  require_aossie_pem_mount "$pem"
 
   confirm "Pack will briefly STOP both bots so the database copy is consistent. Continue?" \
     || die "Pack cancelled."
@@ -418,6 +431,7 @@ cmd_restore() {
   fi
 
   pem_host="${GITCORD_PEM_HOST:-$DEFAULT_PEM}"
+  require_aossie_pem_mount "$pem_host"
   install_pem "$work/gitcordapp.pem" "$pem_host"
   ok "Saved GitHub App key to $pem_host"
 

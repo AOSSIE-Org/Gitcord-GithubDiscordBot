@@ -119,37 +119,58 @@ chmod +x "$TMP/bin/ghdcbot"
 cat >"$TMP/bin/docker" <<'DOCKER_STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$DOCKER_STUB_LOG"
-if [ "${1:-}" = "compose" ] && [ "${2:-}" = "run" ]; then
-  shift 2
-  # Walk compose-run flags until we reach the `bot` service name, then capture
-  # the `-c <body>` that follows. Known valued flags (`--entrypoint`, `-e`,
-  # `--env`) consume two slots; known boolean flags consume one.
+if [ "${1:-}" = "compose" ]; then
+  shift
+  # Allow global compose file selection flags (-f/--file) before `run`.
   while [ $# -gt 0 ]; do
     case "$1" in
-      --rm|--no-TTY|-T|-d|--detach|--service-ports|--use-aliases|--quiet-pull|--build|--remove-orphans)
-        shift
-        ;;
-      --entrypoint|-e|--env|--name|--user|-u|-w|--workdir|--volume|-v|--label|-l|--publish|-p)
+      -f|--file)
+        if [ $# -lt 2 ]; then
+          echo "docker-stub: missing value for '$1'" >&2
+          exit 2
+        fi
         shift 2
         ;;
-      --entrypoint=*|--env=*|--name=*|--user=*|--workdir=*|--volume=*|--label=*|--publish=*)
+      --file=*)
         shift
-        ;;
-      bot)
-        shift
-        break
         ;;
       *)
-        echo "docker-stub: unexpected compose-run flag '$1'" >&2
-        exit 2
+        break
         ;;
     esac
   done
-  if [ "${1:-}" = "-c" ] && [ $# -ge 2 ]; then
-    exec bash -c "$2"
+  if [ "${1:-}" = "run" ]; then
+    shift
+    # Walk compose-run flags until we reach the `bot` service name, then capture
+    # the `-c <body>` that follows. Known valued flags (`--entrypoint`, `-e`,
+    # `--env`) consume two slots; known boolean flags consume one.
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --rm|--no-TTY|-T|-d|--detach|--service-ports|--use-aliases|--quiet-pull|--build|--remove-orphans)
+          shift
+          ;;
+        --entrypoint|-e|--env|--name|--user|-u|-w|--workdir|--volume|-v|--label|-l|--publish|-p)
+          shift 2
+          ;;
+        --entrypoint=*|--env=*|--name=*|--user=*|--workdir=*|--volume=*|--label=*|--publish=*)
+          shift
+          ;;
+        bot)
+          shift
+          break
+          ;;
+        *)
+          echo "docker-stub: unexpected compose-run flag '$1'" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if [ "${1:-}" = "-c" ] && [ $# -ge 2 ]; then
+      exec bash -c "$2"
+    fi
+    echo "docker-stub: expected '-c <body>' after bot, got: $*" >&2
+    exit 2
   fi
-  echo "docker-stub: expected '-c <body>' after bot, got: $*" >&2
-  exit 2
 fi
 echo "docker-stub: unexpected call: $*" >&2
 exit 2

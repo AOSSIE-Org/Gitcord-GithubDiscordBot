@@ -1,0 +1,16 @@
+# Optional Docker Compose override for GitHub App authentication.
+# Usage (alongside docker-compose.yml):
+#   docker compose -f docker-compose.yml -f docker-compose.github-app.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.github-app.yml --profile scheduler up -d
+#
+# Set GITCORD_PEM_HOST in .env to the host path of your GitHub App private key (.pem).
+# For PAT-only deployments (GITHUB_TOKEN), omit this file.
+
+services:
+  bot:
+    volumes:
+      - ${GITCORD_PEM_HOST:?Set GITCORD_PEM_HOST to the host path of the GitHub App PEM}:/secrets/gitcordapp.pem:ro
+
+  sync-scheduler:
+    volumes:
+      - ${GITCORD_PEM_HOST:?Set GITCORD_PEM_HOST to the host path of the GitHub App PEM}:/secrets/gitcordapp.pem:ro
