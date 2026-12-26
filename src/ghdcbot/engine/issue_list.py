@@ -151,30 +151,70 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
     if not lines:
         return [""]
 
+    limit = int(max_chars)
+    if limit < 1:
+        raise ValueError("max_chars must be at least 1")
+
+    continuation = "*(continued)*"
+    non_empty_indexes = [index for index, line in enumerate(lines) if line]
+    if not non_empty_indexes:
+        return [""]
+    first_non_empty = non_empty_indexes[0]
+    last_non_empty = non_empty_indexes[-1]
+
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
+    pending_continuation = False
 
     def flush() -> None:
-        nonlocal current, current_len
+        nonlocal current, current_len, pending_continuation
         if not current:
             return
-        chunks.append("\n".join(current).rstrip())
+        chunks.append("\n".join(current).rstrip("\n"))
         current = []
         current_len = 0
+        pending_continuation = True
 
-    for raw_line in lines:
+    for index, raw_line in enumerate(lines):
         line = raw_line
-        if len(line) > max_chars:
-            line = line[: max_chars - 1] + "…"
+        if not line and (index <= first_non_empty or index >= last_non_empty):
+            continue
+        if not line:
+            if current and current_len + 1 <= limit:
+                current.append(line)
+                current_len += 1
+            else:
+                flush()
+            continue
+        if len(line) > limit:
+            line = line[: limit - 1] + "…" if limit > 1 else "…"
+
+        if pending_continuation:
+            pending_continuation = False
+            if len(continuation) + 1 + len(line) <= limit:
+                current = [continuation]
+                current_len = len(continuation)
+                current.append(line)
+                current_len += 1 + len(line)
+                continue
+            current = [line]
+            current_len = len(line)
+            continue
 
         add_len = len(line) + (1 if current else 0)
-        if current and current_len + add_len > max_chars:
+        if current and current_len + add_len > limit:
             flush()
-            cont = "*(continued)*"
-            current = [cont]
-            current_len = len(cont)
-            add_len = len(line) + 1
+            pending_continuation = False
+            if len(continuation) + 1 + len(line) <= limit:
+                current = [continuation]
+                current_len = len(continuation)
+                current.append(line)
+                current_len += 1 + len(line)
+                continue
+            current = [line]
+            current_len = len(line)
+            continue
 
         if current:
             current.append(line)
