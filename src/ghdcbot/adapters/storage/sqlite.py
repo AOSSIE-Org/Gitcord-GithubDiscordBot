@@ -1928,6 +1928,7 @@ def _contribution_event_already_stored(
       ``(event_type, repo, github_user, created_at, item_number)`` so distinct
       re-closes, re-opens, or multi-assignee events are kept while re-reads after
       edits are skipped.
+    - Reviews (``pr_reviewed``) are keyed by ``(event_type, repo, review_id, state)``.
     - All other event types fall through to the payload-based ``dedupe_key``.
 
     Tradeoff: this keeps the first stored payload for an event and drops later edits.
@@ -1990,6 +1991,22 @@ def _contribution_event_already_stored(
             LIMIT 1
             """,
             (event_type, event.repo, event.github_user, created_at, pr_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type == "pr_reviewed":
+        review_id = event.payload.get("review_id")
+        if review_id is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ?
+              AND json_extract(payload_json, '$.review_id') = ?
+              AND json_extract(payload_json, '$.state') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, review_id, event.payload.get("state")),
         ).fetchone()
         return row is not None
 

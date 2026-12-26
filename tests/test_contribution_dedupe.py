@@ -272,6 +272,19 @@ def test_mutable_lifecycle_event_with_edited_payload_is_deduped(
     assert stored[0].payload["title"] == "Original"
 
 
+def test_review_stored_without_commit_id_is_not_stored_again(tmp_path) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+
+    before_upgrade = _event(review_id=1, state="APPROVED")
+    after_upgrade = _event(review_id=1, state="APPROVED", commit_id="aaa")
+    next_review = _event(review_id=2, state="APPROVED", commit_id="aaa")
+
+    assert storage.record_contributions([before_upgrade]) == 1
+    assert storage.record_contributions([after_upgrade]) == 0
+    assert storage.record_contributions([next_review]) == 1
+
+
 def test_distinct_lifecycle_occurrences_are_preserved(tmp_path) -> None:
     storage = SqliteStorage(str(tmp_path))
     storage.init_schema()
