@@ -1629,7 +1629,7 @@ class GitHubRestAdapter:
                             owner, repo, linked_issue_numbers
                         )
                     # Check CI status
-                    ci_failed = _check_pr_ci_status(pr, owner, repo, self._client)
+                    ci_failed = _check_pr_ci_status(pr, owner, repo, self._request)
                     base_branch = ((pr.get("base") or {}).get("ref") or "").strip()
                     payload = {
                         "pr_number": pr["number"],
@@ -1676,15 +1676,16 @@ class GitHubRestAdapter:
                             )
                         )
                 # Check if this PR reverts another PR (whether merged or not)
-                reverted_pr_number = _detect_reverted_pr(pr, owner, repo, self._client)
+                reverted_pr_number = _detect_reverted_pr(pr, owner, repo, self._request)
                 if reverted_pr_number:
                     # Fetch the reverted PR to check if it was merged
                     try:
-                        revert_response = self._client.get(
+                        revert_response = self._request(
+                            "GET",
                             f"/repos/{owner}/{repo}/pulls/{reverted_pr_number}",
-                            headers={"Accept": "application/vnd.github+json"},
+                            allow_404=True,
                         )
-                        if revert_response.status_code == 200:
+                        if revert_response is not None and revert_response.status_code == 200:
                             reverted_pr = revert_response.json()
                             reverted_merged_at = _parse_iso8601(reverted_pr.get("merged_at"))
                             if reverted_merged_at and reverted_merged_at >= since:
@@ -1738,10 +1739,13 @@ class GitHubRestAdapter:
         difficulty_labels = []
         for issue_number in issue_numbers:
             try:
-                response = self._client.get(
+                response = self._request(
+                    "GET",
                     f"/repos/{owner}/{repo}/issues/{issue_number}",
-                    headers={"Accept": "application/vnd.github+json"},
+                    allow_404=True,
                 )
+                if response is None:
+                    continue
                 if response.status_code == 200:
                     issue = response.json()
                     labels = issue.get("labels", [])
@@ -2774,7 +2778,12 @@ def _extract_linked_issue_numbers(pr_body: str) -> list[int]:
     return sorted(list(issue_numbers))
 
 
-def _detect_reverted_pr(pr: dict, owner: str, repo: str, client: httpx.Client) -> int | None:
+def _detect_reverted_pr(
+    pr: dict,
+    owner: str,
+    repo: str,
+    request_fn: Callable[..., httpx.Response | None],
+) -> int | None:
     """Detect if a PR reverts another PR.
 
     Checks PR title/body and commit messages for revert patterns.
@@ -2801,11 +2810,12 @@ def _detect_reverted_pr(pr: dict, owner: str, repo: str, client: httpx.Client) -
     if pr_number:
         try:
             # Get commits for this PR
-            response = client.get(
+            response = request_fn(
+                "GET",
                 f"/repos/{owner}/{repo}/pulls/{pr_number}/commits",
-                headers={"Accept": "application/vnd.github+json"},
+                allow_404=True,
             )
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 commits = response.json()
                 for commit in commits:
                     commit_msg = (commit.get("commit", {}).get("message") or "").lower()
@@ -2833,7 +2843,12 @@ def _detect_reverted_pr(pr: dict, owner: str, repo: str, client: httpx.Client) -
     return None
 
 
-def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -> bool:
+def _check_pr_ci_status(
+    pr: dict,
+    owner: str,
+    repo: str,
+    request_fn: Callable[..., httpx.Response | None],
+) -> bool:
     """Check if PR was merged with failing CI status.
 
     Returns True if merged_at exists and CI checks failed at merge time.
@@ -2846,11 +2861,12 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
 
     try:
         # Check check runs for the merge commit
-        response = client.get(
+        response = request_fn(
+            "GET",
             f"/repos/{owner}/{repo}/commits/{merge_sha}/check-runs",
-            headers={"Accept": "application/vnd.github+json"},
+            allow_404=True,
         )
-        if response.status_code == 200:
+        if response is not None and response.status_code == 200:
             data = response.json()
             check_runs = data.get("check_runs", [])
             # If any check run failed, CI failed
@@ -2859,11 +2875,12 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
                 if conclusion == "failure":
                     return True
         # Also check status API (legacy status checks)
-        status_response = client.get(
+        status_response = request_fn(
+            "GET",
             f"/repos/{owner}/{repo}/commits/{merge_sha}/status",
-            headers={"Accept": "application/vnd.github+json"},
+            allow_404=True,
         )
-        if status_response.status_code == 200:
+        if status_response is not None and status_response.status_code == 200:
             status_data = status_response.json()
             state = status_data.get("state", "").lower()
             if state == "failure":
