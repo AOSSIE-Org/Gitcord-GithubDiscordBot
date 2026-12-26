@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
-from ghdcbot.adapters.github.rest import GitHubRestAdapter
+import pytest
+
+from ghdcbot.adapters.github.rest import GitHubRestAdapter, _extract_linked_issue_numbers
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.config.models import NotificationConfig
 from ghdcbot.core.models import ContributionEvent
@@ -261,6 +263,22 @@ def test_sqlite_storage_get_issue_author(tmp_path) -> None:
         status="open",
     )
     assert storage.get_issue_author("repo-a", 11) == "carol"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("Closes #10", [10]),
+        ("Fixes: #10", [10]),
+        ("CLOSES: #10", [10]),
+        ("_Fixes #10_", [10]),
+        ("This leaves unresolved #12 for later", []),
+        ("Undisclosed #7", []),
+        ("Adds a prefix #3 to names", []),
+    ],
+)
+def test_extract_linked_issue_numbers_matches_whole_keywords(body: str, expected: list[int]) -> None:
+    assert _extract_linked_issue_numbers(body) == expected
 
 
 def test_rest_adapter_pr_opened_extracts_same_repo_linked_issues() -> None:
