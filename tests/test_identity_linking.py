@@ -1069,3 +1069,74 @@ def test_identity_verification_view_verifies_leading_at_claim(tmp_path: Path) ->
     assert storage.get_identity_status("12345")["status"] == "verified"
     last_content = interaction.edit_original_response.call_args_list[-1].kwargs["content"]
     assert "Successfully verified" in last_content
+
+
+def test_creating_or_verifying_claim_preserves_other_users_unlinked_history(
+    tmp_path: Path,
+) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    # 1. Discord user 111 links, verifies, and then unlinks octocat.
+    storage.create_identity_claim("111", "octocat", "CODE111111", expires)
+    storage.mark_identity_verified("111", "octocat")
+    unlink_info = storage.unlink_identity("111", cooldown_hours=0)
+    assert unlink_info is not None
+
+    original_row = storage.get_identity_link("111", "octocat")
+    assert original_row is not None
+    assert original_row["verified"] == 0
+    assert original_row["unlinked_at"] is not None
+    original_unlinked_at = original_row["unlinked_at"]
+
+    # 2. Discord user 222 creates a new claim for octocat; user 111's row must remain.
+    storage.create_identity_claim("222", "octocat", "CODE222222", expires)
+    after_create = storage.get_identity_link("111", "octocat")
+    assert after_create is not None
+    assert after_create["verified"] == 0
+    assert after_create["unlinked_at"] == original_unlinked_at
+
+    # 3. Discord user 222 verifies their claim; user 111's unlinked row must still remain.
+    storage.mark_identity_verified("222", "octocat")
+    after_verify = storage.get_identity_link("111", "octocat")
+    assert after_verify is not None
+    assert after_verify["verified"] == 0
+    assert after_verify["unlinked_at"] == original_unlinked_at
+
+
+def test_unlinked_row_with_past_expires_at_survives_cleanup(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    past_expires = datetime.now(timezone.utc) - timedelta(hours=1)
+    future_expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    # Create and verify user 111, then unlink and ensure row has a past expires_at.
+    storage.create_identity_claim("111", "octocat", "CODE111111", future_expires)
+    storage.mark_identity_verified("111", "octocat")
+    unlink_info = storage.unlink_identity("111", cooldown_hours=0)
+    assert unlink_info is not None
+
+    with storage._connect() as conn:
+        conn.execute(
+            """
+            UPDATE identity_links
+            SET expires_at = ?
+            WHERE discord_user_id = ? AND github_user_normalized = ?
+            """,
+            (past_expires.isoformat(), "111", "octocat"),
+        )
+
+    original_row = storage.get_identity_link("111", "octocat")
+    assert original_row is not None
+    assert original_row["unlinked_at"] is not None
+
+    # Creating a new claim for octocat triggers expired-pending cleanup;
+    # the unlinked row with past expires_at must survive.
+    storage.create_identity_claim("222", "octocat", "CODE222222", future_expires)
+
+    surviving_row = storage.get_identity_link("111", "octocat")
+    assert surviving_row is not None
+    assert surviving_row["verified"] == 0
+    assert surviving_row["unlinked_at"] == original_row["unlinked_at"]
+    assert surviving_row["expires_at"] == past_expires.isoformat()
