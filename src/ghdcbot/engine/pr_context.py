@@ -197,7 +197,7 @@ def determine_mentor_signal(
 
     if reviews is None:
         return "Reviews unavailable"
-
+    
     # Check review state
     states = current_review_states(reviews)
     approved_count = states.count("APPROVED")
@@ -207,6 +207,8 @@ def determine_mentor_signal(
         return "Waiting on contributor"
     
     if approved_count > 0 and mergeable is True:
+        if ci_status in ("incomplete", "pending"):
+            return "Waiting on reviewer"
         return "Ready to merge"
     
     if approved_count > 0 and mergeable is not True:
@@ -391,7 +393,10 @@ def fetch_pr_context(
     
     if head_sha:
         check_runs = github_adapter.get_pull_request_check_runs(owner, repo, head_sha)
-        if check_runs:
+        if check_runs is None:
+            ci_status = "incomplete"
+        elif check_runs:
+            is_incomplete = bool(getattr(check_runs, "is_incomplete", False))
             # Determine CI status from check runs
             statuses = [cr.get("status", "").lower() for cr in check_runs]
             conclusions = [
@@ -400,6 +405,8 @@ def fetch_pr_context(
             
             if any(c == "failure" for c in conclusions):
                 ci_status = "failing"
+            elif is_incomplete:
+                ci_status = "incomplete"
             elif any(s in ("in_progress", "queued", "waiting", "requested", "pending") for s in statuses):
                 ci_status = "pending"
             elif any(c == "success" for c in conclusions):
