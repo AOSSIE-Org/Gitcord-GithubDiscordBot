@@ -38,6 +38,8 @@ from ghdcbot.logging.sync_context import SyncSession
 
 
 _REPO_RETRY_CURSOR_PREFIX = "github:retry:"
+# Allows for clock differences between this host and GitHub when capping the cursor.
+_CURSOR_SYNC_START_MARGIN = timedelta(minutes=1)
 
 
 def _load_repo_retry_cursors(storage: Any, period_start: datetime) -> dict[str, datetime]:
@@ -159,6 +161,11 @@ class Orchestrator:
         cursor_after = prior_cursor
         if contributions:
             new_cursor = max(event.created_at for event in contributions)
+            # Repos are read one after another, so an event created in an already-read repo can
+            # be older than the newest event of a repo read later. The cursor must not pass the
+            # moment this sync started; that window is read again next sync, and re-reads are
+            # already deduplicated.
+            new_cursor = min(new_cursor, period_end - _CURSOR_SYNC_START_MARGIN)
             if new_cursor > prior_cursor:
                 cursor_after = new_cursor
         # Hold the global cursor (never older than the activity window) when a repo was not
