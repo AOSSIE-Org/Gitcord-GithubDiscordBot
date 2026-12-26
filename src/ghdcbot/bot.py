@@ -46,6 +46,7 @@ from ghdcbot.engine.issue_assignment import (
 )
 from ghdcbot.engine.issue_list import (
     clamp_issue_limit,
+    clamp_issue_skip,
     filter_open_issues,
     format_issue_list_messages,
     normalize_issue_labels,
@@ -1344,6 +1345,7 @@ def run_bot(config_path: str) -> None:
         limit="How many recent open issues to show (optional, default 10, max 50)",
         label="Only show issues with this label, e.g. good first issue (optional; comma-separate several)",
         unassigned="Only show issues that have no assignee (optional)",
+        skip="How many recent open issues to skip first (optional, for paging)",
     )
     @app_commands.checks.cooldown(1, 15.0)
     async def issue_cmd(
@@ -1352,6 +1354,7 @@ def run_bot(config_path: str) -> None:
         limit: app_commands.Range[int, 1, 50] = 10,
         label: str | None = None,
         unassigned: bool = False,
+        skip: app_commands.Range[int, 0, 500] = 0,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
 
@@ -1377,6 +1380,7 @@ def run_bot(config_path: str) -> None:
             filter_kwargs["labels"] = labels
         if unassigned:
             filter_kwargs["unassigned"] = True
+        effective_skip = clamp_issue_skip(skip)
         logger.info(
             "/issue requested",
             extra={
@@ -1385,6 +1389,7 @@ def run_bot(config_path: str) -> None:
                 "effective_limit": effective_limit,
                 "labels": labels,
                 "unassigned": unassigned,
+                "skip": effective_skip,
                 "user_id": str(interaction.user.id),
             },
         )
@@ -1397,11 +1402,12 @@ def run_bot(config_path: str) -> None:
                     ephemeral=True,
                 )
                 return
+            # Fetch enough open issues to cover the skipped page(s) plus the requested page.
             raw_issues = await asyncio.to_thread(
                 list_issues,
                 config.github.org,
                 resolved_repo,
-                effective_limit,
+                effective_limit + effective_skip,
                 **filter_kwargs,
             )
         except Exception:
@@ -1422,7 +1428,7 @@ def run_bot(config_path: str) -> None:
             )
             return
 
-        issues = filter_open_issues(raw_issues, limit=effective_limit)
+        issues = filter_open_issues(raw_issues, limit=effective_limit, skip=effective_skip)
         messages = format_issue_list_messages(
             issues=issues,
             org=config.github.org,
@@ -1431,6 +1437,7 @@ def run_bot(config_path: str) -> None:
             storage=storage,
             label=labels,
             unassigned=unassigned,
+            skip=effective_skip,
         )
         for message in messages:
             await interaction.followup.send(
