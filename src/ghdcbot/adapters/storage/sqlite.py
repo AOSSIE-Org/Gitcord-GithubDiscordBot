@@ -590,16 +590,6 @@ class SqliteStorage:
             ).fetchone()
             if row:
                 raise ValueError("github_user is already verified for another Discord user")
-            row = conn.execute(
-                """
-                SELECT github_user_normalized
-                FROM identity_links
-                WHERE discord_user_id = ? AND verified = 1 AND github_user_normalized != ?
-                """,
-                (discord_user_id, gh_norm),
-            ).fetchone()
-            if row:
-                raise ValueError("discord_user_id is already verified for another GitHub user")
             conn.execute(
                 """
                 UPDATE identity_links

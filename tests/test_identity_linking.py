@@ -116,6 +116,27 @@ def test_verifying_a_claim_removes_competing_pending_claims(tmp_path: Path) -> N
         svc.create_claim("attacker", "shubham5080")
 
 
+def test_mark_identity_verified_rejects_discord_user_verified_for_another(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+
+    # Create two pending claims before either is verified.
+    svc.create_claim("d1", "octocat-a")
+    svc.create_claim("d1", "octocat-b")
+
+    ok, _ = svc.verify_claim("d1", "octocat-a")
+    assert ok is True
+
+    with pytest.raises(ValueError, match="discord_user_id is already verified"):
+        svc.verify_claim("d1", "octocat-b")
+
+    row_a = storage.get_identity_link("d1", "octocat-a")
+    row_b = storage.get_identity_link("d1", "octocat-b")
+    assert row_a is not None and row_a["verified"] == 1
+    assert row_b is not None and row_b["verified"] == 0
+
+
 def test_mark_identity_verified_rejects_github_user_verified_by_another(tmp_path: Path) -> None:
     storage = SqliteStorage(data_dir=str(tmp_path))
     storage.init_schema()
