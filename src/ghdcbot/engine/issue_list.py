@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
@@ -63,11 +63,35 @@ def _suppress_discord_embed(url: str) -> str:
     return f"<{text}>"
 
 
+def _build_github_to_discord_map(storage: Any) -> dict[str, str] | None:
+    """Load verified GitHub->Discord mappings once to avoid N+1 SQLite queries."""
+    if storage is None:
+        return None
+    verified = getattr(storage, "list_verified_identity_mappings", None)
+    if not callable(verified):
+        return None
+    lookup: dict[str, str] = {}
+    for mapping in verified() or ():
+        gh = (
+            getattr(mapping, "github_user", None)
+            or (mapping.get("github_user") if isinstance(mapping, dict) else None)
+        )
+        discord_id = (
+            getattr(mapping, "discord_user_id", None)
+            or (mapping.get("discord_user_id") if isinstance(mapping, dict) else None)
+        )
+        if gh and discord_id:
+            lookup[str(gh).strip().removeprefix("@").strip().lower()] = str(discord_id)
+    return lookup
+
+
 def format_single_issue_entry(
     issue: dict,
     org: str,
     repo: str,
     storage: Any = None,
+    *,
+    github_to_discord: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Format a single issue into markdown lines.
 
@@ -86,7 +110,11 @@ def format_single_issue_entry(
     # Author resolution
     author = (issue.get("user") or {}).get("login") or "unknown"
     author_display = author
-    if storage is not None:
+    if github_to_discord is not None:
+        discord_id = github_to_discord.get(author.strip().removeprefix("@").strip().lower())
+        if discord_id:
+            author_display = f"<@{discord_id}> ({author})"
+    elif storage is not None:
         discord_id = resolve_github_to_discord(storage, author)
         if discord_id:
             author_display = f"<@{discord_id}> ({author})"
@@ -185,9 +213,18 @@ def format_issue_list_messages(
 
     header = f"Recent Open Issues in **{repo}** — last {len(issues)} (limit {n})"
     lines = [header, ""]
+    github_to_discord = _build_github_to_discord_map(storage)
 
     for issue in issues:
-        lines.extend(format_single_issue_entry(issue, org=org, repo=repo, storage=storage))
+        lines.extend(
+            format_single_issue_entry(
+                issue,
+                org=org,
+                repo=repo,
+                storage=storage,
+                github_to_discord=github_to_discord,
+            )
+        )
         lines.append("")
 
     while lines and lines[-1] == "":
