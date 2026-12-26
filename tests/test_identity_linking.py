@@ -37,6 +37,21 @@ class _GitHubIdentityAlways:
         return VerificationMatch(found=self._found, location=self._location)
 
 
+def test_get_identity_link_works_on_read_only_storage(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    svc.create_claim("d1", "octocat")
+    svc.verify_claim("d1", "octocat")
+
+    ro_storage = SqliteStorage(data_dir=str(tmp_path), read_only=True)
+    row = ro_storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["github_user"] == "octocat"
+    assert row["verified"] == 1
+    assert ro_storage.get_identity_link("d1", "missing") is None
+
+
 def test_verification_code_generated_and_stored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("secrets.choice", lambda alphabet: "Z")
     storage = SqliteStorage(data_dir=str(tmp_path))

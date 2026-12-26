@@ -561,7 +561,8 @@ class SqliteStorage:
             )
 
     def get_identity_link(self, discord_user_id: str, github_user: str) -> dict | None:
-        self.init_schema()
+        if not self._read_only:
+            self.init_schema()
         gh_norm = github_user.strip().removeprefix("@").strip().lower()
         with self._connect() as conn:
             row = conn.execute(
