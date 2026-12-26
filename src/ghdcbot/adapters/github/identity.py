@@ -39,50 +39,109 @@ class GitHubIdentityReader:
         self.close()
 
     def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
-        """Search for code in GitHub bio or public gists."""
-        bio = self._fetch_bio(github_user)
+        """Search for code in GitHub bio or public gists.
+
+        Raises RuntimeError when no match is found and any identity payload was unreadable,
+        so callers do not misreport unreadable GitHub responses as a missing code.
+        """
+        bio, bio_unreadable = self._fetch_bio_with_status(github_user)
         if bio and code in bio:
             return VerificationMatch(found=True, location="bio")
 
-        for match in self._search_public_gists(github_user, code):
+        match, gists_unreadable = self._search_public_gists_with_status(github_user, code)
+        if match is not None:
             return match
+
+        if bio_unreadable or gists_unreadable:
+            raise RuntimeError(
+                "GitHub identity verification data is temporarily unavailable (unreadable payload)."
+            )
 
         return VerificationMatch(found=False, location=None)
 
-    def _fetch_bio(self, github_user: str) -> str | None:
-        response = self._request("GET", f"/users/{github_user}", params={})
+    def _safe_json(self, response: httpx.Response, path: str) -> tuple[object, bool]:
+        try:
+            return response.json(), False
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                "GitHub identity response returned invalid JSON",
+                extra={"path": path, "error": str(exc)},
+            )
+            return None, True
+
+    def _fetch_bio_with_status(self, github_user: str) -> tuple[str | None, bool]:
+        path = f"/users/{github_user}"
+        response = self._request("GET", path, params={})
         if response is None or response.status_code != 200:
-            return None
-        data = response.json()
+            return None, False
+        data, invalid_json = self._safe_json(response, path)
+        if invalid_json:
+            return None, True
+        if not isinstance(data, dict):
+            self._logger.warning(
+                "GitHub identity bio response returned non-dict payload",
+                extra={"path": path, "payload_type": type(data).__name__},
+            )
+            return None, True
         bio = data.get("bio")
-        return bio if isinstance(bio, str) else None
+        return (bio if isinstance(bio, str) else None), False
 
-    def _search_public_gists(self, github_user: str, code: str) -> Iterable[VerificationMatch]:
+    def _fetch_bio(self, github_user: str) -> str | None:
+        bio, _ = self._fetch_bio_with_status(github_user)
+        return bio
+
+    def _search_public_gists_with_status(
+        self, github_user: str, code: str
+    ) -> tuple[VerificationMatch | None, bool]:
         # List public gists for the user.
-        response = self._request("GET", f"/users/{github_user}/gists", params={"per_page": 20, "page": 1})
+        path = f"/users/{github_user}/gists"
+        response = self._request("GET", path, params={"per_page": 20, "page": 1})
         if response is None or response.status_code != 200:
-            return []
+            return None, False
 
-        gists = response.json()
+        gists, invalid_json = self._safe_json(response, path)
+        if invalid_json:
+            return None, True
         if not isinstance(gists, list):
-            return []
+            self._logger.warning(
+                "GitHub identity gists response returned non-list payload",
+                extra={"path": path, "payload_type": type(gists).__name__},
+            )
+            return None, True
 
+        any_unreadable = False
         for gist in gists[:20]:
+            if not isinstance(gist, dict):
+                self._logger.warning(
+                    "GitHub identity gist entry is not a dict",
+                    extra={"path": path, "entry_type": type(gist).__name__},
+                )
+                any_unreadable = True
+                continue
             gist_id = gist.get("id")
             if not gist_id:
                 continue
             description = gist.get("description") or ""
             if isinstance(description, str) and code in description:
-                yield VerificationMatch(found=True, location=f"gist:{gist_id}:description")
-                return
+                return VerificationMatch(found=True, location=f"gist:{gist_id}:description"), any_unreadable
 
             # Fetch gist details to get file raw URLs.
-            gist_resp = self._request("GET", f"/gists/{gist_id}", params={})
+            gist_path = f"/gists/{gist_id}"
+            gist_resp = self._request("GET", gist_path, params={})
             if gist_resp is None or gist_resp.status_code != 200:
                 continue
-            gist_data = gist_resp.json()
+            gist_data, detail_invalid_json = self._safe_json(gist_resp, gist_path)
+            if detail_invalid_json or not isinstance(gist_data, dict):
+                if not detail_invalid_json:
+                    self._logger.warning(
+                        "GitHub identity gist detail returned non-dict payload",
+                        extra={"path": gist_path, "payload_type": type(gist_data).__name__},
+                    )
+                any_unreadable = True
+                continue
             files = gist_data.get("files") or {}
             if not isinstance(files, dict):
+                any_unreadable = True
                 continue
             for filename, meta in files.items():
                 if not isinstance(meta, dict):
@@ -91,8 +150,13 @@ class GitHubIdentityReader:
                 if not raw_url or not isinstance(raw_url, str):
                     continue
                 if self._raw_contains_code(raw_url, code):
-                    yield VerificationMatch(found=True, location=f"gist:{gist_id}:{filename}")
-                    return
+                    return VerificationMatch(found=True, location=f"gist:{gist_id}:{filename}"), any_unreadable
+        return None, any_unreadable
+
+    def _search_public_gists(self, github_user: str, code: str) -> Iterable[VerificationMatch]:
+        match, _ = self._search_public_gists_with_status(github_user, code)
+        if match is not None:
+            return [match]
         return []
 
     def _raw_contains_code(self, raw_url: str, code: str) -> bool:
