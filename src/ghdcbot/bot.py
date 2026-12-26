@@ -535,13 +535,27 @@ class IdentityVerificationView(discord.ui.View):
             return
 
         await self._unlock_verification_ui(interaction)
-        await interaction.followup.send(
-            (
+        if location == "user-not-found":
+            failure_msg = (
+                f"❌ GitHub user **{github_user}** was not found.\n\n"
+                "Please check the username and run `/link` again if needed."
+            )
+        elif location == "rate-limited":
+            failure_msg = (
+                "❌ GitHub is rate-limiting verification requests right now.\n\n"
+                "Please wait a few minutes and try again."
+            )
+        elif location == "unavailable":
+            failure_msg = (
+                "❌ Could not reach GitHub to complete verification.\n\n"
+                "Please try again shortly."
+            )
+        else:
+            failure_msg = (
                 "❌ Verification code not found.\n\n"
                 "Please ensure the code is present in your GitHub bio or public gist and try again."
-            ),
-            ephemeral=True,
-        )
+            )
+        await interaction.followup.send(failure_msg, ephemeral=True)
 
     async def cancel_verification(self, interaction: discord.Interaction) -> None:
         if str(interaction.user.id) != self.discord_user_id:
@@ -944,16 +958,30 @@ def run_bot(config_path: str) -> None:
                     ephemeral=True,
                 )
         else:
+            display_login = github_username.removeprefix("@")
             if location == "expired":
-                await interaction.followup.send(
-                    "Verification code expired. Run `/link` again to get a new code.",
-                    ephemeral=True,
+                msg = "Verification code expired. Run `/link` again to get a new code."
+            elif location == "user-not-found":
+                msg = (
+                    f"GitHub user **{display_login}** was not found. "
+                    "Check the username and run `/link` again if needed."
+                )
+            elif location == "rate-limited":
+                msg = (
+                    "GitHub is rate-limiting verification requests right now. "
+                    "Please wait a few minutes and run `/verify-link` again."
+                )
+            elif location == "unavailable":
+                msg = (
+                    "Could not reach GitHub to complete verification right now. "
+                    "Please try `/verify-link` again shortly."
                 )
             else:
-                await interaction.followup.send(
-                    "Code not found yet. Add the code to your GitHub bio or a public gist, then run `/verify-link` again.",
-                    ephemeral=True,
+                msg = (
+                    "Code not found yet. Add the code to your GitHub bio or a public gist, "
+                    "then run `/verify-link` again."
                 )
+            await interaction.followup.send(msg, ephemeral=True)
 
     @tree.command(
         name="profile",
