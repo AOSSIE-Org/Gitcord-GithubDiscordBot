@@ -72,7 +72,16 @@ class GitHubAppTokenProvider:
                 f"GitHub App installation token failed "
                 f"(status={response.status_code}): {response.text[:300]}"
             )
-        data = response.json()
+        try:
+            data = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError(
+                "GitHub App installation token response was not valid JSON"
+            ) from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                "GitHub App installation token response was not a JSON object"
+            )
         token = data.get("token")
         if not token or not isinstance(token, str):
             raise RuntimeError("GitHub App installation token response missing token")

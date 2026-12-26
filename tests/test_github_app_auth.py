@@ -111,6 +111,30 @@ def test_mint_installation_token_parses_expires_at_and_fallback(monkeypatch: pyt
     assert abs(provider._expires_at - (before + 3500)) < 5
 
 
+def test_mint_installation_token_rejects_invalid_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = GitHubAppTokenProvider(
+        app_id="1",
+        installation_id="2",
+        private_key_pem="-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----",
+    )
+    monkeypatch.setattr(provider, "_app_jwt", lambda: "jwt")
+
+    response = MagicMock()
+    response.status_code = 201
+    response.json.side_effect = ValueError("Expecting value")
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value.post.return_value = response
+        with pytest.raises(RuntimeError, match="not valid JSON"):
+            provider._mint_installation_token()
+
+    response.json.side_effect = None
+    response.json.return_value = ["not", "an", "object"]
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value.post.return_value = response
+        with pytest.raises(RuntimeError, match="not a JSON object"):
+            provider._mint_installation_token()
+
+
 def test_github_app_provider_requires_private_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_APP_ID", "1")
     monkeypatch.setenv("GITHUB_APP_INSTALLATION_ID", "2")
