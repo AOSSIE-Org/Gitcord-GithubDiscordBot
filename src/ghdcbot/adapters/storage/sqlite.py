@@ -954,17 +954,27 @@ class SqliteStorage:
             )
 
     def get_pr_channel_announcement(self, repo: str, pr_number: int) -> dict | None:
-        """Return tracked PR channel announcement or None (e.g. pre-feature opens)."""
+        """Return an exact or unique case-insensitive tracked PR announcement."""
+        select = """
+            SELECT repo, pr_number, channel_id, message_id, status, pr_title, author_github,
+                   created_at, updated_at
+            FROM pr_channel_announcements
+        """
+        params = (repo, int(pr_number))
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT repo, pr_number, channel_id, message_id, status, pr_title, author_github,
-                       created_at, updated_at
-                FROM pr_channel_announcements
-                WHERE repo = ? AND pr_number = ?
-                """,
-                (repo, int(pr_number)),
-            ).fetchone()
+            row = conn.execute(select + " WHERE repo = ? AND pr_number = ?", params).fetchone()
+            if row is None:
+                rows = conn.execute(
+                    select + " WHERE repo = ? COLLATE NOCASE AND pr_number = ? LIMIT 2",
+                    params,
+                ).fetchall()
+                if len(rows) > 1:
+                    # Existing case variants may refer to different Discord messages.
+                    logger.warning(
+                        "Ambiguous case-insensitive PR announcement for %s#%s", repo, pr_number
+                    )
+                    return None
+                row = rows[0] if rows else None
         if not row:
             return None
         return {
