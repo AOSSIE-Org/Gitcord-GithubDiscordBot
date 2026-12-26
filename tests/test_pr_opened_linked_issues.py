@@ -272,6 +272,7 @@ def test_sqlite_storage_get_issue_author(tmp_path) -> None:
         ("Fixes: #10", [10]),
         ("CLOSES: #10", [10]),
         ("_Fixes #10_", [10]),
+        ("préfixes: #3", []),
         ("This leaves unresolved #12 for later", []),
         ("Undisclosed #7", []),
         ("Adds a prefix #3 to names", []),

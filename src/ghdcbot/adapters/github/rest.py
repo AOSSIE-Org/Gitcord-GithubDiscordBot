@@ -2764,7 +2764,7 @@ def _extract_linked_issue_numbers(pr_body: str) -> list[int]:
     if not pr_body:
         return []
     # Only match explicit closing keywords + #number (optional backticks around #num)
-    pattern = r"(?<![a-z0-9])(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?\s+`?#(\d+)`?"
+    pattern = r"(?<![^\W_])(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?\s+`?#(\d+)`?"
     issue_numbers = set()
     for match in re.finditer(pattern, pr_body, re.IGNORECASE):
         try:
