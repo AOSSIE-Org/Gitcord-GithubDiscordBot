@@ -38,15 +38,24 @@ def _run_compose_config(
     use_github_app_override: bool = False,
     scheduler_profile: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    # Isolate the compose project in tmp_path so tests never depend on a
+    # developer's local repository-root .env file.
+    base_copy = tmp_path / BASE_COMPOSE.name
+    shutil.copy2(BASE_COMPOSE, base_copy)
+    (tmp_path / "config").mkdir(exist_ok=True)
+    (tmp_path / "scripts").mkdir(exist_ok=True)
+
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(f"{k}={v}" for k, v in env_vars.items()) + "\n",
         encoding="utf-8",
     )
 
-    cmd = ["docker", "compose", "-f", str(BASE_COMPOSE)]
+    cmd = ["docker", "compose", "-f", str(base_copy)]
     if use_github_app_override:
-        cmd.extend(["-f", str(GITHUB_APP_COMPOSE)])
+        override_copy = tmp_path / GITHUB_APP_COMPOSE.name
+        shutil.copy2(GITHUB_APP_COMPOSE, override_copy)
+        cmd.extend(["-f", str(override_copy)])
     cmd.extend(["--env-file", str(env_file)])
     if scheduler_profile:
         cmd.extend(["--profile", "scheduler"])
@@ -67,7 +76,7 @@ def _run_compose_config(
     }
     return subprocess.run(
         cmd,
-        cwd=str(REPO_ROOT),
+        cwd=str(tmp_path),
         env=proc_env,
         capture_output=True,
         text=True,
