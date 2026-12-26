@@ -1,5 +1,6 @@
 from ghdcbot.config.models import IdentityMapping, RoleMappingConfig
 from ghdcbot.core.models import Score
+from ghdcbot.engine.assignment import RoleBasedAssignmentStrategy
 from ghdcbot.engine.planning import plan_discord_roles, plan_github_assignments
 
 
@@ -47,6 +48,120 @@ def test_github_assignment_plans_deterministic_ordering() -> None:
 
     assert first == second
     assert [plan.repo for plan in first[:2]] == ["a", "b"]
+
+
+def test_role_based_strategy_issue_assignments_deterministic() -> None:
+    strategy = RoleBasedAssignmentStrategy(
+        role_to_github_users={"Contributor": ["bob", "alice"]},
+        issue_roles=["Contributor"],
+        review_roles=["Contributor"],
+    )
+
+    plan_a = strategy.plan_issue_assignments(
+        [
+            {"repo": "a", "number": 10, "assignees": []},
+            {"repo": "a", "number": 9, "assignees": []},
+            {"repo": "a", "number": 8, "assignees": []},
+        ],
+        [],
+    )
+    plan_b = strategy.plan_issue_assignments(
+        [
+            {"repo": "a", "number": 8, "assignees": []},
+            {"repo": "a", "number": 10, "assignees": []},
+            {"repo": "a", "number": 9, "assignees": []},
+        ],
+        [],
+    )
+    assert plan_a == plan_b
+    assert [(p.repo, p.issue_number, p.assignee) for p in plan_a] == [
+        ("a", 8, "alice"),
+        ("a", 9, "bob"),
+        ("a", 10, "alice"),
+    ]
+
+    # Adding a newer issue must not shift assignees for existing issues.
+    plan_with_new = strategy.plan_issue_assignments(
+        [
+            {"repo": "a", "number": 11, "assignees": []},
+            {"repo": "a", "number": 10, "assignees": []},
+            {"repo": "a", "number": 9, "assignees": []},
+            {"repo": "a", "number": 8, "assignees": []},
+        ],
+        [],
+    )
+    by_number_before = {p.issue_number: p.assignee for p in plan_a}
+    by_number_after = {p.issue_number: p.assignee for p in plan_with_new}
+    for number, assignee in by_number_before.items():
+        assert by_number_after[number] == assignee
+    assert by_number_after[11] == "bob"
+
+
+def test_role_based_strategy_review_requests_deterministic() -> None:
+    strategy = RoleBasedAssignmentStrategy(
+        role_to_github_users={"Contributor": ["bob", "alice"]},
+        issue_roles=["Contributor"],
+        review_roles=["Contributor"],
+    )
+
+    plan_a = strategy.plan_review_requests(
+        [
+            {"repo": "b", "number": 5},
+            {"repo": "a", "number": 10},
+            {"repo": "a", "number": 8},
+        ],
+        [],
+    )
+    plan_b = strategy.plan_review_requests(
+        [
+            {"repo": "a", "number": 8},
+            {"repo": "b", "number": 5},
+            {"repo": "a", "number": 10},
+        ],
+        [],
+    )
+    assert plan_a == plan_b
+    assert [(p.repo, p.pr_number, p.reviewer) for p in plan_a] == [
+        ("a", 8, "alice"),
+        ("a", 10, "bob"),
+        ("b", 5, "alice"),
+    ]
+
+    # Adding a newer PR in repo "a" must not shift reviewers for existing PRs.
+    plan_with_new = strategy.plan_review_requests(
+        [
+            {"repo": "a", "number": 11},
+            {"repo": "a", "number": 10},
+            {"repo": "a", "number": 8},
+        ],
+        [],
+    )
+    assert [(p.repo, p.pr_number, p.reviewer) for p in plan_with_new] == [
+        ("a", 8, "alice"),
+        ("a", 10, "bob"),
+        ("a", 11, "alice"),
+    ]
+
+
+def test_role_based_strategy_skips_assigned_issues_after_sorting() -> None:
+    strategy = RoleBasedAssignmentStrategy(
+        role_to_github_users={"Contributor": ["bob", "alice"]},
+        issue_roles=["Contributor"],
+        review_roles=["Contributor"],
+    )
+
+    plans = strategy.plan_issue_assignments(
+        [
+            {"repo": "a", "number": 10, "assignees": []},
+            {"repo": "a", "number": 9, "assignees": ["carol"]},
+            {"repo": "a", "number": 8, "assignees": []},
+        ],
+        [],
+    )
+    assert [(p.repo, p.issue_number, p.assignee) for p in plans] == [
+        ("a", 8, "alice"),
+        ("a", 10, "bob"),
+    ]
 
 
 def _dt(days: int):

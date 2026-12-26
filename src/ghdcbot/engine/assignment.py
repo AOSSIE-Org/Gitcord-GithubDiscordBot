@@ -33,7 +33,7 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
             return []
         queue = deque(eligible)
         plans: list[AssignmentPlan] = []
-        for issue in issues:
+        for issue in sorted(issues, key=lambda i: (i.get("repo", ""), i.get("number", 0))):
             # Skip issues that already have assignees (don't overwrite existing assignments)
             assignees = issue.get("assignees", [])
             if assignees:
@@ -57,7 +57,7 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
             return []
         queue = deque(eligible)
         plans: list[ReviewPlan] = []
-        for pr in pull_requests:
+        for pr in sorted(pull_requests, key=lambda p: (p.get("repo", ""), p.get("number", 0))):
             reviewer = queue[0]
             queue.rotate(-1)
             plans.append(
