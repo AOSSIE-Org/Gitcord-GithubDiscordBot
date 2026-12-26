@@ -542,13 +542,17 @@ def send_issue_opened_channel_notification(
     config: NotificationConfig,
     pr_open_channels: dict[str, str],
     github_org: str,
+    *,
+    ignore_issue_opened_flag: bool = False,
 ) -> bool:
     """Post an issue-opened announcement to a repo-mapped Discord channel/thread.
 
     Reuses ``discord.pr_open_channels``. Message always includes Opened by and
     Assigned to (None until assigned). Verified authors/assignees are @mentioned.
     """
-    if not config.enabled or not getattr(config, "issue_opened", False):
+    if not config.enabled or (
+        not ignore_issue_opened_flag and not getattr(config, "issue_opened", False)
+    ):
         return False
     if event.event_type != "issue_opened":
         return False
