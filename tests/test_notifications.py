@@ -635,6 +635,45 @@ def test_assignment_sent_with_old_key_is_not_sent_again(tmp_path) -> None:
     assert len(discord_writer.dms_sent) == 1
 
 
+def test_review_sent_with_old_key_is_not_sent_again(tmp_path) -> None:
+    """Records saved before the key had the commit still stop a repeat DM."""
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    storage.list_verified_identity_mappings = lambda: [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_result=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    def reviewed(when: datetime, commit_id: str) -> ContributionEvent:
+        return ContributionEvent(
+            github_user="mentor",
+            event_type="pr_reviewed",
+            repo="test-repo",
+            created_at=when,
+            payload={
+                "pr_number": 56,
+                "state": "CHANGES_REQUESTED",
+                "pr_author": "alice",
+                "commit_id": commit_id,
+            },
+        )
+
+    now = datetime.now(UTC)
+    old = reviewed(now - timedelta(hours=1), "aaa")
+    storage.claim_notification_sent(
+        "pr_reviewed:test-repo:56:alice:mentor:CHANGES_REQUESTED", old, "discord123", None
+    )
+
+    def send(event: ContributionEvent) -> bool:
+        return send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert send(old) is False  # already sent with the old key
+    assert send(reviewed(now + timedelta(hours=1), "bbb")) is True  # reviewed again after a push
+    assert len(discord_writer.dms_sent) == 1
+
+
 def test_send_notification_dry_run() -> None:
     """Test that notifications are skipped in dry-run mode."""
     storage = MockStorage()
