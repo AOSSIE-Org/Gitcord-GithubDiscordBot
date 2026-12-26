@@ -128,7 +128,11 @@ class IdentityLinkService:
             )
             return False, None
 
-        self._storage.mark_identity_verified(discord_user_id, github_user)
+        self._storage.mark_identity_verified(
+            discord_user_id,
+            github_user,
+            expected_verification_code=code,
+        )
         append_audit = getattr(self._storage, "append_audit_event", None)
         if callable(append_audit):
             append_audit({

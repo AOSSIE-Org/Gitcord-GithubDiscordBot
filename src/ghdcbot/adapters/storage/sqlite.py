@@ -579,7 +579,13 @@ class SqliteStorage:
             ).fetchone()
         return dict(row) if row else None
 
-    def mark_identity_verified(self, discord_user_id: str, github_user: str) -> None:
+    def mark_identity_verified(
+        self,
+        discord_user_id: str,
+        github_user: str,
+        *,
+        expected_verification_code: str | None = None,
+    ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         gh_norm = github_user.strip().lower()
         with self._connect() as conn:
@@ -604,18 +610,40 @@ class SqliteStorage:
             ).fetchone()
             if row:
                 raise ValueError("discord_user_id is already verified for another GitHub user")
-            conn.execute(
-                """
-                UPDATE identity_links
-                SET verified = 1,
-                    verified_at = ?,
-                    verification_code = NULL,
-                    expires_at = NULL,
-                    unlinked_at = NULL
-                WHERE discord_user_id = ? AND github_user_normalized = ?
-                """,
-                (now, discord_user_id, gh_norm),
-            )
+            if expected_verification_code is not None:
+                cursor = conn.execute(
+                    """
+                    UPDATE identity_links
+                    SET verified = 1,
+                        verified_at = ?,
+                        verification_code = NULL,
+                        expires_at = NULL,
+                        unlinked_at = NULL
+                    WHERE discord_user_id = ?
+                      AND github_user_normalized = ?
+                      AND verified = 0
+                      AND unlinked_at IS NULL
+                      AND verification_code = ?
+                    """,
+                    (now, discord_user_id, gh_norm, expected_verification_code),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError(
+                        "Pending identity claim changed or was replaced during verification; please try again."
+                    )
+            else:
+                conn.execute(
+                    """
+                    UPDATE identity_links
+                    SET verified = 1,
+                        verified_at = ?,
+                        verification_code = NULL,
+                        expires_at = NULL,
+                        unlinked_at = NULL
+                    WHERE discord_user_id = ? AND github_user_normalized = ?
+                    """,
+                    (now, discord_user_id, gh_norm),
+                )
             # The owner proved control of the account: drop competing pending claims for it,
             # while preserving historical unlinked rows (unlinked_at IS NOT NULL).
             conn.execute(
