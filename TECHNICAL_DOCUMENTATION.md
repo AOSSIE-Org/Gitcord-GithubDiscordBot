@@ -125,7 +125,7 @@ Gitcord supports **9 notification types** that cover the full GitHub contributio
 
 | Notification Type | Config Flag | Trigger | Recipient | Message | Dedup Key |
 |---|---|---|---|---|---|
-| **Issue Assigned** | `issue_assignment` | Issue assigned to a user | Assignee | 📋 Assigned to you: `[title]` | `issue_assigned:{repo}:{issue_number}:{user}` |
+| **Issue Assigned** | `issue_assignment` | Issue assigned to a user | Assignee | 📋 Assigned to you: `[title]` | `issue_assigned:{repo}:{issue_number}:{user}:{assigned_at}` |
 | **PR Review Requested** | `pr_review_requested` | Reviewer requested on PR | Reviewer | 👀 Review requested: `[title]` | `pr_review_requested:{repo}:{pr_number}:{user}:{reviewer_id}` |
 | **PR Approved** | `pr_review_result` | PR review approved | PR Author | ✅ Approved: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{review_id}:APPROVED` |
 | **Changes Requested** | `pr_review_result` | Changes requested on PR | PR Author | 🔁 Changes requested: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{review_id}:CHANGES_REQUESTED` |

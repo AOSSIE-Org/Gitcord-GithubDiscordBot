@@ -857,6 +857,15 @@ class SqliteStorage:
             ).fetchone()
         return row is not None
 
+    def notification_sent_at(self, dedupe_key: str) -> datetime | None:
+        """Return when a notification was sent, or None if it was not sent."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sent_at FROM notifications_sent WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+        return _parse_utc(row["sent_at"]) if row else None
+
     def claim_notification_sent(
         self,
         dedupe_key: str,
