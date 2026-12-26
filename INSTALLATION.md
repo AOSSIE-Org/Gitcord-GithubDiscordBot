@@ -287,6 +287,8 @@ Start with defaults in the template:
 
 Optional blocks (`notifications`, `repos` filter, weekly `discord.digest`) are commented in `config/example.yaml` — enable only when needed. The weekly digest is auto-only (no slash command) and is **not** the same as `activity_channel_id`; see [docs/DOCKER.md](docs/DOCKER.md#weekly-maintainer-digest-optional).
 
+**Workload- & OOO-aware review routing (`assignments.workload_aware_review_routing`):** defaults to `false` (legacy round-robin). To enable safely, set `assignments.workload_aware_review_routing: true` while `runtime.mode: "dry-run"` and inspect `reports/audit.json` / `audit.md` before switching to `active`. When enabled, Gitcord skips draft PRs and PRs with existing `requested_reviewers` or `requested_teams`, excludes verified contributors with an active `/ooo` window, and picks the lowest-load eligible reviewer (where workload counts open-PR `requested_reviewers` entries plus plans made in the same run, not submitted-but-unfinished reviews). If OOO lookup, verified identity lookup, or open-PR listing fails or is incomplete, review planning is suppressed fail-closed for that run and recorded in `review_planning_suppressed_reasons` in `reports/audit.json` (in `dry-run` and `observer` modes) or in `<data_dir>/audit_events.jsonl` (in `active` mode with SQLite storage).
+
 **Reference configs** (not used automatically): `config/examples/` (e.g. AOSSIE sample, remote bootstrap templates).
 
 ### 6.3 Validate setup (recommended)
