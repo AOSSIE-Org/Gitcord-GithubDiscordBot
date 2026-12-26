@@ -2708,7 +2708,7 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
             check_runs = data.get("check_runs", [])
             # If any check run failed, CI failed
             for run in check_runs:
-                conclusion = run.get("conclusion", "").lower()
+                conclusion = (run.get("conclusion") or "").lower()
                 if conclusion == "failure":
                     return True
         # Also check status API (legacy status checks)
@@ -2718,7 +2718,7 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
         )
         if status_response.status_code == 200:
             status_data = status_response.json()
-            state = status_data.get("state", "").lower()
+            state = (status_data.get("state") or "").lower()
             if state == "failure":
                 return True
     except Exception as e:  # noqa: BLE001
