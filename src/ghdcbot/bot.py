@@ -2543,9 +2543,10 @@ def run_bot(config_path: str) -> None:
             return
             
         # 3. Validate inputs
+        org = (getattr(config.github, "org", "") or "").strip()
         repo = repo.strip()
         title = title.strip()
-        ok, err_msg = validate_issue_params(title, repo, config.github.org)
+        ok, err_msg = validate_issue_params(title, repo, org)
         if not ok:
             await interaction.followup.send(f"❌ {err_msg}", ephemeral=True)
             return
@@ -2563,7 +2564,7 @@ def run_bot(config_path: str) -> None:
         
         issue_data = await asyncio.to_thread(
             github_adapter.create_issue,
-            config.github.org,
+            org,
             repo,
             title,
             description,
@@ -2580,10 +2581,11 @@ def run_bot(config_path: str) -> None:
         # 5. Build embed
         embed_dict = build_issue_created_embed(
             issue_data,
-            config.github.org,
+            org,
             repo,
             github_username,
             discord_user_id,
+            api_base=getattr(config.github, "api_base", None),
         )
         embed = discord.Embed.from_dict(embed_dict)
         
@@ -2591,7 +2593,7 @@ def run_bot(config_path: str) -> None:
         append_audit = getattr(storage, "append_audit_event", None)
         if callable(append_audit):
             ctx = format_issue_creation_audit_context(
-                config.github.org, repo, issue_data.get("number", 0), title, github_username, discord_user_id
+                org, repo, issue_data.get("number", 0), title, github_username, discord_user_id
             )
             try:
                 await asyncio.to_thread(
