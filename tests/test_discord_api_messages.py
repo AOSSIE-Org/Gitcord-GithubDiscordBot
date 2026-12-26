@@ -96,6 +96,16 @@ def test_create_message_malformed_json_returns_none() -> None:
     assert adapter.create_message("chan-1", "hello") is None
 
 
+def test_send_dm_malformed_json_returns_false() -> None:
+    adapter, mock_client = _adapter()
+    mock_client.request.return_value = httpx.Response(
+        200, text="not-json", request=httpx.Request("POST", "https://discord.com")
+    )
+
+    assert adapter.send_dm("user-1", "hello") is False
+    mock_client.request.assert_called_once()
+
+
 def test_create_message_missing_id_returns_none() -> None:
     adapter, mock_client = _adapter()
     mock_client.request.return_value = httpx.Response(
