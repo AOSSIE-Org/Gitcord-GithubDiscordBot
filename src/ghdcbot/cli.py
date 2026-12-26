@@ -178,6 +178,7 @@ def main() -> None:
                 )
             )
         elif args.command == "export-audit":
+            from datetime import date, time
             from datetime import datetime as dt
             from ghdcbot.engine.audit_export import (
                 filter_audit_events,
@@ -218,7 +219,11 @@ def main() -> None:
                     raise SystemExit(1) from e
             if args.to_time:
                 try:
-                    to_time = dt.fromisoformat(args.to_time.replace("Z", "+00:00"))
+                    try:
+                        # A date without a time means "through the end of that day".
+                        to_time = dt.combine(date.fromisoformat(args.to_time), time.max)
+                    except ValueError:
+                        to_time = dt.fromisoformat(args.to_time.replace("Z", "+00:00"))
                 except ValueError as e:
                     logging.getLogger("CLI").error("Invalid --to time format (use ISO-8601 UTC): %s", e)
                     raise SystemExit(1) from e
