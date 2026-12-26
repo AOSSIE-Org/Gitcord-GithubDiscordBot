@@ -69,9 +69,17 @@ class DiscordApiAdapter:
         member_roles: dict[str, list[str]] = {}
         missing_role_ids: set[str] = set()
         for member in members:
-            role_names = [role_lookup.get(role_id, "") for role_id in member["roles"]]
+            raw_roles = member.get("roles")
+            if not isinstance(raw_roles, list):
+                self._logger.warning(
+                    "Malformed member roles field; member roles data cannot be determined",
+                    extra={"guild_id": self._guild_id},
+                )
+                return None
+            role_ids = [rid for rid in raw_roles if isinstance(rid, str)]
+            role_names = [role_lookup.get(role_id, "") for role_id in role_ids]
             missing_role_ids.update(
-                role_id for role_id in member["roles"] if role_id not in role_lookup
+                role_id for role_id in role_ids if role_id not in role_lookup
             )
             member_roles[member["user"]["id"]] = sorted(
                 [name for name in role_names if name]
@@ -112,8 +120,21 @@ class DiscordApiAdapter:
                 extra={"guild_id": self._guild_id, "user_id": discord_user_id},
             )
             return []
-        member = response.json()
-        role_names = [role_lookup.get(role_id, "") for role_id in member.get("roles", [])]
+        member = self._safe_json(response, context="list_roles_for_member")
+        if not isinstance(member, dict):
+            self._logger.warning(
+                "Unexpected Discord member payload",
+                extra={"guild_id": self._guild_id, "user_id": discord_user_id},
+            )
+            return []
+        raw_roles = member.get("roles")
+        if not isinstance(raw_roles, list):
+            return []
+        role_names = [
+            role_lookup.get(role_id, "")
+            for role_id in raw_roles
+            if isinstance(role_id, str)
+        ]
         return sorted([name for name in role_names if name])
 
     def list_members(self) -> list[dict]:
@@ -386,6 +407,16 @@ class DiscordApiAdapter:
                 return role["id"]
         return None
 
+    def _safe_json(self, response: httpx.Response, *, context: str) -> object | None:
+        try:
+            return response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                "Invalid JSON in Discord response",
+                extra={"guild_id": self._guild_id, "context": context, "error": str(exc)},
+            )
+            return None
+
     def _list_roles(self) -> tuple[list[dict], bool]:
         response = self._request("GET", f"/guilds/{self._guild_id}/roles")
         if response is None or response.status_code != 200:
@@ -394,8 +425,36 @@ class DiscordApiAdapter:
                 extra={"guild_id": self._guild_id},
             )
             return [], False
-        roles = response.json()
-        roles_sorted = sorted(roles, key=lambda role: (role.get("position", 0), role["id"]))
+        roles = self._safe_json(response, context="list_roles")
+        if not isinstance(roles, list):
+            self._logger.warning(
+                "Unexpected Discord roles payload",
+                extra={"guild_id": self._guild_id},
+            )
+            return [], False
+        valid_roles = [
+            role
+            for role in roles
+            if isinstance(role, dict)
+            and isinstance(role.get("id"), str)
+            and isinstance(role.get("name"), str)
+        ]
+        if len(valid_roles) != len(roles):
+            self._logger.warning(
+                "Malformed role entry in Discord roles payload",
+                extra={"guild_id": self._guild_id},
+            )
+            return [], False
+        roles_sorted = sorted(
+            valid_roles,
+            key=lambda role: (
+                role.get("position")
+                if isinstance(role.get("position"), (int, float))
+                and not isinstance(role.get("position"), bool)
+                else 0,
+                role["id"],
+            ),
+        )
         self._logger.info(
             "Loaded Discord roles",
             extra={"guild_id": self._guild_id, "count": len(roles_sorted)},
@@ -417,11 +476,30 @@ class DiscordApiAdapter:
                     extra={"guild_id": self._guild_id, "after": after},
                 )
                 return [], False
-            page = response.json()
+            page = self._safe_json(response, context="list_members")
+            if not isinstance(page, list):
+                self._logger.warning(
+                    "Unexpected Discord members payload",
+                    extra={"guild_id": self._guild_id, "after": after},
+                )
+                return [], False
             if not page:
                 break
-            members.extend(page)
-            after = page[-1]["user"]["id"]
+            valid_page = [
+                member
+                for member in page
+                if isinstance(member, dict)
+                and isinstance(member.get("user"), dict)
+                and isinstance(member["user"].get("id"), str)
+            ]
+            if len(valid_page) != len(page):
+                self._logger.warning(
+                    "Malformed member entry in Discord members page",
+                    extra={"guild_id": self._guild_id, "after": after},
+                )
+                return [], False
+            members.extend(valid_page)
+            after = valid_page[-1]["user"]["id"]
         self._logger.info(
             "Loaded Discord members",
             extra={"guild_id": self._guild_id, "count": len(members)},
