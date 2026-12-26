@@ -142,13 +142,8 @@ class DiscordApiAdapter:
             )
             return False
         path = f"/guilds/{self._guild_id}/members/{discord_user_id}/roles/{role_id}"
-        try:
-            response = self._client.request("PUT", path)
-        except httpx.HTTPError as exc:
-            self._logger.warning(
-                "Discord add role failed",
-                extra={"user_id": discord_user_id, "role": role_name, "error": str(exc)},
-            )
+        response = self._request("PUT", path, return_permission_response=True)
+        if response is None:
             return False
         if response.status_code in (200, 204):
             self._logger.info(
@@ -156,21 +151,20 @@ class DiscordApiAdapter:
                 extra={"user_id": discord_user_id, "role": role_name},
             )
             return True
-        else:
-            try:
-                body = response.text[:500] if response.text else ""
-            except Exception:
-                body = ""
-            self._logger.warning(
-                "Discord add role failed (check bot role is above target role and has Manage Roles)",
-                extra={
-                    "user_id": discord_user_id,
-                    "role": role_name,
-                    "status_code": response.status_code,
-                    "response": body,
-                },
-            )
-            return False
+        try:
+            body = response.text[:500] if response.text else ""
+        except Exception:
+            body = ""
+        self._logger.warning(
+            "Discord add role failed (check bot role is above target role and has Manage Roles)",
+            extra={
+                "user_id": discord_user_id,
+                "role": role_name,
+                "status_code": response.status_code,
+                "response": body,
+            },
+        )
+        return False
 
     def remove_role(self, discord_user_id: str, role_name: str) -> None:
         """Remove a role from a guild member. Calls Discord API unless request fails."""
@@ -182,13 +176,8 @@ class DiscordApiAdapter:
             )
             return
         path = f"/guilds/{self._guild_id}/members/{discord_user_id}/roles/{role_id}"
-        try:
-            response = self._client.request("DELETE", path)
-        except httpx.HTTPError as exc:
-            self._logger.warning(
-                "Discord remove role failed",
-                extra={"user_id": discord_user_id, "role": role_name, "error": str(exc)},
-            )
+        response = self._request("DELETE", path, return_permission_response=True)
+        if response is None:
             return
         if response.status_code in (200, 204):
             self._logger.info(
@@ -237,17 +226,13 @@ class DiscordApiAdapter:
         else:
             payload["flags"] = 4  # SUPPRESS_EMBEDS — link previews only
         payload["allowed_mentions"] = {"parse": ["users"]}
-        try:
-            response = self._client.request(
-                "POST",
-                f"/channels/{channel_id}/messages",
-                json=payload,
-            )
-        except httpx.HTTPError as exc:
-            self._logger.warning(
-                "Discord send_message failed",
-                extra={"channel_id": channel_id, "error": str(exc)},
-            )
+        response = self._request(
+            "POST",
+            f"/channels/{channel_id}/messages",
+            json_body=payload,
+            return_permission_response=True,
+        )
+        if response is None:
             return None
         if response.status_code not in (200, 201):
             self._logger.warning(
@@ -292,21 +277,13 @@ class DiscordApiAdapter:
             payload["flags"] = 0
         else:
             payload["flags"] = 4
-        try:
-            response = self._client.request(
-                "PATCH",
-                f"/channels/{channel_id}/messages/{message_id}",
-                json=payload,
-            )
-        except httpx.HTTPError as exc:
-            self._logger.warning(
-                "Discord edit_message failed",
-                extra={
-                    "channel_id": channel_id,
-                    "message_id": message_id,
-                    "error": str(exc),
-                },
-            )
+        response = self._request(
+            "PATCH",
+            f"/channels/{channel_id}/messages/{message_id}",
+            json_body=payload,
+            return_permission_response=True,
+        )
+        if response is None:
             return False
         if response.status_code not in (200, 201):
             self._logger.warning(
@@ -328,51 +305,50 @@ class DiscordApiAdapter:
         if not content:
             return True
         text = content[:2000]
-        try:
-            # Create or get DM channel
-            response = self._client.request(
-                "POST",
-                "/users/@me/channels",
-                json={"recipient_id": discord_user_id},
-            )
-            if response.status_code not in (200, 201):
-                self._logger.warning(
-                    "Discord DM channel creation failed",
-                    extra={"user_id": discord_user_id, "status_code": response.status_code},
-                )
-                return False
-            channel_data = response.json()
-            channel_id = channel_data.get("id")
-            if not channel_id:
-                self._logger.warning(
-                    "Discord DM channel creation returned no channel ID",
-                    extra={"user_id": discord_user_id},
-                )
-                return False
-            
-            # Send message to DM channel
-            msg_response = self._client.request(
-                "POST",
-                f"/channels/{channel_id}/messages",
-                json={
-                    "content": text,
-                    "flags": 4,  # 4 = SUPPRESS_EMBEDS (no link previews)
-                    "allowed_mentions": {"parse": ["users"]},
-                },
-            )
-            if msg_response.status_code not in (200, 201):
-                self._logger.warning(
-                    "Discord DM send failed",
-                    extra={"user_id": discord_user_id, "status_code": msg_response.status_code},
-                )
-                return False
-            return True
-        except httpx.HTTPError as exc:
+        # Create or get DM channel
+        response = self._request(
+            "POST",
+            "/users/@me/channels",
+            json_body={"recipient_id": discord_user_id},
+            return_permission_response=True,
+        )
+        if response is None:
+            return False
+        if response.status_code not in (200, 201):
             self._logger.warning(
-                "Discord DM failed",
-                extra={"user_id": discord_user_id, "error": str(exc)},
+                "Discord DM channel creation failed",
+                extra={"user_id": discord_user_id, "status_code": response.status_code},
             )
             return False
+        channel_data = response.json()
+        channel_id = channel_data.get("id")
+        if not channel_id:
+            self._logger.warning(
+                "Discord DM channel creation returned no channel ID",
+                extra={"user_id": discord_user_id},
+            )
+            return False
+
+        # Send message to DM channel
+        msg_response = self._request(
+            "POST",
+            f"/channels/{channel_id}/messages",
+            json_body={
+                "content": text,
+                "flags": 4,  # 4 = SUPPRESS_EMBEDS (no link previews)
+                "allowed_mentions": {"parse": ["users"]},
+            },
+            return_permission_response=True,
+        )
+        if msg_response is None:
+            return False
+        if msg_response.status_code not in (200, 201):
+            self._logger.warning(
+                "Discord DM send failed",
+                extra={"user_id": discord_user_id, "status_code": msg_response.status_code},
+            )
+            return False
+        return True
 
     def _resolve_role_id(self, role_name: str) -> str | None:
         """Resolve role name to Discord role ID (case-insensitive). Returns None if not found."""
@@ -428,11 +404,22 @@ class DiscordApiAdapter:
         )
         return members, True
 
-    def _request(self, method: str, path: str, params: dict | None = None) -> httpx.Response | None:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict | None = None,
+        *,
+        json_body: dict | None = None,
+        return_permission_response: bool = False,
+    ) -> httpx.Response | None:
         retries = 0
+        request_kwargs: dict = {"params": params}
+        if json_body is not None:
+            request_kwargs["json"] = json_body
         while True:
             try:
-                response = self._client.request(method, path, params=params)
+                response = self._client.request(method, path, **request_kwargs)
             except httpx.HTTPError as exc:
                 self._logger.warning(
                     "Discord request failed", extra={"path": path, "error": str(exc)}
@@ -482,7 +469,7 @@ class DiscordApiAdapter:
                 "Discord permission issue",
                 extra={"path": path, "status_code": response.status_code},
             )
-            return None
+            return response if return_permission_response else None
 
         rate_limit = _parse_rate_limit(response.headers)
         if rate_limit.remaining is not None and rate_limit.remaining <= 1:

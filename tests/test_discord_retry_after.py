@@ -151,3 +151,72 @@ def test_request_stops_cleanly_when_429_body_is_not_a_dict(monkeypatch) -> None:
 
     assert adapter._request("GET", "/guilds/guild-1/members") is None
     assert len(sleeps) == limit
+
+
+def test_create_message_retries_429_and_5xx(monkeypatch) -> None:
+    adapter, sleeps = _adapter(
+        monkeypatch,
+        [
+            _response(429, {"retry_after": 0.2}),
+            _response(503),
+            _response(201, {"id": "msg-42"}),
+        ],
+    )
+
+    msg_id = adapter.create_message("chan-1", "hello")
+
+    assert msg_id == "msg-42"
+    assert sleeps == [0.2, 2.0]
+    assert adapter._client.request.call_count == 3
+
+
+def test_edit_message_retries_429(monkeypatch) -> None:
+    adapter, sleeps = _adapter(
+        monkeypatch,
+        [_response(429, {"retry_after": 0.3}), _response(200, {"id": "msg-1"})],
+    )
+
+    ok = adapter.edit_message("chan-1", "msg-1", "updated")
+
+    assert ok is True
+    assert sleeps == [0.3]
+    assert adapter._client.request.call_count == 2
+
+
+def test_send_dm_retries_429_on_channel_and_message(monkeypatch) -> None:
+    adapter, sleeps = _adapter(
+        monkeypatch,
+        [
+            _response(429, {"retry_after": 0.1}),
+            _response(200, {"id": "dm-1"}),
+            _response(429, {"retry_after": 0.2}),
+            _response(200, {"id": "msg-1"}),
+        ],
+    )
+
+    ok = adapter.send_dm("user-1", "hi")
+
+    assert ok is True
+    assert sleeps == [0.1, 0.2]
+    assert adapter._client.request.call_count == 4
+
+
+def test_add_and_remove_role_retry_429(monkeypatch) -> None:
+    roles_resp = _response(200, [{"id": "r1", "name": "Contributor", "position": 1}])
+    adapter, sleeps = _adapter(
+        monkeypatch,
+        [
+            roles_resp,
+            _response(429, {"retry_after": 0.15}),
+            _response(204),
+            roles_resp,
+            _response(429, {"retry_after": 0.25}),
+            _response(204),
+        ],
+    )
+
+    assert adapter.add_role("user-1", "Contributor") is True
+    adapter.remove_role("user-1", "Contributor")
+
+    assert sleeps == [0.15, 0.25]
+    assert adapter._client.request.call_count == 6
