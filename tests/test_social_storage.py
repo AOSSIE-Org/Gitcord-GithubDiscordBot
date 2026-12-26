@@ -137,6 +137,27 @@ class TestSetSocialProfile:
         assert updated["profile_handle"] == "Alice"
         assert updated["verified"] == 1
 
+    def test_same_non_ascii_handle_preserves_verified_status(self, storage):
+        """Should retain verified=1 when a legacy non-ASCII handle is resubmitted lowercased"""
+        storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="É",
+            display_value="https://x.com/É",
+            verified=True,
+        )
+
+        updated = storage.set_social_profile(
+            discord_user_id="123456",
+            platform="x",
+            profile_handle="é",
+            display_value="https://x.com/é",
+            verified=False,
+        )
+
+        assert updated["profile_handle"] == "é"
+        assert updated["verified"] == 1
+
     def test_changing_handle_with_verified_true_sets_verified(self, storage):
         """Should set verified=1 when changing handle with verified=True"""
         storage.set_social_profile(
