@@ -940,6 +940,36 @@ def test_changes_requested_coalesces_multiple_reviews_from_same_reviewer() -> No
     assert "Changes Requested" in discord_writer.dms_sent[0][1]
 
 
+@pytest.mark.parametrize(("reviewer", "expected_dms"), [("mentor1", 2), ("coderabbitai[bot]", 1)])
+def test_changes_requested_again_after_new_commits(reviewer: str, expected_dms: int) -> None:
+    """A person's second round on new commits sends a DM; a bot's does not."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "contributor"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_result=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    for review_id, commit_id in [(1, "aaa"), (2, "aaa"), (3, "bbb")]:
+        event = ContributionEvent(
+            github_user=reviewer,
+            event_type="pr_reviewed",
+            repo="test-repo",
+            created_at=datetime.now(UTC),
+            payload={
+                "pr_number": 56,
+                "state": "CHANGES_REQUESTED",
+                "pr_author": "contributor",
+                "review_id": review_id,
+                "commit_id": commit_id,
+            },
+        )
+        send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert len(discord_writer.dms_sent) == expected_dms
+
+
 def test_build_dedupe_key_comment_reviews_ignore_review_id() -> None:
     base = {
         "pr_number": 56,

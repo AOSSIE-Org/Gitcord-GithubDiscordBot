@@ -1788,7 +1788,8 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
     """Build deduplication key: event_type:repo:target:target_github_user (lowercase for case-insensitivity).
 
     For all pr_reviewed states, coalesce by reviewer + state (not review_id) so many
-    messages/review rounds from the same reviewer only produce one DM per state.
+    messages from the same reviewer only produce one DM per state. A person's review also
+    counts the reviewed commit, so a new round after a push sends a new DM.
     """
     target = event.payload.get("issue_number") or event.payload.get("pr_number") or "unknown"
     # Use target_github_user (who receives notification) for dedupe; normalize to lowercase (GitHub is case-insensitive)
@@ -1801,7 +1802,13 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
         if state in {"COMMENT", "COMMENTED"}:
             state = "COMMENT"
         if state:
-            return f"{event.event_type}:{event.repo}:{target}:{user_key}:{reviewer}:{state}"
+            key = f"{event.event_type}:{event.repo}:{target}:{user_key}:{reviewer}:{state}"
+            # A person reviewing newer commits is a new round, so the author should hear about it.
+            # Bots review every push, so they stay at one DM per state.
+            commit_id = event.payload.get("commit_id")
+            if commit_id and not _is_github_bot_login(reviewer):
+                return f"{key}:{commit_id}"
+            return key
 
     if event.event_type == "pr_closed":
         closed_at = event.payload.get("closed_at") or event.created_at.isoformat()
