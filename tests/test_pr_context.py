@@ -408,6 +408,22 @@ def test_fetch_pr_context_ci_status() -> None:
     _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
     assert ci_status == "pending"
 
+    # Test mixed success + in_progress CI returns pending
+    mock_adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "in_progress", "conclusion": None},
+    ]
+    _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert ci_status == "pending"
+
+    # Test mixed success + waiting CI returns pending
+    mock_adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "waiting", "conclusion": None},
+    ]
+    _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert ci_status == "pending"
+
 
 def test_build_pr_embed_empty_assignees() -> None:
     """Test embed handles empty assignees/reviewers."""

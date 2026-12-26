@@ -185,6 +185,20 @@ class TestComputeCIStatus:
         ]
         assert _compute_ci_status(runs) == "failing"
 
+    def test_mixed_success_and_in_progress_returns_pending(self) -> None:
+        runs = [
+            {"status": "completed", "conclusion": "success"},
+            {"status": "in_progress", "conclusion": None},
+        ]
+        assert _compute_ci_status(runs) == "pending"
+
+    def test_mixed_success_and_waiting_returns_pending(self) -> None:
+        runs = [
+            {"status": "completed", "conclusion": "success"},
+            {"status": "waiting", "conclusion": None},
+        ]
+        assert _compute_ci_status(runs) == "pending"
+
 
 # ===================================================================
 # CodeRabbit detection
