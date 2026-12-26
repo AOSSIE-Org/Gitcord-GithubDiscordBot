@@ -102,6 +102,12 @@ def test_role_based_assignment_strategy_sorts_before_round_robin() -> None:
     review_a = strategy.plan_review_requests(initial_prs, [])
     review_b = strategy.plan_review_requests(later_prs, [])
 
+    # Baseline, mirroring the issue side: both plans cover every input PR, in
+    # sorted order. Without this, a dropped or mis-sorted plan could slip past
+    # the reviewer comparison below when no shared entries are missing.
+    assert [p.pr_number for p in review_a] == [19, 20]
+    assert [p.pr_number for p in review_b] == [19, 20, 21]
+
     review_b_by_number = {p.pr_number: p.reviewer for p in review_b}
     for plan in review_a:
         assert review_b_by_number[plan.pr_number] == plan.reviewer, (
