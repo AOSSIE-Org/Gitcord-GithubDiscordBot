@@ -31,9 +31,15 @@ from ghdcbot.engine.orchestrator import Orchestrator
 class _FakeGitHubReader:
     """Minimal GitHub reader stub for cursor timing tests."""
 
-    def __init__(self, events: list[ContributionEvent] | None = None) -> None:
+    def __init__(
+        self,
+        events: list[ContributionEvent] | None = None,
+        *,
+        incomplete_repos: frozenset[str] = frozenset(),
+    ) -> None:
         self._events = events or []
         self._repos_processed = 0
+        self._incomplete_repos = incomplete_repos
 
     def peek_repos_for_sync(self) -> int:
         return 1
@@ -46,7 +52,13 @@ class _FakeGitHubReader:
     def sync_request_count(self) -> int:
         return 0
 
-    def list_contributions(self, since: datetime) -> list[ContributionEvent]:
+    @property
+    def sync_incomplete_repos(self) -> frozenset[str]:
+        return self._incomplete_repos
+
+    def list_contributions(
+        self, since: datetime, repo_since: dict[str, datetime] | None = None
+    ) -> list[ContributionEvent]:
         self._repos_processed = 1
         return list(self._events)
 
@@ -60,11 +72,16 @@ class _FakeGitHubReader:
         return None
 
 
-def _make_config(tmp_path, *, notifications_enabled: bool = True) -> BotConfig:
+def _make_config(
+    tmp_path,
+    *,
+    mode: str = "active",
+    notifications_enabled: bool = True,
+) -> BotConfig:
     """Build a minimal BotConfig with notification configuration."""
     return BotConfig(
         runtime=RuntimeConfig(
-            mode="active",
+            mode=mode,
             data_dir=str(tmp_path),
             storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
             github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
@@ -84,6 +101,7 @@ def _make_config(tmp_path, *, notifications_enabled: bool = True) -> BotConfig:
             notifications=NotificationConfig(
                 enabled=notifications_enabled,
                 pr_opened=True,
+                issue_assignment=True,
                 verified_only=True,
             ),
         ),
@@ -95,25 +113,28 @@ def _make_orchestrator(
     tmp_path,
     events: list[ContributionEvent],
     *,
+    mode: str = "active",
     notifications_enabled: bool = True,
+    discord_writer: object | None = None,
+    incomplete_repos: frozenset[str] = frozenset(),
 ) -> tuple[Orchestrator, SqliteStorage]:
     """Helper to assemble Orchestrator with fake readers/writers."""
     storage = SqliteStorage(data_dir=str(tmp_path))
     storage.init_schema()
 
-    github = _FakeGitHubReader(events)
+    github = _FakeGitHubReader(events, incomplete_repos=incomplete_repos)
     discord_reader = SimpleNamespace(
         list_member_roles=dict,
         close=lambda: None,
     )
-    discord_writer = MagicMock()
+    writer = discord_writer if discord_writer is not None else MagicMock()
 
-    config = _make_config(tmp_path, notifications_enabled=notifications_enabled)
+    config = _make_config(tmp_path, mode=mode, notifications_enabled=notifications_enabled)
     orch = Orchestrator(
         github_reader=github,
         github_writer=github,
         discord_reader=discord_reader,
-        discord_writer=discord_writer,
+        discord_writer=writer,
         storage=storage,
         config=config,
     )
@@ -198,3 +219,119 @@ def test_cursor_unchanged_when_no_new_contributions(tmp_path) -> None:
     orch.run_once()
 
     assert storage.get_cursor("github") == prior_time
+
+
+def _verify_alice(storage: SqliteStorage) -> None:
+    storage.create_identity_claim(
+        "d-alice", "alice", "CODE1234", datetime.now(UTC) + timedelta(hours=1)
+    )
+    storage.mark_identity_verified("d-alice", "alice")
+
+
+def _issue_assigned(repo: str, created_at: datetime, number: int = 1) -> ContributionEvent:
+    return ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo=repo,
+        created_at=created_at,
+        payload={"issue_number": number, "title": f"Task {number}"},
+    )
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "observer"])
+def test_non_active_mode_does_not_advance_cursor_or_clear_retry(tmp_path, mode: str) -> None:
+    now = datetime.now(UTC)
+    prior = now - timedelta(days=2)
+    event_time = now - timedelta(hours=1)
+    event = _issue_assigned("repo-a", event_time)
+    writer = MagicMock()
+    writer.send_dm.return_value = True
+
+    orch, storage = _make_orchestrator(tmp_path, [event], mode=mode, discord_writer=writer)
+    _verify_alice(storage)
+    storage.set_cursor("github", prior)
+    storage.set_cursor("github:retry:repo-stale", prior)
+
+    orch.run_once()
+
+    assert storage.get_cursor("github") == prior
+    assert storage.get_cursor("github:retry:repo-stale") == prior
+    writer.send_dm.assert_not_called()
+    assert len(storage.list_contributions(prior)) == 1
+
+    active_orch, _ = _make_orchestrator(tmp_path, [event], mode="active", discord_writer=writer)
+    active_orch.run_once()
+
+    writer.send_dm.assert_called_once()
+    assert storage.get_cursor("github") == event_time
+    assert storage.get_cursor("github:retry:repo-stale") is None
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "observer"])
+def test_non_active_mode_without_prior_cursor_leaves_cursor_unset(tmp_path, mode: str) -> None:
+    now = datetime.now(UTC)
+    event = _issue_assigned("repo-a", now - timedelta(hours=1))
+
+    orch, storage = _make_orchestrator(tmp_path, [event], mode=mode)
+    assert storage.get_cursor("github") is None
+
+    orch.run_once()
+
+    assert storage.get_cursor("github") is None
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "observer"])
+def test_non_active_mode_with_incomplete_repo_does_not_write_retry_cursor(
+    tmp_path, mode: str
+) -> None:
+    now = datetime.now(UTC)
+    prior = now - timedelta(days=2)
+    event = _issue_assigned("repo-b", now - timedelta(hours=1))
+
+    orch, storage = _make_orchestrator(
+        tmp_path,
+        [event],
+        mode=mode,
+        incomplete_repos=frozenset({"repo-a"}),
+    )
+    storage.set_cursor("github", prior)
+
+    orch.run_once()
+
+    assert storage.get_cursor("github") == prior
+    assert storage.get_cursor("github:retry:repo-a") is None
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "observer"])
+def test_repeated_dry_run_does_not_duplicate_edited_issue_event(tmp_path, mode: str) -> None:
+    now = datetime.now(UTC)
+    prior = now - timedelta(days=2)
+    event_time = now - timedelta(hours=1)
+
+    first = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo-a",
+        created_at=event_time,
+        payload={"issue_number": 7, "title": "Old title", "labels": ["bug"]},
+    )
+    edited = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="repo-a",
+        created_at=event_time,
+        payload={"issue_number": 7, "title": "Edited title", "labels": ["bug", "priority"]},
+    )
+
+    orch1, storage = _make_orchestrator(tmp_path, [first], mode=mode)
+    storage.set_cursor("github", prior)
+    orch1.run_once()
+
+    orch2, _ = _make_orchestrator(tmp_path, [edited], mode=mode)
+    orch2.run_once()
+
+    assert storage.get_cursor("github") == prior
+    stored = list(storage.list_contributions(prior))
+    assert len(stored) == 1
+    assert stored[0].payload["title"] == "Old title"
+    assert stored[0].payload["labels"] == ["bug"]
