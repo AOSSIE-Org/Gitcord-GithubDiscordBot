@@ -127,10 +127,13 @@ def test_role_based_strategy_review_requests_deterministic() -> None:
         ("b", 5, "alice"),
     ]
 
-    # Adding a newer PR in repo "a" must not shift reviewers for existing PRs.
+    # Global (repo, number) ordering stays stable within the same repo and is
+    # independent of input order; adding a/11 before b/5 shifts b/5 under the
+    # shared round-robin queue (matching engine.planning._stable_pr_key).
     plan_with_new = strategy.plan_review_requests(
         [
             {"repo": "a", "number": 11},
+            {"repo": "b", "number": 5},
             {"repo": "a", "number": 10},
             {"repo": "a", "number": 8},
         ],
@@ -140,6 +143,7 @@ def test_role_based_strategy_review_requests_deterministic() -> None:
         ("a", 8, "alice"),
         ("a", 10, "bob"),
         ("a", 11, "alice"),
+        ("b", 5, "bob"),
     ]
 
 
