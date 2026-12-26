@@ -194,7 +194,10 @@ def determine_mentor_signal(
     # Check CI status
     if ci_status == "failing":
         return "Blocked by CI"
-    
+
+    if reviews is None:
+        return "Reviews unavailable"
+
     # Check review state
     states = current_review_states(reviews)
     approved_count = states.count("APPROVED")
@@ -223,7 +226,7 @@ def build_pr_embed(
     pr: dict,
     owner: str,
     repo: str,
-    reviews: list[dict],
+    reviews: list[dict] | None,
     ci_status: str,
     last_commit_time: datetime | None,
     discord_mention: str | None = None,
@@ -274,12 +277,15 @@ def build_pr_embed(
     ci_display = ci_status.title() if ci_status != "unknown" else "Unknown"
     
     # Review state
-    states = current_review_states(reviews)
-    approved_count = states.count("APPROVED")
-    changes_requested_count = states.count("CHANGES_REQUESTED")
-    review_state = f"{approved_count} approval{'s' if approved_count != 1 else ''}"
-    if changes_requested_count > 0:
-        review_state += f", {changes_requested_count} change{'s' if changes_requested_count != 1 else ''} requested"
+    if reviews is None:
+        review_state = "Unavailable"
+    else:
+        states = current_review_states(reviews)
+        approved_count = states.count("APPROVED")
+        changes_requested_count = states.count("CHANGES_REQUESTED")
+        review_state = f"{approved_count} approval{'s' if approved_count != 1 else ''}"
+        if changes_requested_count > 0:
+            review_state += f", {changes_requested_count} change{'s' if changes_requested_count != 1 else ''} requested"
     
     # Assignment
     assignees = pr.get("assignees", [])
@@ -373,8 +379,10 @@ def fetch_pr_context(
     if not pr:
         return (None, [], "unknown", None)
     
-    # Fetch reviews
+    # Fetch reviews (preserve None / incomplete as unavailable rather than empty list)
     reviews = github_adapter.get_pull_request_reviews(owner, repo, pr_number)
+    if reviews is not None and getattr(reviews, "incomplete", False):
+        reviews = None
     
     # Fetch CI status from check runs
     head_sha = pr.get("head", {}).get("sha")

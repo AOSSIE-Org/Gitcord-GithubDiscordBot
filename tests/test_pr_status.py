@@ -272,6 +272,16 @@ class TestCodeRabbitDetection:
         }
         assert _is_active_coderabbit_comment(comment, ["coderabbitai[bot]"], head_sha="abc123") is False
 
+    def test_inline_bracket_x_prose_remains_active(self) -> None:
+        from ghdcbot.engine.pr_status import _is_active_coderabbit_comment
+        comment = {
+            "user": {"login": "coderabbitai[bot]"},
+            "position": 5,
+            "commit_id": "abc123",
+            "body": "Avoid `items[x]` here.",
+        }
+        assert _is_active_coderabbit_comment(comment, ["coderabbitai[bot]"], head_sha="abc123") is True
+
 
 # ===================================================================
 # fetch_pr_health
@@ -322,6 +332,54 @@ class TestFetchPRHealth:
         assert health is not None
         assert health.ci_status == "failing"
         assert health.health_indicator == "blocked"
+
+    def test_failed_reviews_read_returns_unavailable_health(self) -> None:
+        """When get_pull_request_reviews returns None (failed), fetch_pr_health marks data_unavailable."""
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = None
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+        assert health.review_state == "unknown"
+
+    def test_incomplete_reviews_read_returns_unavailable_health(self) -> None:
+        """When get_pull_request_reviews returns an incomplete list, fetch_pr_health marks data_unavailable."""
+        from ghdcbot.adapters.github.rest import ReviewList
+
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = ReviewList(
+            [{"state": "APPROVED"}], incomplete=True
+        )
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
+    def test_successful_empty_reviews_returns_awaiting_review(self) -> None:
+        """When get_pull_request_reviews returns [] (successful empty read), review_state is awaiting_review."""
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = []
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.review_state == "awaiting_review"
+        assert health.approved_count == 0
+        assert health.changes_requested_count == 0
+        assert health.health_indicator == "needs_attention"
 
     def test_coderabbit_comments_detected(self) -> None:
         adapter = MagicMock()
@@ -525,6 +583,38 @@ class TestFetchPRHealth:
         adapter.get_pull_request_review_threads.assert_called_once_with("org", "my-repo", 7)
         adapter.get_pull_request_review_comments.assert_called_once_with("org", "my-repo", 7)
 
+    def test_review_threads_graphql_incomplete_or_truncated_returns_unavailable_health(self) -> None:
+        """When get_pull_request_review_threads returns an incomplete or truncated list, health is marked unavailable."""
+        from ghdcbot.adapters.github.rest import ReviewThreadList
+
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        # Incomplete threads list
+        adapter.get_pull_request_review_threads.return_value = ReviewThreadList(
+            [{"is_resolved": True, "is_outdated": False, "authors": ["coderabbitai"]}],
+            incomplete=True,
+        )
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
+        # Truncated threads list
+        adapter.get_pull_request_review_threads.return_value = ReviewThreadList(
+            [{"is_resolved": True, "is_outdated": False, "authors": ["coderabbitai"]}],
+            truncated=True,
+        )
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
     def test_review_threads_graphql_fallback_when_threads_raise(self) -> None:
         """When get_pull_request_review_threads raises an exception, falls back to REST comments."""
         adapter = MagicMock()
@@ -633,11 +723,13 @@ class TestReviewThreadsGraphQLAdapter:
             "is_resolved": False,
             "is_outdated": False,
             "authors": ["dev1", "coderabbitai[bot]"],
+            "comment_ids": [],
         }
         assert threads[1] == {
             "is_resolved": True,
             "is_outdated": False,
             "authors": ["coderabbitai"],
+            "comment_ids": [],
         }
         assert mock_client.post.call_count == 3
 
@@ -734,6 +826,7 @@ class TestReviewThreadsGraphQLAdapter:
                 "is_resolved": False,
                 "is_outdated": False,
                 "authors": ["coderabbitai[bot]"],
+                "comment_ids": [],
             }
         ]
 
@@ -2134,6 +2227,80 @@ class TestRepoRecommendationAndAutocomplete:
         assert "is a GitHub **Issue**, not a Pull Request" in msg
         assert "Bug in context engine" in msg
         assert "Closed 🔴" in msg
+
+    @pytest.mark.asyncio
+    async def test_pr_status_modal_reports_unavailable_not_missing_when_reviews_fail(self) -> None:
+        """When reviews read fails on an existing PR, PRStatusModal reports Unavailable (never 'not found')."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from ghdcbot.bot import PRStatusModal
+        from ghdcbot.config.models import (
+            BotConfig,
+            DiscordConfig,
+            GitHubConfig,
+            RepoFilterConfig,
+            RuntimeConfig,
+        )
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                repos=RepoFilterConfig(mode="allow", names=["Knowledge-Agent"]),
+            ),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        mock_github = MagicMock()
+        mock_github.get_pull_request.return_value = _make_pr_data(number=42)
+        mock_github.get_pull_request_reviews.return_value = None
+        mock_github.get_pull_request_check_runs.return_value = []
+
+        modal = PRStatusModal(repo="Knowledge-Agent", config=cfg, github_adapter=mock_github)
+        modal.pr_number._value = "42"
+
+        mock_interaction = MagicMock()
+        mock_interaction.user.id = 999
+        mock_interaction.response.defer = AsyncMock()
+        mock_interaction.followup.send = AsyncMock()
+
+        await modal.on_submit(mock_interaction)
+
+        mock_interaction.followup.send.assert_awaited_once()
+        msg = mock_interaction.followup.send.call_args[0][0]
+        assert "not found or inaccessible" not in msg
+        assert "Unavailable" in msg
+        assert "Knowledge-Agent#42" in msg
+
+    def test_rest_comments_fallback_none_marks_data_unavailable(self) -> None:
+        """When GraphQL threads fail and REST review comments also return None, health is unavailable."""
+        from ghdcbot.adapters.github.rest import GitHubPaginationError, GitHubRestAdapter
+
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_threads.return_value = None
+        adapter.get_pull_request_review_comments.return_value = None
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
+        # Adapter returns None on GitHubPaginationError and [] on empty success
+        rest_adapter = GitHubRestAdapter("token", "org", "https://api.github.com")
+        rest_adapter._paginate = MagicMock(side_effect=GitHubPaginationError("boom"))  # type: ignore[method-assign]
+        assert rest_adapter.get_pull_request_review_comments("org", "my-repo", 7) is None
+        rest_adapter._paginate = MagicMock(return_value=iter([]))  # type: ignore[method-assign]
+        assert rest_adapter.get_pull_request_review_comments("org", "my-repo", 7) == []
 
 
 # ===================================================================
