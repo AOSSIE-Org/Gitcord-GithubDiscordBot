@@ -88,6 +88,17 @@ def format_audit_csv(events: list[dict]) -> str:
     return buf.getvalue()
 
 
+def _md_cell(value: object) -> str:
+    r"""Make a value safe inside one Markdown table cell (no extra columns or lines).
+
+    Backslashes are escaped first: a value that already contains ``\|`` would otherwise turn
+    into ``\\|``, which a GFM renderer reads as a literal backslash followed by an unescaped
+    pipe, splitting the row.
+    """
+    text = str(value).replace("\\", "\\\\").replace("|", "\\|")
+    return " ".join(text.splitlines())
+
+
 def format_audit_markdown(events: list[dict]) -> str:
     """Format audit events as Markdown table, grouped by event_type.
     
@@ -121,7 +132,9 @@ def format_audit_markdown(events: list[dict]) -> str:
                     details_parts.append(f"{k}={v}")
             details = ", ".join(details_parts) or "—"
             ts = e.get("timestamp", "")
-            lines.append(f"| {ts} | {actor} | {github_user} | {details} |")
+            lines.append(
+                f"| {_md_cell(ts)} | {_md_cell(actor)} | {_md_cell(github_user)} | {_md_cell(details)} |"
+            )
         lines.append("")
     return "\n".join(lines)
 
