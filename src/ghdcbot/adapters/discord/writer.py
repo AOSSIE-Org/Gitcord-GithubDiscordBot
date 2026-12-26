@@ -96,8 +96,29 @@ class DiscordPlanWriter:
                 extra={"guild_id": self._guild_id, "status": response.status_code},
             )
             return None
-        roles = response.json()
-        self._role_cache = {role["name"]: role["id"] for role in roles}
+        try:
+            roles = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                "Role lookup returned invalid JSON",
+                extra={"guild_id": self._guild_id, "error": str(exc)},
+            )
+            return None
+        if not isinstance(roles, list):
+            self._logger.warning(
+                "Role lookup returned non-list payload",
+                extra={"guild_id": self._guild_id, "payload_type": type(roles).__name__},
+            )
+            return None
+        role_map: dict[str, str] = {}
+        for role in roles:
+            if not isinstance(role, dict):
+                continue
+            name = role.get("name")
+            role_id = role.get("id")
+            if isinstance(name, str) and name and isinstance(role_id, str) and role_id:
+                role_map[name] = role_id
+        self._role_cache = role_map
         return self._role_cache
 
     def _resolve_role_id(self, role_name: str) -> str | None:
