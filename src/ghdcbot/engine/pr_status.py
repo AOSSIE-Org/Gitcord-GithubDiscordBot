@@ -589,8 +589,10 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
     lines: list[str] = []
 
     # Header
-    safe_title = _truncate(_sanitize_discord_title(status.title), 80)
-    lines.append(f"**{status.repo}#{status.number}** — {safe_title}")
+    lines.append(
+        f"**{status.repo}#{status.number}** — "
+        f"{_sanitize_discord_title(_truncate(status.title, 80))}"
+    )
     lines.append(f"👤 **Author:** {status.author}")
     lines.append("")
 
@@ -790,7 +792,7 @@ def format_all_pr_status(
                 detail_parts.append("Draft")
 
             detail = " · ".join(detail_parts)
-            title = _truncate(_sanitize_discord_title(s.title), 70)
+            title = _sanitize_discord_title(_truncate(s.title, 70))
             url_part = f"<{s.html_url}>" if s.html_url else ""
             repo_pr = f"{s.repo}#{s.number}"
             link_md = f"[{repo_pr}]({url_part})" if url_part else repo_pr
