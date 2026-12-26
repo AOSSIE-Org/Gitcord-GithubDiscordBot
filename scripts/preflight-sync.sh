@@ -15,7 +15,16 @@ if [[ ! -f "$CONFIG_HOST" ]]; then
 fi
 
 if [[ -f .env ]]; then
-  docker compose run --rm --no-TTY bot \
+  COMPOSE_ARGS=(-f docker-compose.yml)
+  if [[ -n "${GITCORD_PEM_HOST:-}" || -n "${GITHUB_APP_PRIVATE_KEY_PATH:-}" ]] \
+    || grep -qE '^[[:space:]]*(GITCORD_PEM_HOST|GITHUB_APP_PRIVATE_KEY_PATH)=[^[:space:]#]+' .env; then
+    if [[ ! -f docker-compose.github-app.yml ]]; then
+      echo "Missing docker-compose.github-app.yml (required when GitHub App PEM is configured)" >&2
+      exit 1
+    fi
+    COMPOSE_ARGS+=(-f docker-compose.github-app.yml)
+  fi
+  docker compose "${COMPOSE_ARGS[@]}" run --rm --no-TTY bot \
     --config "$CONFIG_CONTAINER" preflight-sync
 else
   ghdcbot --config "$CONFIG_HOST" preflight-sync
