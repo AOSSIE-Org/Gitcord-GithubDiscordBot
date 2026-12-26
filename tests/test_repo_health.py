@@ -476,7 +476,7 @@ class TestRepoHealthAnalytics:
 
         from ghdcbot.adapters.github.rest import GitHubRestAdapter
 
-        adapter = GitHubRestAdapter("token", "AOSSIE-Org", "http://api")
+        adapter = GitHubRestAdapter("token", "AOSSIE-Org", "https://api.github.com")
         adapter._list_repos = MagicMock()
 
         # When lock is held and no cache exists, returns [] immediately without calling _list_repos

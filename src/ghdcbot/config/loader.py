@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +24,17 @@ from ghdcbot.core.errors import ConfigError
 logger = logging.getLogger(__name__)
 
 _ACTIVE_CONFIG: BotConfig | None = None
+_LAST_REMOTE_FETCH_WARNING: str | None = None
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+def get_last_remote_fetch_warning() -> str | None:
+    """Return any remote-config fetch fallback warning from the last load_config call."""
+    return _LAST_REMOTE_FETCH_WARNING
+
+
+class OfflineRemoteConfigUnavailableError(ConfigError):
+    """Raised when offline config loading is requested and no cached remote config exists."""
 
 
 class _ConfigLoader(yaml.SafeLoader):
@@ -145,42 +157,122 @@ def _write_remote_cache(
     *,
     source: str,
     sha: str | None,
+    owner: str = "",
+    repo: str = "",
+    path: str = "",
+    ref: str | None = None,
+    api_base: str = "",
 ) -> None:
     cache_dir = Path(data_dir)
+    tmp_cache_path: Path | None = None
+    tmp_meta_path: Path | None = None
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = cache_dir / CACHE_FILENAME
         meta_path = cache_dir / CACHE_META_FILENAME
-        with cache_path.open("w", encoding="utf-8") as handle:
-            yaml.safe_dump(remote_data, handle, sort_keys=False, allow_unicode=True)
-        with meta_path.open("w", encoding="utf-8") as handle:
-            yaml.safe_dump({"source": source, "sha": sha}, handle, sort_keys=False)
+
+        body_bytes = yaml.safe_dump(
+            remote_data, sort_keys=False, allow_unicode=True
+        ).encode("utf-8")
+        body_sha256 = hashlib.sha256(body_bytes).hexdigest()
+
+        cache_fd, cache_tmp_name = tempfile.mkstemp(
+            dir=cache_dir, prefix=f".{CACHE_FILENAME}.", suffix=".tmp"
+        )
+        tmp_cache_path = Path(cache_tmp_name)
+        with os.fdopen(cache_fd, "wb") as handle:
+            handle.write(body_bytes)
+
+        meta_payload: dict[str, Any] = {
+            "source": source,
+            "sha": sha,
+            "body_sha256": body_sha256,
+        }
+        if owner or repo or path:
+            meta_payload.update(
+                {
+                    "owner": owner,
+                    "repo": repo,
+                    "path": path,
+                    "ref": ref or "",
+                }
+            )
+        if api_base:
+            meta_payload["api_base"] = api_base.strip().rstrip("/").lower()
+        meta_bytes = yaml.safe_dump(meta_payload, sort_keys=False).encode("utf-8")
+
+        meta_fd, meta_tmp_name = tempfile.mkstemp(
+            dir=cache_dir, prefix=f".{CACHE_META_FILENAME}.", suffix=".tmp"
+        )
+        tmp_meta_path = Path(meta_tmp_name)
+        with os.fdopen(meta_fd, "wb") as handle:
+            handle.write(meta_bytes)
+
+        tmp_cache_path.replace(cache_path)
+        tmp_cache_path = None
+        tmp_meta_path.replace(meta_path)
+        tmp_meta_path = None
     except OSError as exc:
+        for leftover in (tmp_cache_path, tmp_meta_path):
+            if leftover is not None:
+                try:
+                    leftover.unlink(missing_ok=True)
+                except OSError:
+                    pass
         logger.warning(
             "Failed to write remote config cache",
             extra={"data_dir": data_dir, "error": str(exc)},
         )
 
 
-def _read_remote_cache(data_dir: str) -> tuple[dict[str, Any], str | None, str | None] | None:
+def _read_remote_cache(
+    data_dir: str,
+) -> tuple[dict[str, Any], str | None, str | None, dict[str, str] | None] | None:
     cache_path = Path(data_dir) / CACHE_FILENAME
     if not cache_path.is_file():
         return None
     try:
-        data = _load_yaml_mapping(cache_path)
-    except ConfigError:
+        raw_bytes = cache_path.read_bytes()
+        data = yaml.safe_load(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ConfigError):
         return None
     source = None
     sha = None
+    source_parts: dict[str, str] | None = None
     meta_path = Path(data_dir) / CACHE_META_FILENAME
     if meta_path.is_file():
         try:
             meta = _load_yaml_mapping(meta_path)
+            expected_body_sha256 = meta.get("body_sha256")
+            if isinstance(expected_body_sha256, str) and expected_body_sha256:
+                actual_body_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                if actual_body_sha256 != expected_body_sha256:
+                    return None
             source = meta.get("source") if isinstance(meta.get("source"), str) else None
             sha = meta.get("sha") if isinstance(meta.get("sha"), str) else None
+            if (
+                isinstance(meta.get("owner"), str)
+                and isinstance(meta.get("repo"), str)
+                and isinstance(meta.get("path"), str)
+            ):
+                raw_ref = meta.get("ref")
+                raw_api_base = meta.get("api_base")
+                source_parts = {
+                    "owner": meta["owner"],
+                    "repo": meta["repo"],
+                    "path": meta["path"],
+                    "ref": raw_ref if isinstance(raw_ref, str) else "",
+                    "api_base": (
+                        raw_api_base.strip().rstrip("/").lower()
+                        if isinstance(raw_api_base, str)
+                        else ""
+                    ),
+                }
         except ConfigError:
             pass
-    return data, source, sha
+    return data, source, sha, source_parts
 
 
 def _resolve_remote_settings(bootstrap: dict[str, Any]) -> RemoteConfigSettings | None:
@@ -192,9 +284,75 @@ def _resolve_remote_settings(bootstrap: dict[str, Any]) -> RemoteConfigSettings 
     except ValidationError as exc:
         raise ConfigError(f"Invalid remote_config: {exc}") from exc
 
+def _normalize_remote_source_key(raw: str) -> tuple[str, str, str]:
+    """Normalize owner and repository case-insensitively while keeping path/ref case-sensitive."""
+    parts = raw.strip().split("/", 2)
+    if len(parts) < 3:
+        return (raw.strip(), "", "")
+    return (parts[0].lower(), parts[1].lower(), parts[2])
+
+
+def _ensure_matching_cache_source(
+    source: str | None,
+    expected_source: str,
+    data_dir: str,
+    *,
+    offline: bool,
+    cause: Exception | None = None,
+    source_parts: dict[str, str] | None = None,
+    expected_parts: tuple[str, str, str, str] | None = None,
+    strict: bool = False,
+    expected_api_base: str = "",
+) -> None:
+    mismatch = False
+    if source_parts is not None and expected_parts is not None:
+        cached_key = (
+            source_parts["owner"].strip().lower(),
+            source_parts["repo"].strip().lower(),
+            source_parts["path"].strip(),
+            source_parts.get("ref", "").strip(),
+        )
+        expected_key = (
+            expected_parts[0].strip().lower(),
+            expected_parts[1].strip().lower(),
+            expected_parts[2].strip(),
+            expected_parts[3].strip(),
+        )
+        mismatch = cached_key != expected_key
+        cached_api_base = source_parts.get("api_base", "").strip().rstrip("/").lower()
+        norm_expected_api = expected_api_base.strip().rstrip("/").lower()
+        if not mismatch and cached_api_base and norm_expected_api and cached_api_base != norm_expected_api:
+            mismatch = True
+    elif (offline or strict) and (not source or "/" not in source.strip()):
+        mismatch = True
+    elif source and "/" in source.strip():
+        if (offline or strict) and ("@" in source or "@" in expected_source):
+            mismatch = True
+        elif _normalize_remote_source_key(source) != _normalize_remote_source_key(expected_source):
+            mismatch = True
+
+    if mismatch:
+        msg = (
+            f"Cached remote config source {source!r} does not match configured "
+            f"{expected_source!r} under {data_dir}."
+        )
+        if offline:
+            raise OfflineRemoteConfigUnavailableError(msg)
+        if cause is not None:
+            safe_cause = _format_safe_remote_fetch_error(cause)
+            raise ConfigError(f"{safe_cause} {msg}") from cause
+        raise ConfigError(msg)
+
+
 def _merge_remote_into_bootstrap(
-    bootstrap: dict[str, Any], *, write_cache: bool = True
+    bootstrap: dict[str, Any],
+    *,
+    write_cache: bool = True,
+    offline_remote_only: bool = False,
+    strict_cache_source: bool = False,
 ) -> dict[str, Any]:
+    global _LAST_REMOTE_FETCH_WARNING
+    _LAST_REMOTE_FETCH_WARNING = None
     settings = _resolve_remote_settings(bootstrap)
     if settings is None or not settings.enabled:
         return bootstrap
@@ -202,12 +360,48 @@ def _merge_remote_into_bootstrap(
     data_dir = ""
     runtime = bootstrap.get("runtime")
     if isinstance(runtime, dict):
-        data_dir = str(runtime.get("data_dir") or "")
+        raw_data_dir = runtime.get("data_dir")
+        if raw_data_dir:
+            data_dir = str(raw_data_dir)
 
     api_base = "https://api.github.com"
     github = bootstrap.get("github")
     if isinstance(github, dict) and github.get("api_base"):
         api_base = str(github["api_base"]).rstrip("/")
+
+    expected_parts = (
+        settings.owner.strip(),
+        settings.repo.strip(),
+        settings.path.strip(),
+        (settings.ref.strip() if settings.ref else ""),
+    )
+    expected_source = f"{expected_parts[0]}/{expected_parts[1]}/{expected_parts[2]}"
+    if expected_parts[3]:
+        expected_source = f"{expected_source}@{expected_parts[3]}"
+
+    if offline_remote_only:
+        cached = _read_remote_cache(data_dir) if data_dir else None
+        if cached is None:
+            raise OfflineRemoteConfigUnavailableError(
+                f"Remote config is enabled, offline mode is active, and no local "
+                f"{CACHE_FILENAME} exists under {data_dir or '<unset>'}."
+            )
+        remote_data, source, sha, source_parts = cached
+        _ensure_matching_cache_source(
+            source,
+            expected_source,
+            data_dir,
+            offline=True,
+            source_parts=source_parts,
+            expected_parts=expected_parts,
+            expected_api_base=api_base,
+        )
+        logger.info(
+            "Loaded cached remote config offline (source=%s%s)",
+            source,
+            f", sha={sha}" if sha else "",
+        )
+        return apply_bootstrap_overlays(_expand_env_vars(remote_data), bootstrap)
 
     configured_token = (
         str(github.get("token") or "").strip()
@@ -231,6 +425,11 @@ def _merge_remote_into_bootstrap(
                 fetched.data,
                 source=fetched.source,
                 sha=fetched.sha,
+                owner=expected_parts[0],
+                repo=expected_parts[1],
+                path=expected_parts[2],
+                ref=expected_parts[3],
+                api_base=api_base,
             )
 
         logger.info(
@@ -242,24 +441,39 @@ def _merge_remote_into_bootstrap(
         remote_data = fetched.data
 
     except (ConfigError, RuntimeError) as fetch_exc:
+        safe_fetch_err = _format_safe_remote_fetch_error(fetch_exc)
         if not data_dir:
             raise ConfigError(
-                f"Unable to fetch remote config: {fetch_exc}"
+                f"Unable to fetch remote config: {safe_fetch_err}"
             ) from fetch_exc
 
         cached = _read_remote_cache(data_dir)
 
         if cached is None:
             raise ConfigError(
-                f"{fetch_exc} No local remote_config_cache.yaml under {data_dir}."
+                f"{safe_fetch_err} No local remote_config_cache.yaml under {data_dir}."
             ) from fetch_exc
 
-        remote_data, source, sha = cached
-
+        remote_data, source, sha, source_parts = cached
+        _ensure_matching_cache_source(
+            source,
+            expected_source,
+            data_dir,
+            offline=False,
+            strict=strict_cache_source,
+            cause=fetch_exc,
+            source_parts=source_parts,
+            expected_parts=expected_parts,
+            expected_api_base=api_base,
+        )
+        safe_error = _format_safe_remote_fetch_error(fetch_exc)
+        _LAST_REMOTE_FETCH_WARNING = (
+            f"Remote config fetch failed ({safe_error}); using cached {source or CACHE_FILENAME}."
+        )
         logger.warning(
             "Remote config fetch failed; using cached config",
             extra={
-                "error": str(fetch_exc),
+                "error": safe_error,
                 "cache_source": source,
                 "cache_sha": sha,
                 "data_dir": data_dir,
@@ -268,7 +482,28 @@ def _merge_remote_into_bootstrap(
 
     remote_expanded = _expand_env_vars(remote_data)
     return apply_bootstrap_overlays(remote_expanded, bootstrap)
-def load_config(path: str, *, write_remote_cache: bool = True) -> BotConfig:
+def _format_safe_remote_fetch_error(exc: Exception) -> str:
+    """Return a sanitized error description without rejected YAML source snippets."""
+    yaml_err = (
+        exc
+        if isinstance(exc, yaml.YAMLError)
+        else (exc.__cause__ if isinstance(exc.__cause__, yaml.YAMLError) else None)
+    )
+    if yaml_err is not None:
+        mark = getattr(yaml_err, "problem_mark", None)
+        if mark is not None:
+            return f"YAML parse error at line {mark.line + 1}, column {mark.column + 1}"
+        return "YAML parse error"
+    return str(exc)
+
+
+def load_config(
+    path: str,
+    *,
+    write_remote_cache: bool = True,
+    offline_remote_only: bool = False,
+    strict_cache_source: bool = False,
+) -> BotConfig:
     """Load, merge and validate the config.
 
     ``write_remote_cache=False`` still fetches remote config (and still falls back to
@@ -281,7 +516,12 @@ def load_config(path: str, *, write_remote_cache: bool = True) -> BotConfig:
 
     bootstrap_raw = _load_yaml_mapping(config_path)
     bootstrap = _expand_env_vars(bootstrap_raw)
-    raw = _merge_remote_into_bootstrap(bootstrap, write_cache=write_remote_cache)
+    raw = _merge_remote_into_bootstrap(
+        bootstrap,
+        write_cache=write_remote_cache,
+        offline_remote_only=offline_remote_only,
+        strict_cache_source=strict_cache_source,
+    )
 
     try:
         config = BotConfig.model_validate(raw)
