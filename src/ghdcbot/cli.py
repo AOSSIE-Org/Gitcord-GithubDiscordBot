@@ -12,7 +12,7 @@ from ghdcbot.config.sync_safety import assert_sync_safe, collect_sync_safety_vio
 from ghdcbot.core.errors import AdapterError, ConfigError
 from ghdcbot.adapters.github.app_auth import resolve_github_token
 from ghdcbot.adapters.github.identity import GitHubIdentityReader
-from ghdcbot.engine.identity_linking import IdentityLinkService
+from ghdcbot.engine.identity_linking import IdentityLinkService, verification_error_message
 from ghdcbot.engine.orchestrator import Orchestrator
 from ghdcbot.logging.setup import configure_logging
 from ghdcbot.plugins.registry import build_adapter
@@ -325,8 +325,13 @@ def main() -> None:
                 if ok:
                     print(f"Verified: {args.github_user} ↔ {args.discord_user_id} (found in {location})")
                 else:
+                    error_text = verification_error_message(
+                        location or "", args.github_user, link_cmd="link", verify_cmd="verify-link"
+                    )
                     if location == "expired":
                         print("Verification code expired. Run link again to generate a new code.")
+                    elif error_text is not None:
+                        print(error_text)
                     else:
                         print("Not verified yet. Add the code to your bio or a public gist and try again.")
     except (ConfigError, AdapterError) as exc:

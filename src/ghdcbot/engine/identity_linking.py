@@ -7,7 +7,13 @@ import string
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from ghdcbot.adapters.github.identity import GitHubIdentityReader, VerificationMatch
+from ghdcbot.adapters.github.identity import (
+    ERROR_RATE_LIMITED,
+    ERROR_UNAVAILABLE,
+    ERROR_USER_NOT_FOUND,
+    GitHubIdentityReader,
+    VerificationMatch,
+)
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 
 # Letters, digits and hyphens only. Hyphen placement is deliberately not checked:
@@ -79,6 +85,13 @@ class IdentityLinkService:
         )
 
     def verify_claim(self, discord_user_id: str, github_user: str) -> tuple[bool, str | None]:
+        """Check a pending claim against GitHub.
+
+        Returns ``(True, location)`` on success (``"already-verified"`` if nothing was left to do),
+        ``(False, "expired")`` for an expired claim, ``(False, ERROR_*)`` when GitHub could not be
+        checked, and ``(False, None)`` when the code is genuinely absent.
+        Raises ValueError when there is no valid claim.
+        """
         github_user = normalize_github_login(github_user)
         row = self._storage.get_identity_link(discord_user_id, github_user)
         if not row:
@@ -113,6 +126,24 @@ class IdentityLinkService:
             return False, "expired"
 
         match: VerificationMatch = self._github.search_verification_code(github_user, code)
+        if not match.found and match.error:
+            append_audit = getattr(self._storage, "append_audit_event", None)
+            if callable(append_audit):
+                append_audit({
+                    "actor_type": "discord_user",
+                    "actor_id": discord_user_id,
+                    "event_type": "identity_verification_error",
+                    "context": {"github_user": github_user, "reason": match.error},
+                })
+            self._logger.warning(
+                "Identity verification could not be completed",
+                extra={
+                    "discord_user_id": discord_user_id,
+                    "github_user": github_user,
+                    "reason": match.error,
+                },
+            )
+            return False, match.error
         if not match.found:
             append_audit = getattr(self._storage, "append_audit_event", None)
             if callable(append_audit):
@@ -179,6 +210,31 @@ class IdentityLinkService:
         )
 
 
+def verification_error_message(
+    reason: str | None,
+    github_user: str,
+    *,
+    link_cmd: str = "/link",
+    verify_cmd: str = "/verify-link",
+) -> str | None:
+    """Return user-facing text for a ``(False, reason)`` result, or None for other reasons."""
+    if reason == ERROR_USER_NOT_FOUND:
+        return (
+            f"GitHub user {github_user} was not found. Check the spelling, then run "
+            f"{link_cmd} again with the correct username."
+        )
+    if reason == ERROR_RATE_LIMITED:
+        return (
+            "GitHub is rate-limiting verification checks right now. Wait a few minutes, "
+            f"then run {verify_cmd} again."
+        )
+    if reason == ERROR_UNAVAILABLE:
+        return (
+            f"Could not reach GitHub to check your code. Try {verify_cmd} again in a few minutes."
+        )
+    return None
+
+
 def normalize_github_login(github_user: str) -> str:
     """Return a GitHub login safe to use in API paths, or raise ValueError.
 
@@ -197,4 +253,3 @@ def normalize_github_login(github_user: str) -> str:
 def _generate_verification_code(length: int = 10) -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
-

@@ -13,7 +13,7 @@ from discord import app_commands
 
 from ghdcbot.adapters.discord.social_commands import register_social_commands
 from ghdcbot.adapters.github.app_auth import resolve_github_token
-from ghdcbot.adapters.github.identity import GitHubIdentityReader
+from ghdcbot.adapters.github.identity import ERROR_USER_NOT_FOUND, GitHubIdentityReader
 from ghdcbot.config.access import cfg_get
 from ghdcbot.config.loader import load_config
 from ghdcbot.core.errors import ConfigError
@@ -39,7 +39,11 @@ from ghdcbot.engine.channel_routes import (
     resolve_org_repo_name,
     routing_base_for,
 )
-from ghdcbot.engine.identity_linking import IdentityLinkService, LinkClaim
+from ghdcbot.engine.identity_linking import (
+    IdentityLinkService,
+    LinkClaim,
+    verification_error_message,
+)
 from ghdcbot.engine.issue_assignment import (
     resolve_discord_to_github,
     resolve_github_to_discord,
@@ -467,6 +471,15 @@ class IdentityVerificationView(discord.ui.View):
             )
             return
 
+        error_text = verification_error_message(location or "", github_user)
+        if error_text is not None:
+            if location == ERROR_USER_NOT_FOUND:
+                # The claim names a missing account, so pressing the button again cannot help.
+                await self._edit_response(interaction, f"❌ {error_text}")
+                return
+            await self._unlock_verification_ui(interaction)
+            await interaction.followup.send(f"❌ {error_text}", ephemeral=True)
+            return
         await self._unlock_verification_ui(interaction)
         await interaction.followup.send(
             (
@@ -877,11 +890,14 @@ def run_bot(config_path: str) -> None:
                     ephemeral=True,
                 )
         else:
+            error_text = verification_error_message(location or "", github_username)
             if location == "expired":
                 await interaction.followup.send(
                     "Verification code expired. Run `/link` again to get a new code.",
                     ephemeral=True,
                 )
+            elif error_text is not None:
+                await interaction.followup.send(error_text, ephemeral=True)
             else:
                 await interaction.followup.send(
                     "Code not found yet. Add the code to your GitHub bio or a public gist, then run `/verify-link` again.",
