@@ -275,3 +275,33 @@ def test_orchestrator_run_once_emits_sync_lifecycle_logs(tmp_path, caplog) -> No
     assert len(event_summary) == 1
     assert event_summary[0].issue_opened == 1
     assert event_summary[0].pr_merged == 1
+
+def test_dry_run_report_write_failure_propagates(tmp_path, monkeypatch):
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+
+    github = _FakeGitHubReader([])
+    discord = SimpleNamespace(
+        list_member_roles=lambda: {},
+        close=lambda: None,
+    )
+
+    orch = Orchestrator(
+        github_reader=github,
+        github_writer=github,
+        discord_reader=discord,
+        discord_writer=discord,
+        storage=storage,
+        config=_minimal_config(tmp_path),
+    )
+
+    def fail_write_reports(*args, **kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(
+        "ghdcbot.engine.orchestrator.write_reports",
+        fail_write_reports,
+    )
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        orch.run_once()
