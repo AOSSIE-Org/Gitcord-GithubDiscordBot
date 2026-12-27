@@ -4,6 +4,105 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlparse
+
+_ORG_NAME_RE = re.compile(r"^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+def _escape_discord_link_text(text: str) -> str:
+    """Escape Markdown link metacharacters and newlines in embed link labels."""
+    collapsed = " ".join(str(text).splitlines()).strip()
+    return (
+        collapsed.replace("\\", "\\\\")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+    )
+
+
+def _github_web_origin(api_base: Any) -> str:
+    """Derive the trusted GitHub web base URL (without credentials) from config.github.api_base."""
+    base = str(api_base or "").strip().rstrip("/")
+    if not base or base in ("https://api.github.com", "http://api.github.com"):
+        return "https://github.com"
+    try:
+        parsed = urlparse(base)
+        port = parsed.port
+    except ValueError:
+        return "https://github.com"
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if scheme not in {"http", "https"} or not hostname:
+        return "https://github.com"
+    lower_host = hostname.lower()
+    if lower_host == "api.github.com":
+        hostname = "github.com"
+    elif lower_host.startswith("api.") and lower_host.endswith(".ghe.com") and len(lower_host) > 12:
+        hostname = hostname[4:]
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_part}:{port}" if port is not None else host_part
+    path = parsed.path.rstrip("/")
+    if path.endswith("/api/v3"):
+        prefix = path[: -len("/api/v3")]
+    elif path.endswith("/api"):
+        prefix = path[: -len("/api")]
+    else:
+        prefix = path
+    prefix = prefix.rstrip("/")
+    return f"{scheme}://{netloc}{prefix}"
+
+
+def _safe_issue_url(
+    raw_url: Any,
+    owner: str,
+    repo: str,
+    issue_number: Any,
+    *,
+    web_origin: str = "https://github.com",
+) -> str:
+    """Return a safe issue URL for the configured GitHub origin, falling back to canonical URL."""
+    owner_clean = (owner or "").strip()
+    repo_clean = (repo or "").strip()
+    origin = (web_origin or "https://github.com").strip().rstrip("/")
+    fallback = f"{origin}/{owner_clean}/{repo_clean}/issues/{issue_number}"
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return fallback
+    candidate = raw_url.strip()
+    try:
+        origin_parsed = urlparse(origin)
+        origin_port = origin_parsed.port
+        parsed = urlparse(candidate)
+        port = parsed.port
+    except ValueError:
+        return fallback
+    if parsed.username is not None or parsed.password is not None:
+        return fallback
+    cand_scheme = parsed.scheme.lower()
+    cand_host = (parsed.hostname or "").lower()
+    origin_scheme = origin_parsed.scheme.lower()
+    origin_host = (origin_parsed.hostname or "").lower()
+    origin_prefix = origin_parsed.path.rstrip("/")
+    if (
+        origin_host == "github.com"
+        and origin_scheme == "https"
+        and origin_port is None
+        and not origin_prefix
+    ):
+        if cand_scheme not in {"http", "https"}:
+            return fallback
+        if cand_host not in {"github.com", "www.github.com"} or port is not None:
+            return fallback
+    else:
+        if cand_scheme != origin_scheme or cand_host != origin_host or port != origin_port:
+            return fallback
+    expected_path = f"{origin_prefix}/{owner_clean}/{repo_clean}/issues/{issue_number}".lower()
+    if parsed.path.rstrip("/").lower() != expected_path:
+        return fallback
+    if parsed.query or parsed.fragment or re.search(r"[\s()<>[\]\\]", candidate):
+        return fallback
+    return candidate
 
 
 def validate_issue_params(title: str, repo: str, org: str) -> tuple[bool, str]:
@@ -19,18 +118,25 @@ def validate_issue_params(title: str, repo: str, org: str) -> tuple[bool, str]:
     """
     title = (title or "").strip()
     repo = (repo or "").strip()
+    org = (org or "").strip()
     
     if not title:
         return False, "Issue title cannot be empty."
     
     if len(title) > 256:
         return False, f"Issue title is too long ({len(title)}/256 characters)."
+
+    if not org:
+        return False, "Organization name cannot be empty."
+
+    if org in {".", ".."} or not _ORG_NAME_RE.match(org):
+        return False, "Invalid organization name format."
     
     if not repo:
         return False, "Repository name cannot be empty."
         
-    # Basic repo name validation (alphanumeric, hyphens, underscores, periods)
-    if not re.match(r"^[a-zA-Z0-9_\-\.]+$", repo):
+    # Reject dot path segments and characters outside GitHub repo naming rules
+    if repo in {".", ".."} or not _REPO_NAME_RE.match(repo):
         return False, "Invalid repository name format."
         
     return True, ""
@@ -75,6 +181,8 @@ def build_issue_created_embed(
     repo: str,
     creator_github: str,
     creator_discord_id: str,
+    *,
+    api_base: str | None = None,
 ) -> dict[str, Any]:
     """Build a Discord embed dict for a successfully created issue.
     
@@ -84,14 +192,19 @@ def build_issue_created_embed(
         repo: Repository name
         creator_github: GitHub username of the creator
         creator_discord_id: Discord user ID of the creator
+        api_base: Configured GitHub API base URL for Enterprise origin derivation
         
     Returns:
         Discord embed dict ready for discord.Embed.from_dict()
     """
     issue_number = issue_data.get("number", "?")
-    issue_title = issue_data.get("title", "Untitled")
-    issue_url = issue_data.get("html_url", f"https://github.com/{owner}/{repo}/issues/{issue_number}")
-    state = issue_data.get("state", "open").title()
+    raw_title = issue_data.get("title") or "Untitled"
+    safe_title = _escape_discord_link_text(str(raw_title)[:100])
+    web_origin = _github_web_origin(api_base)
+    issue_url = _safe_issue_url(
+        issue_data.get("html_url"), owner, repo, issue_number, web_origin=web_origin
+    )
+    state = str(issue_data.get("state") or "open").title()
     
     # Format labels if present
     labels_str = "None"
@@ -99,10 +212,17 @@ def build_issue_created_embed(
     if isinstance(labels_list, list) and labels_list:
         label_names = []
         for label in labels_list:
-            if isinstance(label, dict) and "name" in label:
-                label_names.append(f"`{label['name']}`")
-            elif isinstance(label, str):
-                label_names.append(f"`{label}`")
+            raw_name = (
+                label["name"]
+                if isinstance(label, dict) and "name" in label
+                else label
+                if isinstance(label, str)
+                else None
+            )
+            if raw_name:
+                clean_name = " ".join(str(raw_name).replace("`", "'").split())
+                if clean_name:
+                    label_names.append(f"`{clean_name}`")
         if label_names:
             labels_str = ", ".join(label_names)
     
@@ -113,12 +233,12 @@ def build_issue_created_embed(
         "fields": [
             {
                 "name": "Repository",
-                "value": f"[{owner}/{repo}](https://github.com/{owner}/{repo})",
+                "value": f"[{owner}/{repo}]({web_origin}/{owner}/{repo})",
                 "inline": True,
             },
             {
                 "name": "Issue",
-                "value": f"[#{issue_number}: {issue_title[:100]}]({issue_url})",
+                "value": f"[#{issue_number}: {safe_title}]({issue_url})",
                 "inline": False,
             },
             {
