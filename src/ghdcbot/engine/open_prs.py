@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from datetime import UTC, datetime
 
 from ghdcbot.engine.pr_list import filter_prs_by_repo
 
@@ -18,11 +18,7 @@ def list_open_prs_for_author(
     When ``repo`` is given, only PRs in that repository are kept (case-insensitive).
     """
     target = github_user.strip().lower()
-    matched = [
-        pr
-        for pr in open_prs
-        if (pr.get("author") or "").strip().lower() == target
-    ]
+    matched = [pr for pr in open_prs if (pr.get("author") or "").strip().lower() == target]
     matched = filter_prs_by_repo(matched, repo)
     return sorted(matched, key=_opened_at_sort_key, reverse=True)
 
@@ -140,7 +136,7 @@ def format_open_prs_messages(
 
 def _opened_at_sort_key(pr: dict) -> datetime:
     parsed = _parse_created_at(pr.get("created_at"))
-    return parsed or datetime.min.replace(tzinfo=timezone.utc)
+    return parsed or datetime.min.replace(tzinfo=UTC)
 
 
 def _parse_created_at(value: object) -> datetime | None:
@@ -152,8 +148,8 @@ def _parse_created_at(value: object) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _format_opened_at(value: object) -> str:

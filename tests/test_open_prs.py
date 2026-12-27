@@ -26,6 +26,43 @@ def _pr(
     }
 
 
+def _build_open_prs_command(config, github_adapter):
+    from unittest.mock import patch
+
+    import discord
+
+    from ghdcbot.bot import run_bot
+
+    captured = []
+    orig_tree_init = discord.app_commands.CommandTree.__init__
+
+    def mock_tree_init(tree_self, client) -> None:
+        captured.append(tree_self)
+        orig_tree_init(tree_self, client)
+
+    with (
+        patch("ghdcbot.bot.load_config", return_value=config),
+        patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+        patch("ghdcbot.bot.build_adapter", return_value=github_adapter),
+        patch("ghdcbot.bot.GitHubIdentityReader"),
+        patch("ghdcbot.bot.IdentityLinkService"),
+        patch("ghdcbot.bot.SocialProfileService"),
+        patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+        patch("discord.Client.run", side_effect=SystemExit(0)),
+    ):
+        try:
+            run_bot("dummy.yaml")
+        except SystemExit:
+            pass
+
+    tree = captured[0]
+    return next(
+        command
+        for command in tree.get_commands(guild=discord.Object(id=int(config.discord.guild_id)))
+        if command.name == "open-prs"
+    )
+
+
 def test_list_open_prs_for_author_filters_case_insensitively() -> None:
     prs = [
         _pr(repo="a", number=1, author="Alice", title="One", created_at="2026-07-01T10:00:00Z"),
@@ -301,12 +338,16 @@ def test_open_prs_command_chunks_followup_send() -> None:
 
     # When invoking user is not verified, error message directs to the invoker
     mock_interaction.followup.send.reset_mock()
-    with patch("ghdcbot.bot.resolve_discord_to_github", return_value=None) as mock_resolve_unverified:
+    with patch(
+        "ghdcbot.bot.resolve_discord_to_github", return_value=None
+    ) as mock_resolve_unverified:
         asyncio.run(cmd.callback(mock_interaction, None))
     assert mock_resolve_unverified.call_args[0][1] == "99999"
     mock_interaction.followup.send.assert_called_once()
     assert "<@99999>" in mock_interaction.followup.send.call_args.args[0]
-    assert "has not verified their GitHub identity" in mock_interaction.followup.send.call_args.args[0]
+    assert (
+        "has not verified their GitHub identity" in mock_interaction.followup.send.call_args.args[0]
+    )
 
 
 def test_format_open_prs_messages_short_report_single_message() -> None:
@@ -380,9 +421,13 @@ def test_format_open_prs_messages_empty_list_unchanged() -> None:
 
 def test_list_open_prs_for_author_filters_by_repo_case_insensitively() -> None:
     prs = [
-        _pr(repo="Gitcord", number=1, author="alice", title="One", created_at="2026-07-01T10:00:00Z"),
+        _pr(
+            repo="Gitcord", number=1, author="alice", title="One", created_at="2026-07-01T10:00:00Z"
+        ),
         _pr(repo="other", number=2, author="alice", title="Two", created_at="2026-07-02T10:00:00Z"),
-        _pr(repo="Gitcord", number=3, author="bob", title="Three", created_at="2026-07-03T10:00:00Z"),
+        _pr(
+            repo="Gitcord", number=3, author="bob", title="Three", created_at="2026-07-03T10:00:00Z"
+        ),
     ]
 
     matched = list_open_prs_for_author(prs, "alice", repo="gitcord")
@@ -402,7 +447,9 @@ def test_list_open_prs_for_author_without_repo_keeps_all_repos() -> None:
 
 def test_format_open_prs_report_with_repo_shows_repo_in_header() -> None:
     prs = [
-        _pr(repo="gitcord", number=7, author="alice", title="Fix", created_at="2026-07-01T10:00:00Z"),
+        _pr(
+            repo="gitcord", number=7, author="alice", title="Fix", created_at="2026-07-01T10:00:00Z"
+        ),
     ]
 
     message = format_open_prs_report(
@@ -556,3 +603,109 @@ def test_open_prs_command_repo_option_filters_and_validates() -> None:
     mock_interaction.followup.send.assert_called_once()
     assert "not allowed" in mock_interaction.followup.send.call_args.args[0]
     mock_gh.list_open_pull_requests_for_author.assert_not_called()
+
+
+def test_open_prs_repo_autocomplete_excludes_disallowed_repos() -> None:
+    import asyncio
+    from unittest.mock import MagicMock, patch
+
+    from ghdcbot.config.models import (
+        BotConfig,
+        DiscordConfig,
+        GitHubConfig,
+        RepoFilterConfig,
+        RuntimeConfig,
+    )
+
+    config = BotConfig(
+        runtime=RuntimeConfig(
+            data_dir="./data",
+            github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+            discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+            storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+        ),
+        github=GitHubConfig(
+            org="AOSSIE-Org",
+            repos=RepoFilterConfig(mode="deny", names=["blocked"]),
+        ),
+        discord=DiscordConfig(guild_id="123", token="fake"),
+    )
+    command = _build_open_prs_command(config, MagicMock())
+    repo_parameter = command._params["repo"]
+    autocomplete = repo_parameter.autocomplete
+
+    with patch(
+        "ghdcbot.bot.get_configured_repo_names",
+        return_value=["blocked", "api", "bot"],
+    ):
+        choices = asyncio.run(autocomplete(MagicMock(), ""))
+
+    values = [choice.value for choice in choices]
+    assert "blocked" not in values
+    assert values == ["api", "bot"]
+
+
+def test_open_prs_command_forwards_repo_to_adapter_with_fallback() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from ghdcbot.config.models import (
+        BotConfig,
+        DiscordConfig,
+        GitHubConfig,
+        RepoFilterConfig,
+        RuntimeConfig,
+    )
+
+    config = BotConfig(
+        runtime=RuntimeConfig(
+            data_dir="./data",
+            github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+            discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+            storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+        ),
+        github=GitHubConfig(
+            org="AOSSIE-Org",
+            repos=RepoFilterConfig(mode="allow", names=["my-repo"]),
+        ),
+        discord=DiscordConfig(guild_id="123", token="fake"),
+    )
+    calls: list[tuple[str, str | None]] = []
+    fallback_calls: list[str] = []
+
+    def list_open_prs_with_repo(
+        github_user: str,
+        *,
+        repo: str | None = None,
+    ) -> list[dict]:
+        calls.append((github_user, repo))
+        return []
+
+    def legacy_list_open_prs(github_user: str) -> list[dict]:
+        fallback_calls.append(github_user)
+        return []
+
+    adapter = MagicMock()
+    adapter.list_open_pull_requests_for_author = list_open_prs_with_repo
+    command = _build_open_prs_command(config, adapter)
+    callback = command.callback
+    target = SimpleNamespace(id=12345, mention="<@12345>")
+
+    async def run_with(interaction) -> None:
+        await callback(interaction, target, "my-repo")
+
+    with patch("ghdcbot.bot.resolve_discord_to_github", return_value="octocat"):
+        interaction = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        asyncio.run(run_with(interaction))
+
+        adapter.list_open_pull_requests_for_author = legacy_list_open_prs
+        legacy_interaction = MagicMock()
+        legacy_interaction.response.defer = AsyncMock()
+        legacy_interaction.followup.send = AsyncMock()
+        asyncio.run(run_with(legacy_interaction))
+
+    assert calls == [("octocat", "my-repo")]
+    assert fallback_calls == ["octocat"]

@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 
@@ -27,9 +27,7 @@ class RateLimitStatus:
 class ReviewThreadList(list):
     """List of review threads with pagination completeness metadata."""
 
-    def __init__(
-        self, iterable=(), *, truncated: bool = False, incomplete: bool = False
-    ) -> None:
+    def __init__(self, iterable=(), *, truncated: bool = False, incomplete: bool = False) -> None:
         super().__init__(iterable)
         is_inc = bool(truncated or incomplete)
         self.truncated = is_inc
@@ -39,9 +37,7 @@ class ReviewThreadList(list):
 class ReviewList(list):
     """List of pull request reviews with pagination completeness metadata."""
 
-    def __init__(
-        self, iterable=(), *, incomplete: bool = False, truncated: bool = False
-    ) -> None:
+    def __init__(self, iterable=(), *, incomplete: bool = False, truncated: bool = False) -> None:
         super().__init__(iterable)
         is_inc = bool(incomplete or truncated)
         self.incomplete = is_inc
@@ -97,9 +93,7 @@ def _rate_limit_reset_timestamp(headers: dict) -> int | None:
     return int(reset_str)
 
 
-def _rate_limit_sleep_seconds(
-    headers: dict, *, status_code: int | None = None
-) -> float | None:
+def _rate_limit_sleep_seconds(headers: dict, *, status_code: int | None = None) -> float | None:
     retry_after = headers.get("Retry-After")
     if retry_after is not None:
         retry_str = str(retry_after).strip()
@@ -179,7 +173,7 @@ class GitHubRestAdapter:
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> "GitHubRestAdapter":
+    def __enter__(self) -> GitHubRestAdapter:
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -254,7 +248,11 @@ class GitHubRestAdapter:
         if remaining is not None and sleep_seconds > remaining:
             self._logger.warning(
                 "GitHub request aborted: retry sleep exceeds command deadline",
-                extra={"path": path, "sleep_seconds": sleep_seconds, "remaining_seconds": remaining},
+                extra={
+                    "path": path,
+                    "sleep_seconds": sleep_seconds,
+                    "remaining_seconds": remaining,
+                },
             )
             return False
         time.sleep(sleep_seconds)
@@ -365,7 +363,9 @@ class GitHubRestAdapter:
         for repo in self._list_repos():
             yield from self._list_repo_open_prs(repo)
 
-    def list_open_pull_requests_for_author(self, github_user: str) -> list[dict]:
+    def list_open_pull_requests_for_author(
+        self, github_user: str, *, repo: str | None = None
+    ) -> list[dict]:
         """List open PRs by one author via Search API (avoids scanning every repo).
 
         Results are limited to the configured org and filtered by the active repo
@@ -373,6 +373,7 @@ class GitHubRestAdapter:
         """
         return self._search_pull_requests_for_author(
             github_user,
+            repo=repo,
             query_extra="is:open",
             include_status=False,
             log_label="open PRs",
@@ -431,9 +432,7 @@ class GitHubRestAdapter:
             else:
                 denied_names = names
 
-        allowed_lower = (
-            {n.lower() for n in allowed_names} if allowed_names is not None else None
-        )
+        allowed_lower = {n.lower() for n in allowed_names} if allowed_names is not None else None
         denied_lower = {n.lower() for n in denied_names}
 
         repo_name = (repo or "").strip()
@@ -477,7 +476,9 @@ class GitHubRestAdapter:
                             "org": self._org,
                         },
                     )
-                    raise RuntimeError(f"GitHub search failed for review requests (status: {status_code})")
+                    raise RuntimeError(
+                        f"GitHub search failed for review requests (status: {status_code})"
+                    )
                 payload = response.json() if isinstance(response.json(), dict) else {}
                 raw_total_count = payload.get("total_count")
                 total_count = (
@@ -552,7 +553,9 @@ class GitHubRestAdapter:
                 target_clean = target_repo.strip()
                 if not target_clean or target_clean.lower() in denied_lower:
                     continue
-                repo_query = f"is:pr is:open review-requested:{user} repo:{self._org}/{target_clean}"
+                repo_query = (
+                    f"is:pr is:open review-requested:{user} repo:{self._org}/{target_clean}"
+                )
                 repo_queries = _build_author_pr_search_queries(repo_query)
                 for rq in repo_queries:
                     rq_items, rq_capped = _execute_search(rq)
@@ -638,7 +641,7 @@ class GitHubRestAdapter:
 
             def _parse_ts(ts: str) -> datetime:
                 dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
             for ev in events:
                 event_type = ev.get("event")
@@ -705,9 +708,7 @@ class GitHubRestAdapter:
             else:
                 denied_names = names
 
-        allowed_lower = (
-            {n.lower() for n in allowed_names} if allowed_names is not None else None
-        )
+        allowed_lower = {n.lower() for n in allowed_names} if allowed_names is not None else None
         denied_lower = {n.lower() for n in denied_names}
 
         repo_name = (repo or "").strip()
@@ -791,9 +792,7 @@ class GitHubRestAdapter:
                 page += 1
         return results
 
-    def get_author_prs_for_inactivity(
-        self, github_user: str, *, repo: str
-    ) -> list[dict] | None:
+    def get_author_prs_for_inactivity(self, github_user: str, *, repo: str) -> list[dict] | None:
         """Fetch PRs by author in a repo with title and body for inactivity checks.
 
         Returns list[dict] with 'number', 'title', 'body', 'created_at', 'updated_at',
@@ -842,16 +841,18 @@ class GitHubRestAdapter:
                     continue
                 seen.add(pr_num)
                 user = item.get("user") if isinstance(item.get("user"), dict) else {}
-                results.append({
-                    "repo": repo_name,
-                    "number": pr_num,
-                    "author": user.get("login") or author,
-                    "title": item.get("title") or "",
-                    "body": item.get("body") or "",
-                    "html_url": item.get("html_url"),
-                    "created_at": item.get("created_at"),
-                    "updated_at": item.get("updated_at"),
-                })
+                results.append(
+                    {
+                        "repo": repo_name,
+                        "number": pr_num,
+                        "author": user.get("login") or author,
+                        "title": item.get("title") or "",
+                        "body": item.get("body") or "",
+                        "html_url": item.get("html_url"),
+                        "created_at": item.get("created_at"),
+                        "updated_at": item.get("updated_at"),
+                    }
+                )
             if len(items) < 100:
                 break
             page += 1
@@ -922,7 +923,6 @@ class GitHubRestAdapter:
             return False
         return None
 
-
     def create_issue(
         self, owner: str, repo: str, title: str, body: str = "", labels: list[str] | None = None
     ) -> dict | None:
@@ -934,7 +934,7 @@ class GitHubRestAdapter:
         payload = {"title": title, "body": body}
         if labels:
             payload["labels"] = labels
-            
+
         try:
             response = self._client.post(path, json=payload)
         except httpx.HTTPError as exc:
@@ -1023,7 +1023,10 @@ class GitHubRestAdapter:
         except httpx.HTTPError as exc:
             self._logger.warning(
                 "GitHub request failed",
-                extra={"path": f"/repos/{owner}/{repo}/issues/{issue_number}/assignees", "error": str(exc)},
+                extra={
+                    "path": f"/repos/{owner}/{repo}/issues/{issue_number}/assignees",
+                    "error": str(exc),
+                },
             )
             return False
 
@@ -1044,7 +1047,9 @@ class GitHubRestAdapter:
                 response_data = response.json()
                 actual_assignees = response_data.get("assignees", [])
                 assignee_logins = [
-                    a.get("login", "") for a in actual_assignees if isinstance(a, dict) and a.get("login")
+                    a.get("login", "")
+                    for a in actual_assignees
+                    if isinstance(a, dict) and a.get("login")
                 ]
                 assignee_logins_lower = [login.lower() for login in assignee_logins]
                 if assignee.lower() not in assignee_logins_lower:
@@ -1124,7 +1129,10 @@ class GitHubRestAdapter:
         except httpx.HTTPError as exc:
             self._logger.warning(
                 "GitHub request failed",
-                extra={"path": f"/repos/{owner}/{repo}/issues/{issue_number}/assignees", "error": str(exc)},
+                extra={
+                    "path": f"/repos/{owner}/{repo}/issues/{issue_number}/assignees",
+                    "error": str(exc),
+                },
             )
             return False
 
@@ -1169,7 +1177,11 @@ class GitHubRestAdapter:
 
                 assignee_logins = []
                 for a in actual_assignees:
-                    if not isinstance(a, dict) or not isinstance(a.get("login"), str) or not a["login"]:
+                    if (
+                        not isinstance(a, dict)
+                        or not isinstance(a.get("login"), str)
+                        or not a["login"]
+                    ):
                         self._logger.warning(
                             "Issue unassignment response contains invalid assignee entry",
                             extra={
@@ -1274,9 +1286,7 @@ class GitHubRestAdapter:
             },
         )
 
-    def create_issue_comment(
-        self, owner: str, repo: str, issue_number: int, body: str
-    ) -> bool:
+    def create_issue_comment(self, owner: str, repo: str, issue_number: int, body: str) -> bool:
         """Post a comment on an issue or pull request (Issues Comments API).
 
         Returns True if the comment was created (201).
@@ -1400,9 +1410,7 @@ class GitHubRestAdapter:
             return response.json()
         return None
 
-    def get_pull_request_reviews(
-        self, owner: str, repo: str, pr_number: int
-    ) -> ReviewList | None:
+    def get_pull_request_reviews(self, owner: str, repo: str, pr_number: int) -> ReviewList | None:
         """Fetch reviews for a pull request.
 
         Returns list of review dicts, or None if the request failed or was incomplete.
@@ -1490,9 +1498,7 @@ class GitHubRestAdapter:
             )
             return None
 
-    def get_issue_comments(
-        self, owner: str, repo: str, issue_number: int
-    ) -> list[dict] | None:
+    def get_issue_comments(self, owner: str, repo: str, issue_number: int) -> list[dict] | None:
         """Fetch comments for an issue.
 
         Returns list of comment dicts (each has user.login, created_at, id, body, etc.).
@@ -1671,7 +1677,9 @@ class GitHubRestAdapter:
                                     pass
 
                     thread_id = t.get("id")
-                    comments_page_info = comments_data.get("pageInfo") if isinstance(comments_data, dict) else None
+                    comments_page_info = (
+                        comments_data.get("pageInfo") if isinstance(comments_data, dict) else None
+                    )
                     if not isinstance(comments_page_info, dict):
                         is_truncated = True
                         has_next_comments = False
@@ -1882,8 +1890,13 @@ class GitHubRestAdapter:
             # Emit helpful_comment events for non-author comments (authors from collectors, pre-fetched comments)
             helpful_comment_events = list(
                 self._ingest_helpful_comments(
-                    owner, repo_name, issue_comments_by_number, pr_comments_by_number, since,
-                    issue_authors=issue_authors, pr_authors=pr_authors,
+                    owner,
+                    repo_name,
+                    issue_comments_by_number,
+                    pr_comments_by_number,
+                    since,
+                    issue_authors=issue_authors,
+                    pr_authors=pr_authors,
                 )
             )
         finally:
@@ -2014,9 +2027,7 @@ class GitHubRestAdapter:
                     if not merged_by:
                         detail = self.get_pull_request(owner, repo, int(pr["number"]))
                         if isinstance(detail, dict):
-                            merged_by = (
-                                (detail.get("merged_by") or {}).get("login") or ""
-                            ).strip()
+                            merged_by = ((detail.get("merged_by") or {}).get("login") or "").strip()
                     if merged_by:
                         payload["merged_by"] = merged_by
                     if base_branch:
@@ -2061,7 +2072,9 @@ class GitHubRestAdapter:
                             reverted_pr = revert_response.json()
                             reverted_merged_at = _parse_iso8601(reverted_pr.get("merged_at"))
                             if reverted_merged_at and reverted_merged_at >= since:
-                                reverted_author = (reverted_pr.get("user") or {}).get("login") or "<deleted>"
+                                reverted_author = (reverted_pr.get("user") or {}).get(
+                                    "login"
+                                ) or "<deleted>"
                                 # Emit pr_reverted event for the original author
                                 pr_events.append(
                                     ContributionEvent(
@@ -2076,7 +2089,7 @@ class GitHubRestAdapter:
                                         },
                                     )
                                 )
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         # Network errors, etc. - skip revert detection but log for debugging
                         self._logger.debug(
                             "Failed to fetch reverted PR for revert detection",
@@ -2091,7 +2104,9 @@ class GitHubRestAdapter:
                         )
                 pr_author_for_reviews = pr_authors.get(pr["number"])
                 pr_events.extend(
-                    self._pull_request_reviews(owner, repo, pr["number"], since, pr_author=pr_author_for_reviews)
+                    self._pull_request_reviews(
+                        owner, repo, pr["number"], since, pr_author=pr_author_for_reviews
+                    )
                 )
                 pr_events.extend(
                     self._pull_request_timeline_lifecycle_events(
@@ -2119,7 +2134,11 @@ class GitHubRestAdapter:
                     issue = response.json()
                     labels = issue.get("labels", [])
                     for label in labels:
-                        label_name = label.get("name", "").lower() if isinstance(label, dict) else str(label).lower()
+                        label_name = (
+                            label.get("name", "").lower()
+                            if isinstance(label, dict)
+                            else str(label).lower()
+                        )
                         if label_name:
                             difficulty_labels.append(label_name)
                 elif response.status_code == 404:
@@ -2135,7 +2154,7 @@ class GitHubRestAdapter:
                             "status": response.status_code,
                         },
                     )
-            except Exception:  # noqa: BLE001
+            except Exception:
                 # Network errors, etc. - skip this issue
                 self._logger.debug(
                     "Error fetching issue labels",
@@ -2179,7 +2198,12 @@ class GitHubRestAdapter:
                 )
 
     def _pull_request_timeline_lifecycle_events(
-        self, owner: str, repo: str, pr: dict, pr_author: str | None = None, since: datetime | None = None
+        self,
+        owner: str,
+        repo: str,
+        pr: dict,
+        pr_author: str | None = None,
+        since: datetime | None = None,
     ) -> Iterable[ContributionEvent]:
         """Emit pr_closed and pr_reopened events from a single PR timeline fetch."""
         if not since:
@@ -2530,9 +2554,7 @@ class GitHubRestAdapter:
         yield from self._issue_assignment_events(owner, repo, issue, since, timeline_events)
         yield from self._issue_reopened_events(owner, repo, issue, since, timeline_events)
 
-    def _issue_timeline_events(
-        self, owner: str, repo: str, issue_number: int
-    ) -> list[dict]:
+    def _issue_timeline_events(self, owner: str, repo: str, issue_number: int) -> list[dict]:
         try:
             return self._fetch_issue_timeline(owner, repo, issue_number)
         except Exception as e:
@@ -2607,7 +2629,9 @@ class GitHubRestAdapter:
 
             if event_type == "unassigned":
                 if assignee_login:
-                    active_assignees = [login for login in active_assignees if login != assignee_login]
+                    active_assignees = [
+                        login for login in active_assignees if login != assignee_login
+                    ]
                 continue
 
             if event_type != "reopened":
@@ -2618,8 +2642,10 @@ class GitHubRestAdapter:
                 continue
 
             # Resolve assignees from timeline-derived state around reopen (not current issue snapshot).
-            assignees_to_notify = list(active_assignees) if active_assignees else (
-                [assignee_login] if assignee_login else []
+            assignees_to_notify = (
+                list(active_assignees)
+                if active_assignees
+                else ([assignee_login] if assignee_login else [])
             )
             if not assignees_to_notify:
                 # Still emit one reopen for channel lifecycle; DM is skipped (no assignee).
@@ -2835,18 +2861,22 @@ class GitHubRestAdapter:
             while True:
                 remaining = self._remaining_deadline_seconds()
                 if remaining is not None and remaining <= 0:
-                    self._logger.warning("GitHub request aborted: command deadline exceeded", extra={"path": path})
+                    self._logger.warning(
+                        "GitHub request aborted: command deadline exceeded", extra={"path": path}
+                    )
                     return None
                 try:
                     self._increment_sync_request_count()
                     if remaining is not None:
                         response = self._client.request(
-                            method, path, params=params, json=json_body, timeout=min(15.0, remaining)
+                            method,
+                            path,
+                            params=params,
+                            json=json_body,
+                            timeout=min(15.0, remaining),
                         )
                     else:
-                        response = self._client.request(
-                            method, path, params=params, json=json_body
-                        )
+                        response = self._client.request(method, path, params=params, json=json_body)
                     transport_error = None
                 except httpx.TimeoutException:
                     transport_error = "Timeout"
@@ -2855,7 +2885,9 @@ class GitHubRestAdapter:
                     transport_error = "ConnectError"
                     break
                 except httpx.HTTPError as exc:
-                    self._logger.warning("GitHub request failed", extra={"path": path, "error": str(exc)})
+                    self._logger.warning(
+                        "GitHub request failed", extra={"path": path, "error": str(exc)}
+                    )
                     return None
 
                 if response is not None and _is_rate_limit_exhausted(response):
@@ -2887,9 +2919,7 @@ class GitHubRestAdapter:
                         )
                         return None
                     rate_limit_recovery_count += 1
-                    self._log_github_rate_limit_exhausted(
-                        path, 0, reset_timestamp, sleep_seconds
-                    )
+                    self._log_github_rate_limit_exhausted(path, 0, reset_timestamp, sleep_seconds)
                     if not self._sleep_within_deadline(sleep_seconds, path):
                         return None
                     self._log_github_rate_limit_recovered(path, attempt)
@@ -2939,9 +2969,7 @@ class GitHubRestAdapter:
         json_body: dict | None = None,
         allow_404: bool = False,
     ) -> httpx.Response | None:
-        response = self._execute_request_with_retries(
-            method, path, params, json_body=json_body
-        )
+        response = self._execute_request_with_retries(method, path, params, json_body=json_body)
         if response is None:
             return None
 
@@ -2952,9 +2980,7 @@ class GitHubRestAdapter:
                 extra={
                     "path": path,
                     "remaining": rate_limit.remaining,
-                    "reset_at": rate_limit.reset_at.isoformat()
-                    if rate_limit.reset_at
-                    else None,
+                    "reset_at": rate_limit.reset_at.isoformat() if rate_limit.reset_at else None,
                 },
             )
 
@@ -2986,9 +3012,7 @@ class GitHubRestAdapter:
                 extra={
                     "path": path,
                     "remaining": rate_limit.remaining,
-                    "reset_at": rate_limit.reset_at.isoformat()
-                    if rate_limit.reset_at
-                    else None,
+                    "reset_at": rate_limit.reset_at.isoformat() if rate_limit.reset_at else None,
                 },
             )
 
@@ -3122,9 +3146,7 @@ def _parse_rate_limit(headers: dict) -> RateLimitStatus:
     remaining = headers.get("X-RateLimit-Remaining")
     reset = headers.get("X-RateLimit-Reset")
     remaining_val = int(remaining) if remaining and remaining.isdigit() else None
-    reset_at = (
-        datetime.fromtimestamp(int(reset), tz=timezone.utc) if reset and reset.isdigit() else None
-    )
+    reset_at = datetime.fromtimestamp(int(reset), tz=UTC) if reset and reset.isdigit() else None
     return RateLimitStatus(remaining=remaining_val, reset_at=reset_at)
 
 
@@ -3211,9 +3233,10 @@ def _detect_reverted_pr(pr: dict, owner: str, repo: str, client: httpx.Client) -
                                 return int(match.group(1))
                             except (ValueError, IndexError):
                                 continue
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             # Network errors, etc. - skip commit check
             import logging
+
             logger = logging.getLogger("GitHubRestAdapter")
             logger.debug(
                 "Failed to check commits for revert detection",
@@ -3263,9 +3286,10 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
             state = (status_data.get("state") or "").lower()
             if state == "failure":
                 return True
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         # Network errors, etc. - assume CI passed (fail closed)
         import logging
+
         logger = logging.getLogger("GitHubRestAdapter")
         logger.debug(
             "Failed to check CI status for PR",
@@ -3372,7 +3396,9 @@ def _apply_repo_filter(
         return list(repos)
 
     if not repos:
-        logger.info("No repositories available to apply repo filter", extra={"mode": repo_filter.mode})
+        logger.info(
+            "No repositories available to apply repo filter", extra={"mode": repo_filter.mode}
+        )
         return []
 
     names = {name.strip() for name in repo_filter.names}
