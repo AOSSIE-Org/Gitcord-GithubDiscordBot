@@ -926,7 +926,7 @@ def _compute_ci_status(check_runs: list[dict]) -> str:
     conclusions = [(cr.get("conclusion") or "").lower() for cr in check_runs]
     statuses = [(cr.get("status") or "").lower() for cr in check_runs]
 
-    if any(c == "failure" for c in conclusions):
+    if any(c in ("failure", "timed_out") for c in conclusions):
         return "failing"
     if any(s in ("in_progress", "queued", "waiting", "requested", "pending") for s in statuses):
         return "pending"
