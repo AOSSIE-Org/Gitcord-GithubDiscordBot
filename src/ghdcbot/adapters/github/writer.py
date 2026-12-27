@@ -8,6 +8,7 @@ import httpx
 from ghdcbot.adapters.github.app_auth import build_github_httpx_client
 from ghdcbot.core.models import GitHubAssignmentPlan
 from ghdcbot.core.modes import MutationPolicy, mutation_skip_reason
+from ghdcbot.core.validation import normalize_github_path_segment
 from ghdcbot.engine.metrics import same_github_user
 
 
@@ -64,12 +65,17 @@ class GitHubPlanWriter:
             self._apply_plan(plan)
 
     def _apply_plan(self, plan: GitHubAssignmentPlan) -> None:
+        owner = normalize_github_path_segment(self._org)
+        repo = normalize_github_path_segment(plan.repo)
+        if owner is None or repo is None:
+            self._log_plan(plan, result="failed (invalid repo)")
+            return
         if plan.action == "assign":
-            path = f"/repos/{self._org}/{plan.repo}/issues/{plan.target_number}/assignees"
+            path = f"/repos/{owner}/{repo}/issues/{plan.target_number}/assignees"
             payload = {"assignees": [plan.assignee]}
             response_key = "assignees"
         elif plan.action == "request_review":
-            path = f"/repos/{self._org}/{plan.repo}/pulls/{plan.target_number}/requested_reviewers"
+            path = f"/repos/{owner}/{repo}/pulls/{plan.target_number}/requested_reviewers"
             payload = {"reviewers": [plan.assignee]}
             response_key = "requested_reviewers"
         else:
