@@ -10,7 +10,8 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +22,32 @@ logger = logging.getLogger(__name__)
 
 # Refresh a few minutes before GitHub's ~1h expiry.
 _TOKEN_REFRESH_SKEW_SECONDS = 120
+_TOKEN_DEADLINE_LOCAL = threading.local()
+
+
+@contextmanager
+def token_mint_deadline(timeout_seconds: float | None) -> Iterator[None]:
+    """Bound GitHub App token mint HTTP calls within the calling thread's deadline."""
+    if timeout_seconds is None:
+        yield
+        return
+    prev = getattr(_TOKEN_DEADLINE_LOCAL, "deadline", None)
+    new_deadline = time.monotonic() + max(0.0, timeout_seconds)
+    _TOKEN_DEADLINE_LOCAL.deadline = new_deadline if prev is None else min(prev, new_deadline)
+    try:
+        yield
+    finally:
+        _TOKEN_DEADLINE_LOCAL.deadline = prev
+
+
+def _remaining_mint_timeout(default: float = 30.0) -> float:
+    deadline = getattr(_TOKEN_DEADLINE_LOCAL, "deadline", None)
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("GitHub App token mint aborted: command deadline exceeded")
+    return min(default, remaining)
 
 # One provider per (app_id, installation_id, api_base) so mint/refresh is shared.
 _provider_cache: GitHubAppTokenProvider | None = None
@@ -65,7 +92,8 @@ class GitHubAppTokenProvider:
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "GitcordApp",
         }
-        with httpx.Client(timeout=30.0) as client:
+        mint_timeout = _remaining_mint_timeout(30.0)
+        with httpx.Client(timeout=mint_timeout) as client:
             response = client.post(url, headers=headers)
         if response.status_code not in {200, 201}:
             raise RuntimeError(
