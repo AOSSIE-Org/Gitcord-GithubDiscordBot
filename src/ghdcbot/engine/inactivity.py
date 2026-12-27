@@ -57,14 +57,16 @@ def _audit_logged(
     audit_events: list, event_type: str, repo: str, issue_number: int, assignee: str
 ) -> bool:
     """Whether an inactivity audit event for this issue and assignee was already logged."""
+    target_repo = str(repo or "").strip().lower()
+    target_assignee = str(assignee or "").strip().lower()
     for event in audit_events:
         if not isinstance(event, dict) or event.get("event_type") != event_type:
             continue
         context = event.get("context") or {}
         if (
-            context.get("repo") == repo
+            str(context.get("repo") or "").strip().lower() == target_repo
             and context.get("issue_number") == issue_number
-            and context.get("github_user") == assignee
+            and str(context.get("github_user") or "").strip().lower() == target_assignee
         ):
             return True
     return False
