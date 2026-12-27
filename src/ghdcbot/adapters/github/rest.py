@@ -227,16 +227,16 @@ class GitHubRestAdapter:
         """Return a list of repo names in the org (for slash command autocomplete)."""
         import time
         now = time.monotonic()
-        
+
         # Check cache
         if hasattr(self, "_repo_names_cache") and self._repo_names_cache is not None:
             cache_time, cached_names = self._repo_names_cache
             if now - cache_time < getattr(self, "_repo_names_cache_ttl", 60.0):
                 return cached_names
-                
+
         repos = list(self._list_repos())
         names = [r["name"] for r in repos if isinstance(r, dict) and "name" in r]
-        
+
         # Save to cache
         self._repo_names_cache_ttl = 60.0
         self._repo_names_cache = (now, names)
@@ -550,7 +550,7 @@ class GitHubRestAdapter:
         payload = {"title": title, "body": body}
         if labels:
             payload["labels"] = labels
-            
+
         try:
             response = self._client.post(path, json=payload)
         except httpx.HTTPError as exc:

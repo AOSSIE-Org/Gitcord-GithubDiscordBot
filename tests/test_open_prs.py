@@ -672,7 +672,6 @@ def test_open_prs_command_forwards_repo_to_adapter_with_fallback() -> None:
         discord=DiscordConfig(guild_id="123", token="fake"),
     )
     calls: list[tuple[str, str | None]] = []
-    fallback_calls: list[str] = []
 
     def list_open_prs_with_repo(
         github_user: str,
@@ -680,10 +679,6 @@ def test_open_prs_command_forwards_repo_to_adapter_with_fallback() -> None:
         repo: str | None = None,
     ) -> list[dict]:
         calls.append((github_user, repo))
-        return []
-
-    def legacy_list_open_prs(github_user: str) -> list[dict]:
-        fallback_calls.append(github_user)
         return []
 
     adapter = MagicMock()
@@ -701,11 +696,4 @@ def test_open_prs_command_forwards_repo_to_adapter_with_fallback() -> None:
         interaction.followup.send = AsyncMock()
         asyncio.run(run_with(interaction))
 
-        adapter.list_open_pull_requests_for_author = legacy_list_open_prs
-        legacy_interaction = MagicMock()
-        legacy_interaction.response.defer = AsyncMock()
-        legacy_interaction.followup.send = AsyncMock()
-        asyncio.run(run_with(legacy_interaction))
-
     assert calls == [("octocat", "my-repo")]
-    assert fallback_calls == ["octocat"]

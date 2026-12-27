@@ -279,4 +279,3 @@ def test_list_pull_requests_for_author_allowlist_is_case_insensitive(monkeypatch
     assert len(prs) == 1
     assert prs[0]["repo"] == "PictoPy"
     assert prs[0]["number"] == 10
-
