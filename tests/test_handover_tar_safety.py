@@ -174,3 +174,203 @@ def test_cmd_restore_rejects_unsafe_nested_volume_archive(tmp_path: Path) -> Non
     )
     assert res.returncode != 0
     assert "Unsafe non-regular entry" in res.stderr
+
+
+def _build_valid_handover_archive(
+    tmp_path: Path,
+    *,
+    aossie_env: str = "GITHUB_TOKEN=ghp_dummy\nDISCORD_TOKEN=discord_dummy\n",
+) -> Path:
+    inner_aossie = tmp_path / "aossie-data.tgz"
+    with tarfile.open(inner_aossie, "w:gz") as tf:
+        _add_file(tf, "state.db", b"aossie-db\n")
+
+    inner_sn = tmp_path / "stability-data.tgz"
+    with tarfile.open(inner_sn, "w:gz") as tf:
+        _add_file(tf, "state.db", b"sn-db\n")
+
+    outer = tmp_path / "handover.tar.gz"
+    with tarfile.open(outer, "w:gz") as tf:
+        _add_file(tf, "aossie.env", aossie_env.encode("utf-8"))
+        _add_file(tf, "stability-nexus.env", b"GITHUB_TOKEN=ghp_sn\n")
+        _add_file(tf, "config.yaml", b"org: AOSSIE-Org\n")
+        _add_file(tf, "stability-nexus.yaml", b"org: StabilityNexus\n")
+        _add_file(tf, "gitcordapp.pem", b"dummy-pem-key\n")
+        _add_file(tf, "docker-compose.stability-nexus.yml", b"services: {}\n")
+        tf.add(inner_aossie, arcname="volumes/aossie-data.tgz")
+        tf.add(inner_sn, arcname="volumes/stability-data.tgz")
+    return outer
+
+
+def _setup_clean_clone_repo(
+    tmp_path: Path,
+    *,
+    include_github_app_compose: bool = True,
+) -> Path:
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy2(HANDOVER_SCRIPT, repo / "scripts" / "gitcord-handover")
+    shutil.copy2(REPO_ROOT / "docker-compose.yml", repo / "docker-compose.yml")
+    if include_github_app_compose:
+        shutil.copy2(
+            REPO_ROOT / "docker-compose.github-app.yml",
+            repo / "docker-compose.github-app.yml",
+        )
+    return repo
+
+
+def _write_handover_docker_stub(
+    bin_dir: Path,
+    event_log: Path,
+    *,
+    omit_pem_mount: bool = False,
+) -> None:
+    bin_dir.mkdir(exist_ok=True)
+    docker_stub = bin_dir / "docker"
+    pem_output = (
+        "volumes: []\n"
+        if omit_pem_mount
+        else "volumes:\n  - /tmp/key.pem:/secrets/gitcordapp.pem:ro\n"
+    )
+    docker_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'LOG="{event_log.as_posix()}"\n'
+        'if [[ "${1:-}" == "info" ]]; then exit 0; fi\n'
+        'if [[ "${1:-}" == "volume" && "${2:-}" == "inspect" ]]; then exit 1; fi\n'
+        'if [[ "${1:-}" == "volume" && "${2:-}" == "create" ]]; then\n'
+        '  echo "volume-create:$3" >>"$LOG"\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [[ "${1:-}" == "run" ]]; then\n'
+        '  echo "volume-restore" >>"$LOG"\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [[ "${1:-}" == "ps" ]]; then\n'
+        '  printf "a\\nb\\nc\\nd\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [[ "${1:-}" == "compose" ]]; then\n'
+        '  case " $* " in\n'
+        '    *" config "*)\n'
+        '      if [[ ! -f .env ]]; then\n'
+        '        echo "compose-config:missing-env" >>"$LOG"\n'
+        '        echo "env file .env not found" >&2\n'
+        '        exit 1\n'
+        '      fi\n'
+        '      echo "compose-config:has-env" >>"$LOG"\n'
+        f'      cat <<\'YAML\'\n{pem_output}YAML\n'
+        '      exit 0\n'
+        '      ;;\n'
+        '    *" down "*)\n'
+        '      echo "compose-down" >>"$LOG"\n'
+        '      exit 0\n'
+        '      ;;\n'
+        '    *" up "*)\n'
+        '      echo "compose-up" >>"$LOG"\n'
+        '      exit 0\n'
+        '      ;;\n'
+        '  esac\n'
+        'fi\n'
+        'echo "unexpected:$*" >>"$LOG"\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    docker_stub.chmod(0o755)
+
+
+@pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
+def test_cmd_restore_clean_clone_installs_env_before_compose_validation(tmp_path: Path) -> None:
+    repo = _setup_clean_clone_repo(tmp_path)
+    assert not (repo / ".env").exists()
+    archive = _build_valid_handover_archive(tmp_path)
+    event_log = tmp_path / "events.log"
+    bin_dir = tmp_path / "bin"
+    _write_handover_docker_stub(bin_dir, event_log)
+    pem_dest = tmp_path / "keys" / "gitcordapp.pem"
+
+    cmd = (
+        f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
+        f'export GITCORD_PEM_HOST="$(cygpath -u "{pem_dest.as_posix()}" 2>/dev/null || printf "%s" "{pem_dest.as_posix()}")" && '
+        f'archive="$(cygpath -u "{archive.as_posix()}" 2>/dev/null || printf "%s" "{archive.as_posix()}")" && '
+        f'bash "{(repo / "scripts" / "gitcord-handover").as_posix()}" restore --force "$archive"'
+    )
+    res = subprocess.run(
+        [BASH_BIN, "-c", cmd],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert (repo / ".env").is_file()
+    assert "GITHUB_TOKEN=ghp_dummy" in (repo / ".env").read_text(encoding="utf-8")
+    assert "GITCORD_PEM_HOST=" in (repo / ".env").read_text(encoding="utf-8")
+    assert pem_dest.is_file()
+
+    events = event_log.read_text(encoding="utf-8").splitlines()
+    assert "compose-config:missing-env" not in events
+    first_config_idx = events.index("compose-config:has-env")
+    first_restore_idx = events.index("volume-restore")
+    assert first_config_idx < first_restore_idx, events
+
+
+@pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
+def test_cmd_restore_pem_validation_fails_before_db_replacement(tmp_path: Path) -> None:
+    repo = _setup_clean_clone_repo(tmp_path)
+    archive = _build_valid_handover_archive(tmp_path)
+    event_log = tmp_path / "events.log"
+    bin_dir = tmp_path / "bin"
+    _write_handover_docker_stub(bin_dir, event_log, omit_pem_mount=True)
+    pem_dest = tmp_path / "keys" / "gitcordapp.pem"
+
+    cmd = (
+        f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
+        f'export GITCORD_PEM_HOST="$(cygpath -u "{pem_dest.as_posix()}" 2>/dev/null || printf "%s" "{pem_dest.as_posix()}")" && '
+        f'archive="$(cygpath -u "{archive.as_posix()}" 2>/dev/null || printf "%s" "{archive.as_posix()}")" && '
+        f'bash "{(repo / "scripts" / "gitcord-handover").as_posix()}" restore --force "$archive"'
+    )
+    res = subprocess.run(
+        [BASH_BIN, "-c", cmd],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "does not mount /secrets/gitcordapp.pem" in res.stderr
+
+    events = event_log.read_text(encoding="utf-8").splitlines()
+    assert "compose-config:has-env" in events
+    assert "volume-restore" not in events
+    assert "compose-down" not in events
+    assert "compose-up" not in events
+
+
+@pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
+def test_cmd_restore_missing_github_app_compose_fails_without_writing_env(tmp_path: Path) -> None:
+    repo = _setup_clean_clone_repo(tmp_path, include_github_app_compose=False)
+    archive = _build_valid_handover_archive(tmp_path)
+    event_log = tmp_path / "events.log"
+    bin_dir = tmp_path / "bin"
+    _write_handover_docker_stub(bin_dir, event_log)
+    pem_dest = tmp_path / "keys" / "gitcordapp.pem"
+
+    cmd = (
+        f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
+        f'export GITCORD_PEM_HOST="$(cygpath -u "{pem_dest.as_posix()}" 2>/dev/null || printf "%s" "{pem_dest.as_posix()}")" && '
+        f'archive="$(cygpath -u "{archive.as_posix()}" 2>/dev/null || printf "%s" "{archive.as_posix()}")" && '
+        f'bash "{(repo / "scripts" / "gitcord-handover").as_posix()}" restore --force "$archive"'
+    )
+    res = subprocess.run(
+        [BASH_BIN, "-c", cmd],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "Missing docker-compose.github-app.yml" in res.stderr
+    assert not (repo / ".env").exists()
+    assert not pem_dest.exists()
+    events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
+    assert "volume-restore" not in events

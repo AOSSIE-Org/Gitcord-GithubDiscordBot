@@ -431,7 +431,9 @@ cmd_restore() {
   fi
 
   pem_host="${GITCORD_PEM_HOST:-$DEFAULT_PEM}"
-  require_aossie_pem_mount "$pem_host"
+  [[ -n "$pem_host" ]] || die "GITCORD_PEM_HOST is not set"
+  [[ -f docker-compose.github-app.yml ]] \
+    || die "Missing docker-compose.github-app.yml (required to mount GitHub App PEM for AOSSIE)."
   install_pem "$work/gitcordapp.pem" "$pem_host"
   ok "Saved GitHub App key to $pem_host"
 
@@ -449,6 +451,7 @@ cmd_restore() {
   rewrite_compose_pem_mount docker-compose.stability-nexus.yml
   ensure_pem_host_in_env "$pem_host" .env
   ensure_pem_host_in_env "$pem_host" .env.stability-nexus
+  require_aossie_pem_mount "$pem_host"
   ok "Installed env + config"
 
   echo

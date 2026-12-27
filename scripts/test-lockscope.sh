@@ -53,6 +53,7 @@ SANDBOX="$TMP/repo"
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/config"
 cp "$PROD_SCRIPT" "$SANDBOX/scripts/scheduled-run-once.sh"
 chmod +x "$SANDBOX/scripts/scheduled-run-once.sh"
+cp "$REPO_ROOT/scripts/compose-args.sh" "$SANDBOX/scripts/compose-args.sh"
 cat >"$SANDBOX/scripts/preflight-sync.sh" <<'PREFLIGHT'
 #!/usr/bin/env bash
 # Host-side preflight is a no-op for this test; the regression is purely
@@ -113,15 +114,15 @@ esac
 GHDCBOT
 chmod +x "$TMP/bin/ghdcbot"
 
-# Docker stub: records every invocation for argument assertions, then for
+# Docker stub: records every `compose run` invocation for argument assertions,
+# returns an empty bot environment for `compose config --format json`, and for
 # `compose run` extracts the `-c <body>` payload and executes it on the host
 # so the production script's fd-9 pattern is exercised end-to-end.
 cat >"$TMP/bin/docker" <<'DOCKER_STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$DOCKER_STUB_LOG"
 if [ "${1:-}" = "compose" ]; then
   shift
-  # Allow global compose file selection flags (-f/--file) before `run`.
+  # Allow global compose file selection flags (-f/--file) before `run`/`config`.
   while [ $# -gt 0 ]; do
     case "$1" in
       -f|--file)
@@ -139,7 +140,12 @@ if [ "${1:-}" = "compose" ]; then
         ;;
     esac
   done
+  if [ "${1:-}" = "config" ]; then
+    printf '{"services":{"bot":{"environment":{}}}}\n'
+    exit 0
+  fi
   if [ "${1:-}" = "run" ]; then
+    printf 'compose %s\n' "$*" >>"$DOCKER_STUB_LOG"
     shift
     # Walk compose-run flags until we reach the `bot` service name, then capture
     # the `-c <body>` that follows. Known valued flags (`--entrypoint`, `-e`,
