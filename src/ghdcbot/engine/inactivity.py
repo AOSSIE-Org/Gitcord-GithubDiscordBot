@@ -111,6 +111,13 @@ def resolve_github_to_discord(storage: Any, github_user: str) -> str | None:
     return None
 
 
+def _format_days(value: str | int) -> str:
+    """Format an integer day count; pre-formatted strings pass through."""
+    if isinstance(value, int):
+        return f"{value} day{'' if value == 1 else 's'}"
+    return str(value)
+
+
 def build_checkin_message(
     github_org: str,
     repo: str,
@@ -126,7 +133,7 @@ def build_checkin_message(
     title_str = issue_title.strip() if issue_title else f"Issue #{issue_number}"
     repo_full = f"{github_org}/{repo}" if github_org else repo
     raw_time = days if days is not None else time_label
-    time_str = f"{raw_time} days" if isinstance(raw_time, int) else str(raw_time)
+    time_str = _format_days(raw_time)
     return (
         f"**Gitcord Check-in: Issue #{issue_number}**\n"
         f"**Repository:** {repo_full}\n"
@@ -146,7 +153,7 @@ def build_checkin_comment(
 ) -> str:
     """Build check-in reminder comment posted on GitHub issue for unverified contributor."""
     raw_time = days if days is not None else time_label
-    time_str = f"{raw_time} days" if isinstance(raw_time, int) else str(raw_time)
+    time_str = _format_days(raw_time)
     return (
         f"@{github_user} you were assigned to this issue {time_str} ago with no detected activity. "
         f"Are you still working on this issue? Please comment with an update if you need more time, "
@@ -161,7 +168,7 @@ def build_unassign_comment(
 ) -> str:
     """Build courtesy comment posted on GitHub issue upon unassignment."""
     raw_time = total_days if total_days is not None else time_label
-    time_str = f"{raw_time} days" if isinstance(raw_time, int) else str(raw_time)
+    time_str = _format_days(raw_time)
     return (
         f"@{github_user} has been unassigned from this issue due to {time_str} "
         f"of inactivity with no updates. This issue is now open for other contributors to claim."
@@ -183,7 +190,7 @@ def build_unassign_dm_message(
     title_str = issue_title.strip() if issue_title else f"Issue #{issue_number}"
     repo_full = f"{github_org}/{repo}" if github_org else repo
     raw_time = total_days if total_days is not None else time_label
-    time_str = f"{raw_time} days" if isinstance(raw_time, int) else str(raw_time)
+    time_str = _format_days(raw_time)
     return (
         f"**Gitcord Update: Issue #{issue_number}**\n"
         f"**Repository:** {repo_full}\n"
@@ -335,9 +342,9 @@ def run_issue_inactivity_lifecycle(
         comment_on_unassign = getattr(config, "issue_inactivity_comment_on_unassign", False)
 
         inactivity_delta = timedelta(days=inactivity_days)
-        inactivity_label = f"{inactivity_days} days"
+        inactivity_label = _format_days(inactivity_days)
         escalate_delta = timedelta(days=escalate_days)
-        total_time_label = f"{inactivity_days + escalate_days} days"
+        total_time_label = _format_days(inactivity_days + escalate_days)
 
         # Maintainer / mentor check helper
         permission_cache: dict[str, bool] = {}
