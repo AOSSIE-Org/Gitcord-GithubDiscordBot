@@ -44,6 +44,8 @@ discord:
   # Optional: channel names where PR URLs trigger passive preview (requires message content intent)
   # Example: ["mentor-chat", "review-queue"]
   pr_preview_channels: []
+  # Opt-in: enable mentor-only /pr-sequence merge-order suggestion command (read-only).
+  # enable_pr_sequence: false
   # Who may run /assign-issue, /issue-requests, /sync, /create-issue (role_ids preferred; role_names optional).
   # If you omit this block entirely, the bot uses assignments.issue_assignees (role names) for those commands.
   # Exception for create-issue: if no rule is configured, all verified members may use it; add a create-issue rule to restrict it.

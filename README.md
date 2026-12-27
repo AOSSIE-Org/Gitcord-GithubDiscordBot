@@ -319,6 +319,7 @@ By default, automated review planning uses legacy round-robin (`assignments.work
 
 - `/sync` - Manually sync GitHub events and send notifications
 - `/pr-channel set|remove|list` - Connect a repo to a channel or thread for new PR and issue posts, right from Discord (no config edit or restart). Routes layer on top of `gitcord.yaml`; only PRs and issues opened afterwards are posted. See [docs/DOCKER.md](docs/DOCKER.md#connect-repos-to-channels-from-discord-pr-channel).
+- `/pr-sequence repo:<name>` - Suggest a read-only merge order for open PRs in one repository (opt-in via `discord.enable_pr_sequence: true`, mentor-only by default, 30s cooldown, ephemeral reply). Filters out drafts, conflicts, failing/pending/unknown CI, `CHANGES_REQUESTED`, unapproved PRs, and wrong-base PRs; orders by `Depends on #N`, approvals, shared files, and age. Capped at 25 PRs, 100 files/PR, and 20 external dependency lookups (~6 REST calls per PR, 60s cache keyed by default-branch SHA, 200-call quota reserve). Advisory only — cannot detect hidden logical dependencies.
 
 **Note:** `/sync` requires a mentor role configured in `discord.command_permissions`. `/pr-channel` uses `discord.command_permissions.pr-channel`, or the `sync` rule when that key is absent. The bot can also auto-detect PR URLs in configured channels and post passive previews.
 

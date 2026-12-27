@@ -148,6 +148,21 @@ class GitHubPaginationError(RuntimeError):
     """Raised when GitHub pagination encounters an HTTP or network error."""
 
 
+class GitHubReadError(RuntimeError):
+    """Raised when a strict read-only GitHub API call fails or hits rate limits."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        rate_limited: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.rate_limited = rate_limited
+
+
 class PartialCheckRuns(list):
     """List subclass marking check runs from an incomplete paginated fetch."""
 
@@ -3176,6 +3191,7 @@ class GitHubRestAdapter:
         params: dict | None = None,
         *,
         json_body: dict | None = None,
+        sleep_on_rate_limit: bool = True,
     ) -> httpx.Response | None:
         last_reason = "unknown"
         for attempt in range(1, _GITHUB_RETRY_MAX_ATTEMPTS + 1):
@@ -3210,6 +3226,8 @@ class GitHubRestAdapter:
                     return None
 
                 if response is not None and _is_rate_limit_exhausted(response):
+                    if not sleep_on_rate_limit:
+                        return response
                     if rate_limit_recovery_count >= _GITHUB_MAX_RATE_LIMIT_RECOVERIES:
                         reset_timestamp = _rate_limit_reset_timestamp(response.headers)
                         self._log_github_rate_limit_exhausted(
@@ -3348,6 +3366,191 @@ class GitHubRestAdapter:
         if response.status_code == 404:
             self._log_not_found(path, response)
         return response
+
+    def _request_strict_json(
+        self,
+        path: str,
+        params: dict | None = None,
+    ) -> tuple[Any, dict[str, str]]:
+        """Execute a GET request without sleeping on rate limits; raise GitHubReadError on failure."""
+        response = self._execute_request_with_retries(
+            "GET",
+            path,
+            params,
+            sleep_on_rate_limit=False,
+        )
+        if response is None:
+            raise GitHubReadError(f"GitHub request failed or timed out for {path}")
+        if _is_rate_limit_exhausted(response):
+            raise GitHubReadError(
+                f"GitHub rate limit exhausted for {path} (HTTP {response.status_code})",
+                status_code=response.status_code,
+                rate_limited=True,
+            )
+        if response.status_code in {401, 403, 404} or response.status_code >= 400:
+            raise GitHubReadError(
+                f"GitHub API error HTTP {response.status_code} for {path}",
+                status_code=response.status_code,
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise GitHubReadError(f"Invalid JSON response for {path}") from exc
+        headers = {str(k): str(v) for k, v in response.headers.items()}
+        return data, headers
+
+    def get_rate_limit_info(self) -> dict[str, int | None]:
+        """Fetch core rate-limit quota via GET /rate_limit (does not consume quota)."""
+        data, _ = self._request_strict_json("/rate_limit")
+        if not isinstance(data, dict):
+            raise GitHubReadError("Unexpected /rate_limit payload")
+        resources = data.get("resources") if isinstance(data.get("resources"), dict) else {}
+        core = resources.get("core") if isinstance(resources.get("core"), dict) else data.get("rate")
+        if not isinstance(core, dict):
+            return {"remaining": None, "limit": None, "reset": None}
+        return {
+            "remaining": int(core["remaining"]) if isinstance(core.get("remaining"), int) else None,
+            "limit": int(core["limit"]) if isinstance(core.get("limit"), int) else None,
+            "reset": int(core["reset"]) if isinstance(core.get("reset"), int) else None,
+        }
+
+    def get_repository_info(self, owner: str, repo: str) -> dict[str, Any]:
+        """Fetch repository metadata (including ``default_branch``) strictly."""
+        data, _ = self._request_strict_json(f"/repos/{owner}/{repo}")
+        if not isinstance(data, dict):
+            raise GitHubReadError(f"Unexpected repository payload for {owner}/{repo}")
+        return data
+
+    def get_branch_head_sha(self, owner: str, repo: str, branch: str) -> str:
+        """Fetch current commit SHA of ``branch`` via Git Ref API."""
+        data, _ = self._request_strict_json(f"/repos/{owner}/{repo}/git/ref/heads/{branch}")
+        obj = data.get("object") if isinstance(data, dict) else None
+        sha = obj.get("sha") if isinstance(obj, dict) else None
+        if not isinstance(sha, str) or not sha:
+            raise GitHubReadError(f"Missing head SHA for {owner}/{repo}@{branch}")
+        return sha
+
+    def list_repo_open_pull_requests(
+        self, owner: str, repo: str, *, limit: int = 25
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Fetch up to ``limit`` open PRs for one repo; return ``(prs, truncated)``."""
+        per_page = min(limit + 1, 100)
+        data, headers = self._request_strict_json(
+            f"/repos/{owner}/{repo}/pulls",
+            params={"state": "open", "per_page": per_page, "sort": "updated", "direction": "desc"},
+        )
+        if not isinstance(data, list):
+            raise GitHubReadError(f"Unexpected open PRs payload for {owner}/{repo}")
+        has_next = _has_next_page(headers.get("Link") or headers.get("link"))
+        truncated = has_next or len(data) > limit
+        return [item for item in data[:limit] if isinstance(item, dict)], truncated
+
+    def get_pull_request_strict(self, owner: str, repo: str, pr_number: int) -> dict[str, Any]:
+        """Fetch a single PR strictly (raises GitHubReadError on failure)."""
+        data, _ = self._request_strict_json(f"/repos/{owner}/{repo}/pulls/{pr_number}")
+        if not isinstance(data, dict):
+            raise GitHubReadError(f"Unexpected PR payload for {owner}/{repo}#{pr_number}")
+        return data
+
+    def get_pull_request_reviews_paginated(
+        self, owner: str, repo: str, pr_number: int, *, max_pages: int = 10
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Paginate PR reviews; return ``(reviews, incomplete)``."""
+        reviews: list[dict[str, Any]] = []
+        incomplete = False
+        for page in range(1, max_pages + 1):
+            data, headers = self._request_strict_json(
+                f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
+                params={"per_page": 100, "page": page},
+            )
+            if not isinstance(data, list):
+                return reviews, True
+            reviews.extend(item for item in data if isinstance(item, dict))
+            if not _has_next_page(headers.get("Link") or headers.get("link")) and len(data) < 100:
+                break
+            if page == max_pages:
+                incomplete = True
+        return reviews, incomplete
+
+    def get_pull_request_check_runs_paginated(
+        self, owner: str, repo: str, head_sha: str, *, max_pages: int = 10
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Paginate check runs for ``head_sha``; return ``(check_runs, incomplete)``."""
+        runs: list[dict[str, Any]] = []
+        incomplete = False
+        for page in range(1, max_pages + 1):
+            data, headers = self._request_strict_json(
+                f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs",
+                params={"per_page": 100, "page": page},
+            )
+            if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
+                return runs, True
+            batch = [item for item in data["check_runs"] if isinstance(item, dict)]
+            runs.extend(batch)
+            total_count = data.get("total_count")
+            if not _has_next_page(headers.get("Link") or headers.get("link")) and (
+                len(batch) < 100 or (isinstance(total_count, int) and len(runs) >= total_count)
+            ):
+                break
+            if page == max_pages:
+                incomplete = True
+        return runs, incomplete
+
+    def get_commit_status_paginated(
+        self, owner: str, repo: str, head_sha: str, *, max_pages: int = 10
+    ) -> tuple[str | None, int, bool]:
+        """Paginate combined commit status; return ``(state, total_count, incomplete)``."""
+        overall_state: str | None = None
+        total_count = 0
+        seen_statuses = 0
+        incomplete = False
+        for page in range(1, max_pages + 1):
+            data, headers = self._request_strict_json(
+                f"/repos/{owner}/{repo}/commits/{head_sha}/status",
+                params={"per_page": 100, "page": page},
+            )
+            if not isinstance(data, dict):
+                return overall_state, total_count, True
+            if page == 1:
+                raw_state = data.get("state")
+                overall_state = str(raw_state).strip().lower() if raw_state else None
+                raw_total = data.get("total_count")
+                total_count = int(raw_total) if isinstance(raw_total, int) else 0
+                if total_count == 0:
+                    return overall_state, 0, False
+            batch = data.get("statuses") if isinstance(data.get("statuses"), list) else []
+            seen_statuses += len(batch)
+            if not _has_next_page(headers.get("Link") or headers.get("link")) and (seen_statuses >= total_count or len(batch) < 100):
+                break
+            if page == max_pages:
+                incomplete = True
+        return overall_state, total_count, incomplete
+
+    def get_pull_request_files(
+        self, owner: str, repo: str, pr_number: int, *, limit: int = 100
+    ) -> tuple[list[str], bool]:
+        """Fetch up to ``limit`` changed filenames for a PR; return ``(filenames, truncated)``."""
+        per_page = min(limit, 100)
+        data, headers = self._request_strict_json(
+            f"/repos/{owner}/{repo}/pulls/{pr_number}/files",
+            params={"per_page": per_page, "page": 1},
+        )
+        if not isinstance(data, list):
+            raise GitHubReadError(f"Unexpected files payload for {owner}/{repo}#{pr_number}")
+        filenames = [
+            str(item["filename"])
+            for item in data[:limit]
+            if isinstance(item, dict) and item.get("filename")
+        ]
+        truncated = _has_next_page(headers.get("Link") or headers.get("link")) or len(data) > limit
+        return filenames, truncated
+
+    def compare_commits(self, owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
+        """Compare ``base...head`` via GitHub Compare API."""
+        data, _ = self._request_strict_json(f"/repos/{owner}/{repo}/compare/{base}...{head}")
+        if not isinstance(data, dict):
+            raise GitHubReadError(f"Unexpected compare payload for {owner}/{repo} {base}...{head}")
+        return data
 
     def _log_github_request_retry(
         self,
