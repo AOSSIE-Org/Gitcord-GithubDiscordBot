@@ -80,10 +80,13 @@ _STOP_WORDS = frozenset(
 )
 
 _LINKED_ISSUE_RE = re.compile(
-    r"(?<![^\W_])(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?\s+`?#(\d+)`?",
+    r"(?<![^\W_])(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?\s+"
+    r"`?(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)"
+    r"|https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)"
+    r"|#(\d+))`?",
     re.IGNORECASE,
 )
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+_NON_ALNUM_RE = re.compile(r"[\W_]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -129,16 +132,27 @@ def has_duplicate_label(item: dict[str, Any]) -> bool:
     return False
 
 
-def extract_referenced_issue_numbers(text: str | None) -> frozenset[int]:
-    """Extract issue numbers referenced with closing keywords (fixes/closes/resolves #N)."""
+def extract_referenced_issue_numbers(
+    text: str | None,
+    *,
+    owner: str | None = None,
+    repo: str | None = None,
+) -> frozenset[int]:
+    """Extract closing-keyword issue numbers (unqualified or matching owner/repo)."""
     if not isinstance(text, str) or not text:
         return frozenset()
+    expected_repo = f"{owner}/{repo}".lower() if owner and repo else None
     found: set[int] = set()
     for match in _LINKED_ISSUE_RE.finditer(text):
-        try:
-            found.add(int(match.group(1)))
-        except (ValueError, IndexError):
-            continue
+        qual_repo, qual_num, url_repo, url_num, plain_num = match.groups()
+        if plain_num is not None:
+            found.add(int(plain_num))
+        elif qual_repo is not None and qual_num is not None:
+            if expected_repo and qual_repo.lower() == expected_repo:
+                found.add(int(qual_num))
+        elif url_repo is not None and url_num is not None:
+            if expected_repo and url_repo.lower() == expected_repo:
+                found.add(int(url_num))
     return frozenset(found)
 
 
@@ -198,7 +212,13 @@ def _suppress_discord_embed(url: str) -> str:
 
 
 def _escape_markdown_title(title: str) -> str:
-    cleaned = title.replace("[", "(").replace("]", ")").replace("\r", " ").replace("\n", " ")
+    cleaned = (
+        title.replace("\\", "\\\\")
+        .replace("[", "(")
+        .replace("]", ")")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
     return _WHITESPACE_RE.sub(" ", cleaned).strip() or "Untitled"
 
 
@@ -215,6 +235,8 @@ def score_duplicate_candidate(
     target_is_pr: bool | None = None,
     candidate_is_pr: bool | None = None,
     max_body_chars: int = _MAX_BODY_CHARS,
+    owner: str | None = None,
+    repo: str | None = None,
 ) -> DuplicateMatch:
     """Compute a deterministic duplicate similarity score between target and candidate."""
     t_is_pr = is_pull_request(target) if target_is_pr is None else target_is_pr
@@ -236,10 +258,14 @@ def score_duplicate_candidate(
     shared_issues: tuple[int, ...] = ()
     if t_is_pr and c_is_pr:
         t_refs = extract_referenced_issue_numbers(
-            f"{target.get('title') or ''}\n{target.get('body') or ''}"
+            f"{target.get('title') or ''}\n{target.get('body') or ''}",
+            owner=owner,
+            repo=repo,
         )
         c_refs = extract_referenced_issue_numbers(
-            f"{candidate.get('title') or ''}\n{candidate.get('body') or ''}"
+            f"{candidate.get('title') or ''}\n{candidate.get('body') or ''}",
+            owner=owner,
+            repo=repo,
         )
         shared_issues = tuple(sorted(t_refs & c_refs))
 
@@ -267,6 +293,8 @@ def find_duplicates(
     threshold: float = _DEFAULT_THRESHOLD,
     limit: int = _DEFAULT_LIMIT,
     max_body_chars: int = _MAX_BODY_CHARS,
+    owner: str | None = None,
+    repo: str | None = None,
 ) -> list[DuplicateMatch]:
     """Return top potential duplicate matches for ``target`` from ``candidates``."""
     target_number = target.get("number")
@@ -291,6 +319,8 @@ def find_duplicates(
             candidate,
             target_is_pr=target_is_pr,
             max_body_chars=max_body_chars,
+            owner=owner,
+            repo=repo,
         )
         if match.score >= threshold or match.shared_issues:
             matches.append(match)
@@ -336,6 +366,8 @@ def format_duplicate_results(
     target: dict[str, Any],
     matches: Sequence[DuplicateMatch],
     threshold: float = _DEFAULT_THRESHOLD,
+    scan_truncated: bool = False,
+    scan_limit: int = 100,
 ) -> list[str]:
     """Format duplicate detection results into Discord-safe message chunks."""
     number = target.get("number", "?")
@@ -357,7 +389,13 @@ def format_duplicate_results(
     if not matches:
         pct = int(round(threshold * 100))
         lines.append("")
-        lines.append(f"No likely duplicates found (similarity threshold: {pct}%).")
+        if scan_truncated:
+            lines.append(
+                f"No likely duplicates found in the {scan_limit} most recently updated open "
+                f"items (similarity threshold: {pct}%); older items were not scanned."
+            )
+        else:
+            lines.append(f"No likely duplicates found (similarity threshold: {pct}%).")
         return _chunk_message_lines(lines)
 
     lines.append("")
@@ -378,6 +416,13 @@ def format_duplicate_results(
         lines.append(
             f"{idx}. {item_icon} [#{match.number} {safe_title}]({_suppress_discord_embed(url)}) "
             f"— {' · '.join(tags)}"
+        )
+
+    if scan_truncated:
+        lines.append("")
+        lines.append(
+            f"⚠️ Scanned the {scan_limit} most recently updated open items; "
+            "older items were not checked."
         )
 
     return _chunk_message_lines(lines)

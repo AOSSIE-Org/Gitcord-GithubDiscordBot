@@ -1788,6 +1788,18 @@ def run_bot(config_path: str) -> None:
             await interaction.followup.send(
                 error_msg or "❌ Unable to determine repository.",
                 ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        import re
+        from contextlib import nullcontext
+
+        if resolved_repo in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", resolved_repo):
+            await interaction.followup.send(
+                "❌ Invalid repository name.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
@@ -1800,9 +1812,16 @@ def run_bot(config_path: str) -> None:
             )
             return
 
+        deadline_fn = getattr(github_adapter, "request_deadline", None)
+
+        def _call_with_deadline(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            ctx = deadline_fn(120.0) if callable(deadline_fn) else nullcontext()
+            with ctx:
+                return fn(*args, **kwargs)
+
         try:
             target = await asyncio.to_thread(
-                get_item, config.github.org, resolved_repo, int(number)
+                _call_with_deadline, get_item, config.github.org, resolved_repo, int(number)
             )
         except Exception:
             logger.exception(
@@ -1828,6 +1847,16 @@ def run_bot(config_path: str) -> None:
             return
 
         target_is_pr = is_pull_request(target)
+        if target_is_pr and not slash_command_allowed(
+            interaction, config, SLASH_CMD_PR_STATUS, allow_all_by_default=True
+        ):
+            await interaction.followup.send(
+                format_slash_command_permission_denied(config, SLASH_CMD_PR_STATUS),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
         list_method_name = (
             "list_repo_open_pull_requests" if target_is_pr else "list_repo_open_issues"
         )
@@ -1839,9 +1868,14 @@ def run_bot(config_path: str) -> None:
             )
             return
 
+        scan_limit = 100
         try:
             candidates = await asyncio.to_thread(
-                list_candidates, config.github.org, resolved_repo, 100
+                _call_with_deadline,
+                list_candidates,
+                config.github.org,
+                resolved_repo,
+                scan_limit + 1,
             )
         except Exception:
             logger.exception(
@@ -1865,12 +1899,25 @@ def run_bot(config_path: str) -> None:
             )
             return
 
-        matches = find_duplicates(target, candidates, limit=effective_limit)
+        scan_truncated = len(candidates) > scan_limit
+        if scan_truncated:
+            candidates = candidates[:scan_limit]
+
+        matches = await asyncio.to_thread(
+            find_duplicates,
+            target,
+            candidates,
+            limit=effective_limit,
+            owner=config.github.org,
+            repo=resolved_repo,
+        )
         messages = format_duplicate_results(
             repo=resolved_repo,
             org=config.github.org,
             target=target,
             matches=matches,
+            scan_truncated=scan_truncated,
+            scan_limit=scan_limit,
         )
         for message in messages:
             await interaction.followup.send(

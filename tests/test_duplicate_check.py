@@ -54,10 +54,63 @@ def _issue(
 
 
 def test_extract_referenced_issue_numbers_closing_keywords_only() -> None:
-    text = "Fixes #12, closes `#34`, Resolved: #56. See also #99 for context."
-    assert extract_referenced_issue_numbers(text) == frozenset({12, 34, 56})
+    text = (
+        "Fixes #12, closes `#34`, Resolved: #56. "
+        "Fixes aossie-org/gitcord#78, "
+        "closes https://github.com/AOSSIE-Org/Gitcord/issues/90. "
+        "Fixes other-org/other-repo#99. See also #101 for context."
+    )
+    assert extract_referenced_issue_numbers(
+        text, owner="AOSSIE-Org", repo="Gitcord"
+    ) == frozenset({12, 34, 56, 78, 90})
     assert extract_referenced_issue_numbers(None) == frozenset()
     assert extract_referenced_issue_numbers("") == frozenset()
+
+
+def test_find_duplicates_preserves_unicode_titles() -> None:
+    target = _pr(10, "修复登录错误", "")
+    candidate = _pr(11, "修复登录错误", "")
+    matches = find_duplicates(target, [target, candidate])
+    assert len(matches) == 1
+    assert matches[0].number == 11
+    assert matches[0].score == 1.0
+
+
+def test_format_duplicate_results_escapes_trailing_backslash() -> None:
+    target = _pr(10, r"Fix Windows path C:\\")
+    match = score_duplicate_candidate(target, _pr(11, r"Fix Windows path C:\\"))
+    messages = format_duplicate_results(
+        repo="Gitcord",
+        org="AOSSIE-Org",
+        target=target,
+        matches=[match],
+    )
+    text = "\n".join(messages)
+    assert r"C:\\\\](" in text
+
+
+def test_format_duplicate_results_discloses_truncated_scan() -> None:
+    target = _issue(1, "Add feature")
+    no_match = format_duplicate_results(
+        repo="Gitcord",
+        org="AOSSIE-Org",
+        target=target,
+        matches=[],
+        scan_truncated=True,
+        scan_limit=100,
+    )
+    assert "older items were not scanned" in no_match[0]
+
+    match = score_duplicate_candidate(target, _issue(2, "Add feature"))
+    with_match = format_duplicate_results(
+        repo="Gitcord",
+        org="AOSSIE-Org",
+        target=target,
+        matches=[match],
+        scan_truncated=True,
+        scan_limit=100,
+    )
+    assert "older items were not checked" in "\n".join(with_match)
 
 
 def test_has_duplicate_label_handles_dicts_and_strings() -> None:
@@ -331,8 +384,9 @@ def test_duplicate_cmd_pr_target_queries_prs_and_suppresses_mentions() -> None:
 
     asyncio.run(cmd.callback(interaction, number=10, repo="Gitcord", limit=5))
 
-    mock_gh.list_repo_open_pull_requests.assert_called_once_with("AOSSIE-Org", "Gitcord", 100)
+    mock_gh.list_repo_open_pull_requests.assert_called_once_with("AOSSIE-Org", "Gitcord", 101)
     mock_gh.list_repo_open_issues.assert_not_called()
+    assert mock_gh.request_deadline.call_count == 2
     interaction.followup.send.assert_called_once()
     args, kwargs = interaction.followup.send.call_args
     assert "#11" in args[0]
@@ -355,9 +409,30 @@ def test_duplicate_cmd_issue_target_queries_issues() -> None:
 
     asyncio.run(cmd.callback(interaction, number=20, repo="Gitcord", limit=5))
 
-    mock_gh.list_repo_open_issues.assert_called_once_with("AOSSIE-Org", "Gitcord", 100)
+    mock_gh.list_repo_open_issues.assert_called_once_with("AOSSIE-Org", "Gitcord", 101)
     mock_gh.list_repo_open_pull_requests.assert_not_called()
     assert "#21" in interaction.followup.send.call_args[0][0]
+
+
+def test_duplicate_cmd_discloses_truncated_scan_and_checks_permissions() -> None:
+    import asyncio
+    from unittest.mock import patch
+
+    mock_gh = MagicMock()
+    mock_gh.get_issue.return_value = _pr(10, "Unique PR title", "")
+    mock_gh.list_repo_open_pull_requests.return_value = [
+        _pr(i, f"Completely different item {i}", "") for i in range(100, 201)
+    ]
+    cmd = _get_duplicate_cmd(mock_gh)
+
+    truncated = _make_interaction()
+    asyncio.run(cmd.callback(truncated, number=10, repo="Gitcord", limit=5))
+    assert "older items were not scanned" in truncated.followup.send.call_args[0][0]
+
+    denied_pr = _make_interaction()
+    with patch("ghdcbot.bot.slash_command_allowed", return_value=False):
+        asyncio.run(cmd.callback(denied_pr, number=10, repo="Gitcord", limit=5))
+    mock_gh.list_repo_open_pull_requests.assert_called_once()
 
 
 def test_duplicate_cmd_rejects_disallowed_repo_and_handles_missing_target() -> None:
@@ -371,6 +446,12 @@ def test_duplicate_cmd_rejects_disallowed_repo_and_handles_missing_target() -> N
     asyncio.run(cmd.callback(denied, number=10, repo="OtherRepo", limit=5))
     mock_gh.get_issue.assert_not_called()
     assert "not allowed" in denied.followup.send.call_args[0][0]
+
+    traversal = _make_interaction()
+    asyncio.run(cmd.callback(traversal, number=10, repo="./Gitcord", limit=5))
+    mock_gh.get_issue.assert_not_called()
+    traversal_msg = traversal.followup.send.call_args[0][0]
+    assert "not allowed" in traversal_msg or "Invalid" in traversal_msg
 
     missing = _make_interaction()
     asyncio.run(cmd.callback(missing, number=999, repo="Gitcord", limit=5))
