@@ -635,7 +635,7 @@ def test_open_prs_repo_autocomplete_excludes_disallowed_repos() -> None:
     autocomplete = repo_parameter.autocomplete
 
     with patch(
-        "ghdcbot.bot.get_configured_repo_names",
+        "ghdcbot.engine.pr_status.get_configured_repo_names",
         return_value=["blocked", "api", "bot"],
     ):
         choices = asyncio.run(autocomplete(MagicMock(), ""))
@@ -645,7 +645,7 @@ def test_open_prs_repo_autocomplete_excludes_disallowed_repos() -> None:
     assert values == ["api", "bot"]
 
 
-def test_open_prs_command_forwards_repo_to_adapter_with_fallback() -> None:
+def test_open_prs_command_forwards_repo_to_adapter() -> None:
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock, patch

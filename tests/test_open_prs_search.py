@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 
 from ghdcbot.adapters.github.rest import (
     GitHubRestAdapter,
@@ -279,3 +280,24 @@ def test_list_pull_requests_for_author_allowlist_is_case_insensitive(monkeypatch
     assert len(prs) == 1
     assert prs[0]["repo"] == "PictoPy"
     assert prs[0]["number"] == 10
+
+
+
+def test_open_prs_search_scopes_query_to_repo(monkeypatch) -> None:
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    client = _SearchMockClient({"items": []})
+    adapter._client = client  # type: ignore[assignment]
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+
+    adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
+
+    assert client.calls[0][2]["q"] == "is:pr is:open author:alice repo:AOSSIE-Org/PictoPy"
+
+
+def test_open_prs_search_raises_when_github_search_fails(monkeypatch) -> None:
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    monkeypatch.setattr(adapter, "_request", lambda *args, **kwargs: None)
+
+    with pytest.raises(RuntimeError):
+        adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")

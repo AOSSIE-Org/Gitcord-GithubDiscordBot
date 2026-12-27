@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+from typing import Iterable, Sequence
 
 from ghdcbot.engine.pr_list import filter_prs_by_repo
 
@@ -13,12 +13,13 @@ def list_open_prs_for_author(
     github_user: str,
     repo: str | None = None,
 ) -> list[dict]:
-    """Return open PR dicts authored by github_user, newest first.
-
-    When ``repo`` is given, only PRs in that repository are kept (case-insensitive).
-    """
+    """Return open PR dicts authored by github_user, newest first."""
     target = github_user.strip().lower()
-    matched = [pr for pr in open_prs if (pr.get("author") or "").strip().lower() == target]
+    matched = [
+        pr
+        for pr in open_prs
+        if (pr.get("author") or "").strip().lower() == target
+    ]
     matched = filter_prs_by_repo(matched, repo)
     return sorted(matched, key=_opened_at_sort_key, reverse=True)
 
@@ -33,8 +34,8 @@ def format_open_prs_report(
     repo: str | None = None,
 ) -> str:
     """Build a Discord message listing open PRs for a contributor."""
-    repo_name = (repo or "").strip()
     header = f"Open PRs for {contributor_mention} (GitHub: {github_user})"
+    repo_name = (repo or "").strip()
     if repo_name:
         header = f"{header} in `{repo_name}`"
     if not prs:
@@ -119,8 +120,8 @@ def format_open_prs_messages(
     prs: Sequence[dict],
     org: str,
     max_items: int = 20,
-    max_chars: int = _MAX_MESSAGE_CHARS,
     repo: str | None = None,
+    max_chars: int = _MAX_MESSAGE_CHARS,
 ) -> list[str]:
     """Build one or more Discord messages listing open PRs under the length limit."""
     report = format_open_prs_report(
@@ -136,7 +137,7 @@ def format_open_prs_messages(
 
 def _opened_at_sort_key(pr: dict) -> datetime:
     parsed = _parse_created_at(pr.get("created_at"))
-    return parsed or datetime.min.replace(tzinfo=UTC)
+    return parsed or datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _parse_created_at(value: object) -> datetime | None:
@@ -148,8 +149,8 @@ def _parse_created_at(value: object) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _format_opened_at(value: object) -> str:
