@@ -3397,6 +3397,7 @@ class GitHubRestAdapter:
                     )
                 self._strict_in_flight = in_flight + 1
                 reserved = True
+        response: httpx.Response | None = None
         try:
             response = self._execute_request_with_retries(
                 "GET",
@@ -3405,28 +3406,33 @@ class GitHubRestAdapter:
                 sleep_on_rate_limit=False,
             )
         finally:
-            if reserved:
-                with lock:
+            with lock:
+                if reserved:
                     self._strict_in_flight = max(
                         0, getattr(self, "_strict_in_flight", 1) - 1
                     )
+                if response is None:
+                    if reserved:
+                        prev_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
+                        if prev_rem is not None:
+                            self._strict_last_rate_limit_remaining = max(0, prev_rem - 1)
+                else:
+                    rl = _parse_rate_limit(response.headers)
+                    if rl.remaining is not None:
+                        reset_ts = _rate_limit_reset_timestamp(response.headers)
+                        prev_reset = getattr(self, "_strict_rate_limit_reset_epoch", None)
+                        prev_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
+                        if reset_ts is not None and prev_reset is not None and reset_ts > prev_reset:
+                            self._strict_rate_limit_reset_epoch = reset_ts
+                            self._strict_last_rate_limit_remaining = rl.remaining
+                        elif reset_ts is None or prev_reset is None or reset_ts == prev_reset:
+                            if reset_ts is not None and prev_reset is None:
+                                self._strict_rate_limit_reset_epoch = reset_ts
+                            self._strict_last_rate_limit_remaining = (
+                                rl.remaining if prev_rem is None else min(prev_rem, rl.remaining)
+                            )
         if response is None:
             raise GitHubReadError(f"GitHub request failed or timed out for {path}")
-        rl = _parse_rate_limit(response.headers)
-        if rl.remaining is not None:
-            reset_ts = _rate_limit_reset_timestamp(response.headers)
-            with lock:
-                prev_reset = getattr(self, "_strict_rate_limit_reset_epoch", None)
-                prev_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
-                if reset_ts is not None and prev_reset is not None and reset_ts != prev_reset:
-                    self._strict_rate_limit_reset_epoch = reset_ts
-                    self._strict_last_rate_limit_remaining = rl.remaining
-                else:
-                    if reset_ts is not None and prev_reset is None:
-                        self._strict_rate_limit_reset_epoch = reset_ts
-                    self._strict_last_rate_limit_remaining = (
-                        rl.remaining if prev_rem is None else min(prev_rem, rl.remaining)
-                    )
         if _is_rate_limit_exhausted(response):
             raise GitHubReadError(
                 f"GitHub rate limit exhausted for {path} (HTTP {response.status_code})",

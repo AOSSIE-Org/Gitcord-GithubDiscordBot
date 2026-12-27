@@ -777,18 +777,28 @@ class PRSequenceService:
                 "GitHub API quota is low — please try again later."
             )
 
-        pr_inputs, dep_states, prs_truncated, _ = fetch_repo_pr_sequence_inputs(
-            github_adapter,
-            owner,
-            repo,
-            default_branch=default_branch,
-            pre_listed_open_prs=(open_prs, prs_truncated),
-            max_prs=self._max_prs,
-            max_files=self._max_files,
-            max_external_deps=self._max_external_deps,
-            min_remaining_reserve=self._rate_limit_reserve,
-            request_semaphore=self._semaphore,
-        )
+        try:
+            pr_inputs, dep_states, prs_truncated, _ = fetch_repo_pr_sequence_inputs(
+                github_adapter,
+                owner,
+                repo,
+                default_branch=default_branch,
+                pre_listed_open_prs=(open_prs, prs_truncated),
+                max_prs=self._max_prs,
+                max_files=self._max_files,
+                max_external_deps=self._max_external_deps,
+                min_remaining_reserve=self._rate_limit_reserve,
+                request_semaphore=self._semaphore,
+            )
+        except GitHubReadError as exc:
+            if exc.rate_limited:
+                stale = self._cache.get_matching_sha(owner, repo, default_branch_sha=head_sha)
+                if stale is not None:
+                    return stale
+                raise PRSequenceQuotaError(
+                    "GitHub API quota is low — please try again later."
+                ) from exc
+            raise
         planned = plan_pr_sequence(
             pr_inputs,
             dependency_states=dep_states,

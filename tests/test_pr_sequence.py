@@ -1238,7 +1238,8 @@ def test_rest_strict_preserves_in_flight_reservations_and_ignores_stale_higher_h
     import httpx
     from ghdcbot.adapters.github.rest import GitHubReadError
 
-    barrier = threading.Barrier(2)
+    both_in_flight = threading.Barrier(3, timeout=2.0)
+    release_workers = threading.Event()
     req_num = [0]
     req_lock = threading.Lock()
 
@@ -1247,32 +1248,108 @@ def test_rest_strict_preserves_in_flight_reservations_and_ignores_stale_higher_h
             req_num[0] += 1
             n = req_num[0]
         if n == 1:
-            return httpx.Response(200, json={"ok": 1}, headers={"X-RateLimit-Remaining": "202", "X-RateLimit-Reset": "999999"})
-        # Wait so two concurrent requests are both in flight at once; first returns stale 202, second returns 201
-        try:
-            barrier.wait(timeout=1.0)
-        except threading.BrokenBarrierError:
-            pass
+            return httpx.Response(
+                200,
+                json={"ok": 1},
+                headers={"X-RateLimit-Remaining": "202", "X-RateLimit-Reset": "999999"},
+            )
+        both_in_flight.wait()
+        assert release_workers.wait(timeout=2.0)
         return httpx.Response(
             200,
             json={"ok": n},
-            headers={"X-RateLimit-Remaining": "202" if n == 2 else "201", "X-RateLimit-Reset": "999999"},
+            headers={
+                "X-RateLimit-Remaining": "202" if n == 2 else "201",
+                "X-RateLimit-Reset": "999999",
+            },
         )
 
     adapter = _make_rest_adapter_with_fake_client(handler)
-    # Seed last_rem=202
     adapter._request_strict_json("/seed", min_remaining_reserve=200)
 
-    # Two concurrent requests consume 202 -> effective 200 (allowed), third concurrent/subsequent sees <= 200 and stops
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(adapter._request_strict_json, "/r1", None, min_remaining_reserve=200)
         f2 = pool.submit(adapter._request_strict_json, "/r2", None, min_remaining_reserve=200)
+        # Wait until both workers are confirmed in flight at the same time.
+        both_in_flight.wait()
+        # With 202 - 2 == 200 <= 200, a 3rd concurrent request must be rejected immediately.
+        with pytest.raises(GitHubReadError) as exc_info:
+            adapter._request_strict_json("/r3", min_remaining_reserve=200)
+        assert exc_info.value.rate_limited is True
+        release_workers.set()
         f1.result()
         f2.result()
 
-    # Even though one response reported 202, min() kept 201; a 4th request at 201-0=201 runs once, then 201-1=200 stops
-    adapter._strict_last_rate_limit_remaining = 201
-    adapter._strict_in_flight = 1
-    with pytest.raises(GitHubReadError) as exc_info:
-        adapter._request_strict_json("/r3", min_remaining_reserve=200)
-    assert exc_info.value.rate_limited is True
+    assert adapter._strict_in_flight == 0
+    assert adapter._strict_last_rate_limit_remaining == 201
+
+
+def test_rest_strict_retains_debit_on_unknown_outcome_and_ignores_older_reset_window() -> None:
+    import httpx
+    from ghdcbot.adapters.github.rest import GitHubReadError
+
+    step = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        step[0] += 1
+        if step[0] == 1:
+            return httpx.Response(
+                200,
+                json={"ok": 1},
+                headers={"X-RateLimit-Remaining": "202", "X-RateLimit-Reset": "2000"},
+            )
+        if step[0] == 2:
+            # Older reset window (1000 < 2000) with different remaining must be ignored
+            return httpx.Response(
+                200,
+                json={"ok": 2},
+                headers={"X-RateLimit-Remaining": "50", "X-RateLimit-Reset": "1000"},
+            )
+        raise httpx.ConnectError("lost connection")
+
+    adapter = _make_rest_adapter_with_fake_client(handler)
+    adapter._request_strict_json("/s1", min_remaining_reserve=200)
+    adapter._request_strict_json("/s2", min_remaining_reserve=200)
+    assert adapter._strict_rate_limit_reset_epoch == 2000
+    assert adapter._strict_last_rate_limit_remaining == 202
+
+    # Step 3 fails with unknown outcome -> conservative debit reduces 202 -> 201
+    with pytest.raises(GitHubReadError):
+        adapter._request_strict_json("/s3", min_remaining_reserve=200)
+    assert adapter._strict_in_flight == 0
+    assert adapter._strict_last_rate_limit_remaining == 201
+
+
+def test_service_late_rate_limit_triggers_stale_fallback_or_quota_error() -> None:
+    from ghdcbot.adapters.github.rest import GitHubReadError
+    from ghdcbot.engine.pr_sequence import (
+        PRSequenceCache,
+        PRSequenceQuotaError,
+        PRSequenceService,
+    )
+
+    class _LateRateLimitAdapter(_FakePhase3Adapter):
+        def __init__(self) -> None:
+            super().__init__(head_sha="sha1", remaining_quota=1000, open_pr_count=1)
+            self.fail_late = False
+
+        def get_pull_request_reviews_paginated(self, owner, repo, pr_number):
+            if self.fail_late:
+                raise GitHubReadError("reserve reached mid-pagination", rate_limited=True)
+            return super().get_pull_request_reviews_paginated(owner, repo, pr_number)
+
+    now_mono = [100.0]
+    cache = PRSequenceCache(ttl_seconds=60.0, monotonic_clock=lambda: now_mono[0])
+    service = PRSequenceService(cache=cache)
+    adapter = _LateRateLimitAdapter()
+
+    service.get_sequence(adapter, "org", "repo")
+    now_mono[0] = 200.0
+    adapter.fail_late = True
+    stale_res = service.get_sequence(adapter, "org", "repo")
+    assert stale_res.cached is True
+    assert stale_res.stale is True
+
+    adapter.head_sha = "sha2"
+    with pytest.raises(PRSequenceQuotaError, match="try again later"):
+        service.get_sequence(adapter, "org", "repo")
