@@ -33,7 +33,11 @@ from ghdcbot.engine.notifications import (
 from ghdcbot.engine.digest import maybe_post_weekly_digest
 from ghdcbot.engine.planning import matching_repo_contributor_roles, plan_discord_roles
 from ghdcbot.engine.pr_timeline_refresh import refresh_pr_channel_timelines, timeline_enabled
-from ghdcbot.engine.reporting import write_reports, write_activity_report
+from ghdcbot.engine.reporting import (
+    build_activity_feed_markdown,
+    write_activity_report,
+    write_reports,
+)
 from ghdcbot.logging.sync_context import SyncSession
 
 
@@ -367,15 +371,15 @@ class Orchestrator:
                 append_audit = getattr(self.storage, "append_audit_event", None)
                 if callable(append_audit):
                     append_audit({
-                    "actor_type": "system",
-                    "actor_id": "",
-                    "event_type": "report_generated",
-                    "context": {
-                        "org": self.config.github.org,
-                        "mode": policy.mode.value,
-                        "report_dir": str(_activity_path.parent),
-                    },
-                })
+                        "actor_type": "system",
+                        "actor_id": "",
+                        "event_type": "report_generated",
+                        "context": {
+                            "org": self.config.github.org,
+                            "mode": policy.mode.value,
+                            "report_dir": str(_activity_path.parent),
+                        },
+                    })
             except Exception as exc:
                 logger.exception(
                     "Failed to generate run reports",
@@ -383,27 +387,33 @@ class Orchestrator:
                 )
                 raise
 
-            # Optional Discord summary (non-blocking)
-            if policy.allow_discord_mutations:
-                activity_channel_id = getattr(
-                    self.config.discord, "activity_channel_id", None
-                )
-                if activity_channel_id and activity_md:
-                    send_msg = getattr(
-                        self.discord_writer, "send_message", None
+        if policy.allow_discord_mutations:
+            activity_channel_id = (
+                getattr(self.config.discord, "activity_channel_id", None) or ""
+            ).strip()
+            if activity_channel_id:
+                try:
+                    events_in_period = [
+                        e for e in recent
+                        if period_start <= e.created_at <= period_end
+                    ]
+                    activity_md = build_activity_feed_markdown(
+                        events_in_period, period_start, period_end, self.config.github.org
                     )
-                    if callable(send_msg):
-                        summary = activity_md[:1900] + (
-                            "..." if len(activity_md) > 1900 else ""
-                        )
-                        try:
-                            send_msg(activity_channel_id, summary)
-                        except Exception as exc:
-                            logger.warning(
-                                "Failed to send activity report summary to Discord",
-                                exc_info=True,
-                                extra={"error": str(exc)},
+                    if activity_md:
+                        send_msg = getattr(self.discord_writer, "send_message", None)
+                        if callable(send_msg):
+                            summary = (
+                                activity_md[:1900]
+                                + ("..." if len(activity_md) > 1900 else "")
                             )
+                            send_msg(activity_channel_id, summary)
+                except Exception as exc:
+                    logger.warning(
+                        "Activity feed post failed (non-blocking)",
+                        exc_info=True,
+                        extra={"error": str(exc)},
+                    )
 
         apply_github_plans(self.github_writer, issue_plans, review_plans, policy, self.config.github.org)
         merge_role_rules = getattr(self.config, "merge_role_rules", None)
