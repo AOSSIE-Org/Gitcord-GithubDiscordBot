@@ -19,7 +19,10 @@ from ghdcbot.engine.issue_creation import (
     format_issue_creation_audit_context,
     validate_issue_params,
 )
-from ghdcbot.engine.notifications import update_issue_channel_announcement_for_event
+from ghdcbot.engine.notifications import (
+    send_issue_opened_channel_notification,
+    update_issue_channel_announcement_for_event,
+)
 
 
 def test_validate_issue_params_valid() -> None:
@@ -469,7 +472,7 @@ def test_create_issue_posts_channel_announcement_and_tracks_lifecycle(tmp_path: 
                 "token": "fake-discord-token",
                 "permissions": {"write": True},
                 "pr_open_channels": {"my-repo": "chan-999"},
-                "notifications": {"enabled": True},
+                "notifications": {"enabled": True, "issue_opened": True},
             },
             "assignments": {"review_roles": [], "issue_assignees": ["Mentor"]},
             "identity_mappings": [],
@@ -610,7 +613,7 @@ def test_create_issue_channel_post_failure_still_sends_ephemeral(tmp_path: Path)
                 "token": "fake-discord-token",
                 "permissions": {"write": True},
                 "pr_open_channels": {"my-repo": "chan-999"},
-                "notifications": {"enabled": True},
+                "notifications": {"enabled": True, "issue_opened": True},
             },
             "assignments": {"review_roles": [], "issue_assignees": ["Mentor"]},
             "identity_mappings": [],
@@ -704,6 +707,7 @@ def test_create_issue_skips_channel_post_when_discord_write_disabled(tmp_path: P
                 "token": "fake-discord-token",
                 "permissions": {"write": False},
                 "pr_open_channels": {"my-repo": "chan-999"},
+                "notifications": {"enabled": True, "issue_opened": True},
             },
             "assignments": {"review_roles": [], "issue_assignees": ["Mentor"]},
             "identity_mappings": [],
@@ -755,9 +759,165 @@ def test_create_issue_skips_channel_post_when_discord_write_disabled(tmp_path: P
     import asyncio
 
     asyncio.run(create_cmd.callback(interaction, repo="my-repo", title="Quiet issue"))
+    fake_github.create_issue.assert_called_once()
     fake_discord.create_message.assert_not_called()
     interaction.followup.send.assert_awaited_once()
     assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True
+
+
+def test_create_issue_skips_channel_post_when_issue_opened_disabled(tmp_path: Path) -> None:
+    from ghdcbot.bot import run_bot
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    storage.create_identity_claim("123", "alice", "tok", datetime.now(UTC) + timedelta(hours=1))
+    storage.mark_identity_verified("123", "alice")
+
+    fake_github = MagicMock()
+    fake_github.create_issue.return_value = {
+        "number": 45,
+        "title": "PR-only channel",
+        "html_url": "https://github.com/test-org/my-repo/issues/45",
+        "state": "open",
+    }
+    fake_discord = MagicMock()
+
+    config = BotConfig.model_validate(
+        {
+            "runtime": {
+                "mode": "active",
+                "data_dir": str(tmp_path),
+                "github_adapter": "ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                "discord_adapter": "ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                "storage_adapter": "ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            },
+            "github": {
+                "org": "test-org",
+                "token": "fake-token",
+                "api_base": "https://api.github.com",
+                "permissions": {"write": True},
+            },
+            "discord": {
+                "guild_id": "123",
+                "token": "fake-discord-token",
+                "permissions": {"write": True},
+                "pr_open_channels": {"my-repo": "chan-999"},
+                "notifications": {"enabled": True, "pr_opened": True, "issue_opened": False},
+            },
+            "assignments": {"review_roles": [], "issue_assignees": ["Mentor"]},
+            "identity_mappings": [],
+        }
+    )
+
+    captured_trees: list[discord.app_commands.CommandTree] = []
+    orig_tree_init = discord.app_commands.CommandTree.__init__
+
+    def mock_tree_init(tree_self: discord.app_commands.CommandTree, client: discord.Client) -> None:
+        captured_trees.append(tree_self)
+        orig_tree_init(tree_self, client)
+
+    def fake_build_adapter(adapter_name: str, **kwargs: object) -> object:
+        if "github" in adapter_name.lower():
+            return fake_github
+        if "storage" in adapter_name.lower():
+            return storage
+        return fake_discord
+
+    with (
+        patch("ghdcbot.bot.load_config", return_value=config),
+        patch("ghdcbot.bot.resolve_github_token", return_value="fake_token"),
+        patch("ghdcbot.bot.build_adapter", side_effect=fake_build_adapter),
+        patch("ghdcbot.bot.GitHubIdentityReader"),
+        patch("ghdcbot.bot.IdentityLinkService"),
+        patch("ghdcbot.bot.SocialProfileService"),
+        patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+        patch("discord.Client.run", side_effect=SystemExit(0)),
+    ):
+        try:
+            run_bot("dummy.yaml")
+        except SystemExit:
+            pass
+
+    create_cmd = {
+        c.name: c for c in captured_trees[0].get_commands(guild=discord.Object(id=123))
+    }["create-issue"]
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    member = MagicMock()
+    member.id = 123
+    member.roles = []
+    member.guild_permissions = SimpleNamespace(administrator=False)
+    interaction.user = member
+
+    import asyncio
+
+    asyncio.run(create_cmd.callback(interaction, repo="my-repo", title="PR-only channel"))
+    fake_github.create_issue.assert_called_once()
+    fake_discord.create_message.assert_not_called()
+    interaction.followup.send.assert_awaited_once()
+    assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True
+
+
+def test_channel_announcement_uses_enterprise_web_origin_and_retries_save(tmp_path: Path) -> None:
+    from ghdcbot.config.models import NotificationConfig
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    storage.create_identity_claim("123", "alice", "tok", datetime.now(UTC) + timedelta(hours=1))
+    storage.mark_identity_verified("123", "alice")
+
+    posted: list[tuple[str, str, list[dict] | None]] = []
+    fake_discord = MagicMock()
+
+    def _create_message(channel_id: str, content: str, embeds: list[dict] | None = None) -> str:
+        posted.append((channel_id, content, embeds))
+        return "msg-777"
+
+    fake_discord.create_message.side_effect = _create_message
+
+    orig_save = storage.save_issue_channel_announcement
+    attempts = 0
+
+    def _flaky_save(**kwargs: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient sqlite lock")
+        orig_save(**kwargs)
+
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_opened",
+        repo="my-repo",
+        created_at=datetime(2026, 12, 27, 10, 0, tzinfo=UTC),
+        payload={"issue_number": 99, "title": "Enterprise issue", "labels": []},
+    )
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+    notif_cfg = NotificationConfig(enabled=True, issue_opened=True)
+
+    with patch.object(storage, "save_issue_channel_announcement", side_effect=_flaky_save):
+        ok = send_issue_opened_channel_notification(
+            event,
+            storage,
+            fake_discord,
+            policy,
+            notif_cfg,
+            {"my-repo": "chan-999"},
+            "test-org",
+            github_web_origin="https://ghe.example.com:8443/git",
+        )
+
+    assert ok is True
+    assert len(posted) == 1
+    assert attempts == 2
+    desc = posted[0][2][0]["description"]
+    assert "https://ghe.example.com:8443/git/test-org/my-repo/issues/99" in desc
+    assert "https://ghe.example.com:8443/git/test-org/my-repo" in desc
+    tracked = storage.get_issue_channel_announcement("my-repo", 99)
+    assert tracked is not None
+    assert tracked["message_id"] == "msg-777"
 
 
 def test_build_created_issue_event_uses_canonical_repo_name() -> None:

@@ -2801,6 +2801,7 @@ def run_bot(config_path: str) -> None:
         # 1. Verify user
         from ghdcbot.core.modes import MutationPolicy
         from ghdcbot.engine.issue_creation import (
+            _github_web_origin,
             build_created_issue_event,
             build_issue_created_embed,
             format_issue_creation_audit_context,
@@ -2910,12 +2911,18 @@ def run_bot(config_path: str) -> None:
         if issue_event is not None:
             pr_open_channels = getattr(config.discord, "pr_open_channels", None) or {}
             notif_config = getattr(config.discord, "notifications", None)
-            if pr_open_channels and notif_config and notif_config.enabled:
+            if (
+                pr_open_channels
+                and notif_config
+                and notif_config.enabled
+                and getattr(notif_config, "issue_opened", False)
+            ):
                 channel_policy = MutationPolicy(
                     mode=config.runtime.mode,
                     github_write_allowed=config.github.permissions.write,
                     discord_write_allowed=config.discord.permissions.write,
                 )
+                web_origin = _github_web_origin(getattr(config.github, "api_base", None))
                 try:
                     posted = await asyncio.to_thread(
                         send_issue_opened_channel_notification,
@@ -2926,7 +2933,7 @@ def run_bot(config_path: str) -> None:
                         notif_config,
                         pr_open_channels,
                         org,
-                        ignore_issue_opened_flag=True,
+                        github_web_origin=web_origin,
                     )
                     if not posted:
                         logger.info(
