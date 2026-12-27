@@ -1934,9 +1934,11 @@ def run_bot(config_path: str) -> None:
         """Manually trigger run-once to sync GitHub events and send notifications."""
         await interaction.response.defer(ephemeral=True)
         if sync_lock.locked():
-            await interaction.followup.send(
+            await _deliver_sync_status(
+                interaction,
+                None,
                 "⏳ A sync is already in progress. Please wait for it to finish.",
-                ephemeral=True,
+                log=logger,
             )
             return
 
@@ -2021,6 +2023,10 @@ def run_bot(config_path: str) -> None:
                     f"❌ Sync failed: {exc}",
                     log=logger,
                 )
+            except asyncio.CancelledError:
+                if orchestrator is not None:
+                    orchestrator.close()
+                raise
 
     pr_channel_group = app_commands.Group(
         name=PR_CHANNEL_COMMAND,

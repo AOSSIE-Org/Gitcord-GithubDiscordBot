@@ -241,6 +241,7 @@ async def test_sync_cmd_closes_orchestrator_when_progress_send_fails(
     tmp_path: Path,
 ) -> None:
     sync_cmd = _capture_sync_cmd(tmp_path)
+    run_calls = 0
     close_calls = 0
 
     class FakeOrchestrator:
@@ -248,7 +249,8 @@ async def test_sync_cmd_closes_orchestrator_when_progress_send_fails(
             pass
 
         def run_once(self) -> None:
-            raise AssertionError("run_once should not execute if status send failed")
+            nonlocal run_calls
+            run_calls += 1
 
         def close(self) -> None:
             nonlocal close_calls
@@ -267,4 +269,44 @@ async def test_sync_cmd_closes_orchestrator_when_progress_send_fails(
     ):
         await sync_cmd(interaction)
 
+    assert run_calls == 0
     assert close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_cmd_handles_http_error_on_concurrent_refusal(
+    tmp_path: Path,
+) -> None:
+    sync_cmd = _capture_sync_cmd(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def run_once(self) -> None:
+            started.set()
+            assert release.wait(timeout=5)
+
+        def close(self) -> None:
+            pass
+
+    inter1, _status1 = _make_sync_interaction()
+    inter2 = MagicMock()
+    inter2.user = MagicMock(id=1002)
+    inter2.response.defer = AsyncMock()
+    inter2.followup.send = AsyncMock(side_effect=_expired_token_error())
+
+    with (
+        patch.object(bot_mod, "build_adapter", return_value=MagicMock()),
+        patch("ghdcbot.engine.orchestrator.Orchestrator", FakeOrchestrator),
+    ):
+        task1 = asyncio.create_task(sync_cmd(inter1))
+        await asyncio.to_thread(started.wait, 5)
+
+        await sync_cmd(inter2)
+        inter2.followup.send.assert_awaited_once()
+
+        release.set()
+        await task1
