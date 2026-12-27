@@ -2213,8 +2213,11 @@ def run_bot(config_path: str) -> None:
             return
 
         cleaned_repo = repo.strip() if isinstance(repo, str) else ""
-        if not cleaned_repo or not is_repo_allowed(
-            getattr(config.github, "repos", None), cleaned_repo
+        if (
+            not cleaned_repo
+            or cleaned_repo in {".", ".."}
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned_repo)
+            or not is_repo_allowed(getattr(config.github, "repos", None), cleaned_repo)
         ):
             await interaction.response.send_message(
                 f"❌ Repository `{cleaned_repo or repo}` is not allowed by Gitcord configuration.",

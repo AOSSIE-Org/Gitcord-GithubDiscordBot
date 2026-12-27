@@ -9,6 +9,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timezone
+from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -3371,8 +3373,17 @@ class GitHubRestAdapter:
         self,
         path: str,
         params: dict | None = None,
+        *,
+        min_remaining_reserve: int | None = None,
     ) -> tuple[Any, dict[str, str]]:
         """Execute a GET request without sleeping on rate limits; raise GitHubReadError on failure."""
+        if min_remaining_reserve is not None:
+            last_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
+            if last_rem is not None and last_rem < min_remaining_reserve:
+                raise GitHubReadError(
+                    f"GitHub rate limit reserve ({min_remaining_reserve}) reached before {path}",
+                    rate_limited=True,
+                )
         response = self._execute_request_with_retries(
             "GET",
             path,
@@ -3381,6 +3392,9 @@ class GitHubRestAdapter:
         )
         if response is None:
             raise GitHubReadError(f"GitHub request failed or timed out for {path}")
+        rl = _parse_rate_limit(response.headers)
+        if rl.remaining is not None:
+            self._strict_last_rate_limit_remaining = rl.remaining
         if _is_rate_limit_exhausted(response):
             raise GitHubReadError(
                 f"GitHub rate limit exhausted for {path} (HTTP {response.status_code})",
@@ -3423,7 +3437,10 @@ class GitHubRestAdapter:
 
     def get_branch_head_sha(self, owner: str, repo: str, branch: str) -> str:
         """Fetch current commit SHA of ``branch`` via Git Ref API."""
-        data, _ = self._request_strict_json(f"/repos/{owner}/{repo}/git/ref/heads/{branch}")
+        encoded_branch = quote(branch, safe="")
+        data, _ = self._request_strict_json(
+            f"/repos/{owner}/{repo}/git/ref/heads/{encoded_branch}"
+        )
         obj = data.get("object") if isinstance(data, dict) else None
         sha = obj.get("sha") if isinstance(obj, dict) else None
         if not isinstance(sha, str) or not sha:
@@ -3453,7 +3470,13 @@ class GitHubRestAdapter:
         return data
 
     def get_pull_request_reviews_paginated(
-        self, owner: str, repo: str, pr_number: int, *, max_pages: int = 10
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        *,
+        max_pages: int = 10,
+        min_remaining_reserve: int | None = 200,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Paginate PR reviews; return ``(reviews, incomplete)``."""
         reviews: list[dict[str, Any]] = []
@@ -3462,6 +3485,7 @@ class GitHubRestAdapter:
             data, headers = self._request_strict_json(
                 f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
                 params={"per_page": 100, "page": page},
+                min_remaining_reserve=min_remaining_reserve,
             )
             if not isinstance(data, list):
                 return reviews, True
@@ -3473,7 +3497,13 @@ class GitHubRestAdapter:
         return reviews, incomplete
 
     def get_pull_request_check_runs_paginated(
-        self, owner: str, repo: str, head_sha: str, *, max_pages: int = 10
+        self,
+        owner: str,
+        repo: str,
+        head_sha: str,
+        *,
+        max_pages: int = 10,
+        min_remaining_reserve: int | None = 200,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Paginate check runs for ``head_sha``; return ``(check_runs, incomplete)``."""
         runs: list[dict[str, Any]] = []
@@ -3482,6 +3512,7 @@ class GitHubRestAdapter:
             data, headers = self._request_strict_json(
                 f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs",
                 params={"per_page": 100, "page": page},
+                min_remaining_reserve=min_remaining_reserve,
             )
             if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
                 return runs, True
@@ -3497,7 +3528,13 @@ class GitHubRestAdapter:
         return runs, incomplete
 
     def get_commit_status_paginated(
-        self, owner: str, repo: str, head_sha: str, *, max_pages: int = 10
+        self,
+        owner: str,
+        repo: str,
+        head_sha: str,
+        *,
+        max_pages: int = 10,
+        min_remaining_reserve: int | None = 200,
     ) -> tuple[str | None, int, bool]:
         """Paginate combined commit status; return ``(state, total_count, incomplete)``."""
         overall_state: str | None = None
@@ -3508,6 +3545,7 @@ class GitHubRestAdapter:
             data, headers = self._request_strict_json(
                 f"/repos/{owner}/{repo}/commits/{head_sha}/status",
                 params={"per_page": 100, "page": page},
+                min_remaining_reserve=min_remaining_reserve,
             )
             if not isinstance(data, dict):
                 return overall_state, total_count, True
@@ -3547,7 +3585,11 @@ class GitHubRestAdapter:
 
     def compare_commits(self, owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
         """Compare ``base...head`` via GitHub Compare API."""
-        data, _ = self._request_strict_json(f"/repos/{owner}/{repo}/compare/{base}...{head}")
+        encoded_base = quote(base, safe="")
+        encoded_head = quote(head, safe="")
+        data, _ = self._request_strict_json(
+            f"/repos/{owner}/{repo}/compare/{encoded_base}...{encoded_head}"
+        )
         if not isinstance(data, dict):
             raise GitHubReadError(f"Unexpected compare payload for {owner}/{repo} {base}...{head}")
         return data

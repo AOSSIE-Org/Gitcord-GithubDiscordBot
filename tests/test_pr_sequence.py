@@ -980,3 +980,180 @@ async def test_pr_sequence_cmd_success_cooldown_audit_and_error_sanitization(tmp
     q_msg = inter_quota.followup.send.await_args.args[0]
     assert "quota" in q_msg.lower()
     assert "try again later" in q_msg.lower()
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_parse_pr_dependencies_ignores_oversized_digit_sequences() -> None:
+    huge = "Depends on #" + ("9" * 5000) + " and depends on #42"
+    assert parse_pr_dependencies(huge) == (42,)
+
+
+def test_stale_check_run_with_success_returns_unknown_needs_checking() -> None:
+    runs = (
+        {"status": "completed", "conclusion": "success"},
+        {"status": "completed", "conclusion": "stale"},
+    )
+    assert compute_effective_ci_status(runs) == "unknown"
+    assert classify_pr_readiness(_pr(50, check_runs=runs)) == "Needs checking"
+    assert compute_effective_ci_status(({"status": "completed", "conclusion": "stale"},), "success", 1) == "unknown"
+
+
+def test_rest_percent_encodes_branch_names_with_hash() -> None:
+    import httpx
+
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.raw_path.decode("ascii"))
+        if "git/ref/heads/" in request.url.path:
+            return httpx.Response(200, json={"object": {"sha": "abc123"}})
+        return httpx.Response(200, json={"behind_by": 1})
+
+    adapter = _make_rest_adapter_with_fake_client(handler)
+    sha = adapter.get_branch_head_sha("test-org", "repo", "release#1")
+    cmp_data = adapter.compare_commits("test-org", "repo", "release#1", "head#2")
+    assert sha == "abc123"
+    assert cmp_data["behind_by"] == 1
+    assert "/repos/test-org/repo/git/ref/heads/release%231" in seen_paths
+    assert "/repos/test-org/repo/compare/release%231...head%232" in seen_paths
+
+
+def test_rest_paginated_enforces_200_call_reserve_per_page() -> None:
+    import httpx
+    from ghdcbot.adapters.github.rest import GitHubReadError
+
+    calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        return httpx.Response(
+            200,
+            json=[{"user": {"login": "u"}, "state": "COMMENTED"}] * 100,
+            headers={
+                "Link": '<https://api.github.com/repos/test-org/repo/pulls/1/reviews?page=2>; rel="next"',
+                "X-RateLimit-Remaining": "195",
+            },
+        )
+
+    adapter = _make_rest_adapter_with_fake_client(handler)
+    with pytest.raises(GitHubReadError) as exc_info:
+        adapter.get_pull_request_reviews_paginated("test-org", "repo", 1, min_remaining_reserve=200)
+    assert exc_info.value.rate_limited is True
+    assert calls[0] == 1
+
+
+def test_head_sha_change_mid_fetch_marks_incomplete_and_skips_cache() -> None:
+    from ghdcbot.engine.pr_sequence import PRSequenceCache, PRSequenceService
+
+    class _HeadChangingAdapter(_FakePhase3Adapter):
+        def __init__(self) -> None:
+            super().__init__(open_pr_count=1)
+            self.pr_detail_calls = 0
+
+        def get_pull_request_strict(self, owner, repo, pr_number):
+            self.pr_detail_calls += 1
+            sha = "sha_old" if self.pr_detail_calls == 1 else "sha_new"
+            return {
+                "number": pr_number,
+                "title": "Race PR",
+                "html_url": f"https://github.com/{owner}/{repo}/pull/{pr_number}",
+                "user": {"login": "dev"},
+                "created_at": "2026-12-01T12:00:00Z",
+                "draft": False,
+                "base": {"ref": "main"},
+                "head": {"sha": sha},
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "body": None,
+            }
+
+    cache = PRSequenceCache(ttl_seconds=60.0, monotonic_clock=lambda: 100.0)
+    service = PRSequenceService(cache=cache)
+    adapter = _HeadChangingAdapter()
+    res = service.get_sequence(adapter, "org", "repo")
+    assert res.incomplete is True
+    assert res.ready == ()
+    assert res.not_ready[0].reason == "Needs checking"
+    assert cache.get_fresh("org", "repo", default_branch_sha="sha1") is None
+
+
+@pytest.mark.asyncio
+async def test_pr_sequence_cmd_rejects_path_traversal_in_deny_mode(tmp_path) -> None:
+    from unittest.mock import MagicMock, patch
+    from ghdcbot.adapters.storage.sqlite import SqliteStorage
+    from ghdcbot.bot import run_bot
+    from ghdcbot.config.models import (
+        AssignmentConfig,
+        BotConfig,
+        DiscordConfig,
+        GitHubConfig,
+        PermissionConfig,
+        RepoFilterConfig,
+        RuntimeConfig,
+    )
+
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    fake_gh = MagicMock()
+    cfg = BotConfig(
+        runtime=RuntimeConfig(
+            mode="dry-run",
+            data_dir=str(tmp_path),
+            github_adapter="x:y",
+            discord_adapter="x:y",
+            storage_adapter="x:y",
+        ),
+        github=GitHubConfig(
+            org="testorg",
+            token="CANARY_ghp_1234",
+            repos=RepoFilterConfig(mode="deny", names=["secret"]),
+            permissions=PermissionConfig(read=True, write=False),
+        ),
+        discord=DiscordConfig(
+            guild_id="999",
+            token="CANARY_dc_5678",
+            enable_pr_sequence=True,
+            permissions=PermissionConfig(read=True, write=False),
+        ),
+        assignments=AssignmentConfig(issue_assignees=["Mentor"]),
+    )
+    commands: dict[str, object] = {}
+
+    class FakeClient:
+        def __init__(self, *a, **kw): pass
+        def event(self, fn): return fn
+        def run(self, t): pass
+
+    class FakeTree:
+        def __init__(self, c): pass
+        def command(self, **kw):
+            def dec(fn):
+                commands[kw["name"]] = fn
+                fn.autocomplete = lambda _p: (lambda ac: ac)
+                return fn
+            return dec
+        def group(self, **kw): return self
+        def error(self, fn): return fn
+        def add_command(self, cmd, **kw): pass
+        async def sync(self, **kw): return []
+
+    with (
+        patch("ghdcbot.bot.load_config", return_value=cfg),
+        patch("ghdcbot.bot.build_adapter", side_effect=lambda s, **kw: fake_gh if ("github" in kw or "org" in kw) else storage),
+        patch("ghdcbot.bot.discord.Client", FakeClient),
+        patch("ghdcbot.bot.app_commands.CommandTree", return_value=FakeTree(None)),
+        patch("ghdcbot.bot.register_social_commands"),
+        patch("ghdcbot.bot.configure_logging"),
+        patch("ghdcbot.bot.resolve_github_token", return_value="CANARY_ghp_1234"),
+    ):
+        run_bot(str(tmp_path / "config.yaml"))
+
+    inter = _make_interaction(roles=["Mentor"])
+    await commands["pr-sequence"](inter, repo="public/../secret")
+    assert fake_gh.method_calls == []
+    assert inter.response.defer.await_count == 0
+    assert "not allowed" in inter.response.send_message.await_args.args[0]

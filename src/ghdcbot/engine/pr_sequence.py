@@ -108,7 +108,10 @@ def parse_pr_dependencies(body: str | None, *, self_number: int | None = None) -
     seen: set[int] = set()
     deps: list[int] = []
     for match in _DEPENDENCY_PATTERN.finditer(body):
-        dep_num = int(match.group(1))
+        raw_digits = match.group(1)
+        if len(raw_digits) > 9:
+            continue
+        dep_num = int(raw_digits)
         if dep_num <= 0 or (self_number is not None and dep_num == self_number):
             continue
         if dep_num not in seen:
@@ -143,6 +146,8 @@ def compute_effective_ci_status(
         return "failing"
     if check_ci == "pending" or status_norm == "pending":
         return "pending"
+    if any(c == "stale" for c in conclusions):
+        return "unknown"
     if check_ci == "passing":
         return "passing"
     if check_ci == "unknown" and status_norm == "success":
@@ -461,6 +466,16 @@ def fetch_repo_pr_sequence_inputs(
             behind_by = cmp_data.get("behind_by")
             behind_base = isinstance(behind_by, int) and behind_by > 0
 
+        # Re-read PR head SHA after review & CI reads so a concurrent push doesn't mix heads.
+        head_changed = False
+        if head_sha:
+            pr_after = _call_with_semaphore(
+                sem, github_adapter.get_pull_request_strict, owner, repo, pr_number
+            )
+            head_sha_after = str(((pr_after.get("head") or {}).get("sha")) or "")
+            if head_sha_after and head_sha_after != head_sha:
+                head_changed = True
+
         raw_created = pr_detail.get("created_at") or summary.get("created_at")
         created_dt = _parse_pr_datetime(raw_created)
         if created_dt.tzinfo is None:
@@ -481,9 +496,9 @@ def fetch_repo_pr_sequence_inputs(
             check_runs=tuple(check_runs),
             commit_status_state=status_state,
             commit_status_total_count=status_total,
-            ci_incomplete=cr_incomplete or status_incomplete,
+            ci_incomplete=cr_incomplete or status_incomplete or head_changed,
             reviews=tuple(reviews),
-            reviews_incomplete=reviews_incomplete,
+            reviews_incomplete=reviews_incomplete or head_changed,
             changed_files=frozenset(files),
             files_truncated=files_truncated,
             body=pr_detail.get("body"),
@@ -710,7 +725,8 @@ class PRSequenceService:
             self._cache.set(owner, repo, default_branch_sha=head_sha, result=empty_result)
             return empty_result
 
-        estimated_run_cost = 6 * len(open_prs) + self._max_external_deps
+        # Worst-case single-page cost (7/PR + external deps) plus per-request reserve guard.
+        estimated_run_cost = 7 * len(open_prs) + self._max_external_deps
         rate_info = _call_with_semaphore(self._semaphore, github_adapter.get_rate_limit_info)
         remaining = rate_info.get("remaining")
         if remaining is not None and remaining < (estimated_run_cost + self._rate_limit_reserve):
