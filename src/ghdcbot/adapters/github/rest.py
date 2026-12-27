@@ -3248,10 +3248,9 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
         if response.status_code == 200:
             data = response.json()
             check_runs = data.get("check_runs", [])
-            # If any check run failed, CI failed
             for run in check_runs:
                 conclusion = (run.get("conclusion") or "").lower()
-                if conclusion == "failure":
+                if conclusion in ("failure", "timed_out"):
                     return True
         # Also check status API (legacy status checks)
         status_response = client.get(
