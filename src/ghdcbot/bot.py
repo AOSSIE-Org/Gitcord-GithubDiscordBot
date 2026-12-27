@@ -1303,15 +1303,20 @@ def run_bot(config_path: str) -> None:
         description="List a contributor's currently open PRs in configured repos (read-only)",
         guild=discord.Object(id=guild_id),
     )
-    @app_commands.describe(contributor="Discord member whose open PRs to list (omit for yourself)")
+    @app_commands.describe(
+        contributor="Discord member whose open PRs to list (omit for yourself)",
+        repo="Repository name (optional; omit for all configured repos)",
+    )
     @app_commands.checks.cooldown(1, 30.0)
     async def open_prs_cmd(
         interaction: discord.Interaction,
         contributor: discord.Member | None = None,
+        repo: str | None = None,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
 
         target = interaction.user if contributor is None else contributor
+        repo_name = (repo or "").strip() or None
         github_user = await asyncio.to_thread(resolve_discord_to_github, storage, str(target.id))
         if not github_user:
             await interaction.followup.send(
@@ -1322,6 +1327,15 @@ def run_bot(config_path: str) -> None:
                 ephemeral=True,
             )
             return
+
+        if repo_name:
+            repo_filter = getattr(getattr(config, "github", None), "repos", None)
+            if not is_repo_allowed(repo_filter, repo_name):
+                await interaction.followup.send(
+                    f"❌ Repository **{repo_name}** is not allowed by Gitcord configuration.",
+                    ephemeral=True,
+                )
+                return
 
         try:
             # Prefer author-scoped Search API (one query) over scanning every configured repo.
@@ -1343,12 +1357,13 @@ def run_bot(config_path: str) -> None:
             )
             return
 
-        prs = list_open_prs_for_author(open_prs, github_user)
+        prs = list_open_prs_for_author(open_prs, github_user, repo=repo_name)
         messages = format_open_prs_messages(
             contributor_mention=target.mention,
             github_user=github_user,
             prs=prs,
             org=config.github.org,
+            repo=repo_name,
         )
         for message in messages:
             await interaction.followup.send(
@@ -1356,6 +1371,18 @@ def run_bot(config_path: str) -> None:
                 ephemeral=True,
                 suppress_embeds=True,
             )
+
+    @open_prs_cmd.autocomplete("repo")
+    async def open_prs_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        repo_filter = getattr(getattr(config, "github", None), "repos", None)
+        configured_repos = [
+            r for r in get_configured_repo_names(config) if is_repo_allowed(repo_filter, r)
+        ]
+        suggestions = filter_repo_suggestions(configured_repos, current)
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
 
     @tree.command(
         name="pr",
