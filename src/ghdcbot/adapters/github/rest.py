@@ -350,10 +350,16 @@ class GitHubRestAdapter:
         """Return every non-archived org repo name, ignoring the repos allow/deny filter.
 
         Used by /pr-channel, which must be able to connect repos not yet on the allowlist.
-        Raises RuntimeError when GitHub does not return the repo list.
+        Raises RuntimeError when GitHub does not return the complete repo list.
         """
-        repos, status = self._list_repos_from_path(f"/orgs/{self._org}/repos")
-        if status != 200:
+        prev_incomplete = bool(getattr(self, "_repo_listing_incomplete", False))
+        self._repo_listing_incomplete = False
+        try:
+            repos, status = self._list_repos_from_path(f"/orgs/{self._org}/repos")
+            current_incomplete = bool(getattr(self, "_repo_listing_incomplete", False))
+        finally:
+            self._repo_listing_incomplete = prev_incomplete
+        if status != 200 or current_incomplete:
             raise RuntimeError(f"Could not list repositories for {self._org} (status {status})")
         return [
             str(r["name"])
@@ -2735,7 +2741,13 @@ class GitHubRestAdapter:
                     extra={"path": path, "status_code": response.status_code},
                 )
                 return
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                if raise_on_error:
+                    raise GitHubPaginationError(f"GitHub request returned invalid JSON: {path}") from exc
+                self._repo_listing_incomplete = True
+                return
             if not isinstance(data, list):
                 if raise_on_error:
                     raise GitHubPaginationError(f"GitHub request returned non-list data: {path}")
@@ -2770,9 +2782,15 @@ class GitHubRestAdapter:
         if response.status_code != 200:
             self._repo_listing_incomplete = True
             return [], response.status_code
-        data = response.json()
-        if isinstance(data, list):
-            repos.extend(data)
+        try:
+            data = response.json()
+        except ValueError:
+            self._repo_listing_incomplete = True
+            return [], None
+        if not isinstance(data, list):
+            self._repo_listing_incomplete = True
+            return [], None
+        repos.extend(data)
         if _has_next_page(response.headers.get("Link")):
             for page in self._paginate_from_page(path, {"per_page": 100}, start_page=2):
                 repos.extend(page)
@@ -2805,7 +2823,13 @@ class GitHubRestAdapter:
                     extra={"path": path, "status_code": response.status_code},
                 )
                 return
-            data = response.json()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                if raise_on_error:
+                    raise GitHubPaginationError(f"GitHub request returned invalid JSON: {path}") from exc
+                self._repo_listing_incomplete = True
+                return
             if not isinstance(data, list):
                 if raise_on_error:
                     raise GitHubPaginationError(f"GitHub request returned non-list data: {path}")

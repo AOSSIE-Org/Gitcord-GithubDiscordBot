@@ -269,6 +269,58 @@ def test_list_all_org_repo_names_ignores_filter_and_skips_archived(tmp_path, mon
         adapter.close()
 
 
+def test_list_all_org_repo_names_raises_on_incomplete_page_and_preserves_flag(monkeypatch) -> None:
+    import httpx
+
+    from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+    monkeypatch.setattr("ghdcbot.adapters.github.rest.time.sleep", lambda _s: None)
+
+    def handler_500(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("page") == "1":
+            return httpx.Response(
+                200,
+                json=[{"name": "Agora", "archived": False}],
+                headers={
+                    "Link": '<https://api.github.com/orgs/test-org/repos?per_page=100&page=2>; rel="next"'
+                },
+            )
+        return httpx.Response(500, json={"message": "Internal Server Error"})
+
+    def handler_bad_json(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("page") == "1":
+            return httpx.Response(
+                200,
+                json=[{"name": "Agora", "archived": False}],
+                headers={
+                    "Link": '<https://api.github.com/orgs/test-org/repos?per_page=100&page=2>; rel="next"'
+                },
+            )
+        return httpx.Response(200, content=b"{not-json")
+
+    adapter = GitHubRestAdapter(token="fake", org="test-org", api_base="https://api.github.com")
+    try:
+        adapter._client = httpx.Client(
+            base_url="https://api.github.com",
+            transport=httpx.MockTransport(handler_500),
+        )
+        assert adapter._repo_listing_incomplete is False
+        with pytest.raises(RuntimeError):
+            adapter.list_all_org_repo_names()
+        assert adapter._repo_listing_incomplete is False
+
+        adapter._client.close()
+        adapter._client = httpx.Client(
+            base_url="https://api.github.com",
+            transport=httpx.MockTransport(handler_bad_json),
+        )
+        with pytest.raises(RuntimeError):
+            adapter.list_all_org_repo_names()
+        assert adapter._repo_listing_incomplete is False
+    finally:
+        adapter.close()
+
+
 # -- validation helpers -------------------------------------------------------
 
 
