@@ -539,8 +539,22 @@ def _coerce_retry_after(value: object) -> float | None:
 def _parse_rate_limit(headers: dict) -> DiscordRateLimit:
     remaining = headers.get("X-RateLimit-Remaining")
     reset = headers.get("X-RateLimit-Reset")
+
     remaining_val = int(remaining) if remaining and remaining.isdigit() else None
-    reset_at = (
-        datetime.fromtimestamp(int(reset), tz=timezone.utc) if reset and reset.isdigit() else None
+
+    reset_at = None
+    if reset:
+        try:
+            reset_timestamp = float(reset)
+            if math.isfinite(reset_timestamp):
+                reset_at = datetime.fromtimestamp(
+                    reset_timestamp,
+                    tz=timezone.utc,
+                )
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+
+    return DiscordRateLimit(
+        remaining=remaining_val,
+        reset_at=reset_at,
     )
-    return DiscordRateLimit(remaining=remaining_val, reset_at=reset_at)

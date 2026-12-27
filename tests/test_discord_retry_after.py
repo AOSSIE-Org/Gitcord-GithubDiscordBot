@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import httpx
@@ -151,3 +152,18 @@ def test_request_stops_cleanly_when_429_body_is_not_a_dict(monkeypatch) -> None:
 
     assert adapter._request("GET", "/guilds/guild-1/members") is None
     assert len(sleeps) == limit
+
+
+def test_parse_rate_limit_accepts_fractional_reset_timestamp() -> None:
+    reset_timestamp = "1798214400.125"
+    result = discord_api._parse_rate_limit(
+        {
+            "X-RateLimit-Remaining": "1",
+            "X-RateLimit-Reset": reset_timestamp,
+        }
+    )
+
+    assert result.remaining == 1
+    assert result.reset_at == datetime.fromtimestamp(
+        float(reset_timestamp), tz=UTC
+    )
