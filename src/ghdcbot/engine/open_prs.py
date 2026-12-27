@@ -9,13 +9,17 @@ from typing import Iterable, Sequence
 def list_open_prs_for_author(
     open_prs: Iterable[dict],
     github_user: str,
+    *,
+    repo: str | None = None,
 ) -> list[dict]:
-    """Return open PR dicts authored by github_user, newest first."""
+    """Return open PR dicts authored by github_user (optionally filtered by repo), newest first."""
     target = github_user.strip().lower()
+    repo_target = (repo or "").strip().lower()
     matched = [
         pr
         for pr in open_prs
         if (pr.get("author") or "").strip().lower() == target
+        and (not repo_target or str(pr.get("repo") or "").strip().lower() == repo_target)
     ]
     return sorted(matched, key=_opened_at_sort_key, reverse=True)
 
@@ -27,10 +31,16 @@ def format_open_prs_report(
     prs: Sequence[dict],
     org: str,
     max_items: int = 20,
+    repo: str | None = None,
 ) -> str:
     """Build a Discord message listing open PRs for a contributor."""
+    repo_label = (repo or "").strip()
     header = f"Open PRs for {contributor_mention} (GitHub: {github_user})"
+    if repo_label:
+        header += f" in `{repo_label}`"
     if not prs:
+        if repo_label:
+            return f"{header}\n\nNo open PRs found in `{repo_label}`."
         return f"{header}\n\nNo open PRs found in configured repos."
 
     lines = [header, ""]
@@ -112,6 +122,7 @@ def format_open_prs_messages(
     org: str,
     max_items: int = 20,
     max_chars: int = _MAX_MESSAGE_CHARS,
+    repo: str | None = None,
 ) -> list[str]:
     """Build one or more Discord messages listing open PRs under the length limit."""
     report = format_open_prs_report(
@@ -120,6 +131,7 @@ def format_open_prs_messages(
         prs=prs,
         org=org,
         max_items=max_items,
+        repo=repo,
     )
     return chunk_open_prs_report(report, max_chars=max_chars)
 
