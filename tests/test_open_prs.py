@@ -553,3 +553,45 @@ def test_open_prs_command_passes_repo_scope_and_falls_back_for_legacy_adapter(mo
     assert len(sent_messages) == 1
     assert "**RepoA**#10" in sent_messages[0]
     assert "**RepoB**#20" not in sent_messages[0]
+
+    # Scope-capable adapter raising TypeError internally does not retry unscoped
+    sent_messages.clear()
+
+    def _broken_scoped(github_user: str, *, repo: str | None = None):
+        raise TypeError("internal adapter failure")
+
+    mock_gh.list_open_pull_requests_for_author = _broken_scoped
+    asyncio.run(open_prs_cmd.callback(mock_interaction, repo="RepoA"))
+    assert sent_messages == ["❌ Error fetching open PRs. Please try again later."]
+
+    # Incomplete search result (empty or partial) prompts user to retry
+    from ghdcbot.adapters.github.rest import ReviewRequestList
+
+    sent_messages.clear()
+
+    def _incomplete_empty(github_user: str, *, repo: str | None = None):
+        return ReviewRequestList([], incomplete=True)
+
+    mock_gh.list_open_pull_requests_for_author = _incomplete_empty
+    asyncio.run(open_prs_cmd.callback(mock_interaction, repo="RepoA"))
+    assert sent_messages == ["⚠️ GitHub search did not complete; please try again in a moment."]
+
+    sent_messages.clear()
+
+    def _incomplete_partial(github_user: str, *, repo: str | None = None):
+        return ReviewRequestList(
+            [
+                {
+                    "repo": "RepoA",
+                    "number": 10,
+                    "author": "alice",
+                    "title": "Partial PR",
+                    "created_at": "2026-01-02T10:00:00Z",
+                }
+            ],
+            incomplete=True,
+        )
+
+    mock_gh.list_open_pull_requests_for_author = _incomplete_partial
+    asyncio.run(open_prs_cmd.callback(mock_interaction, repo="RepoA"))
+    assert sent_messages == ["⚠️ GitHub search did not complete; please try again in a moment."]

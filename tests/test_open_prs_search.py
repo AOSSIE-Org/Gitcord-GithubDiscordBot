@@ -281,7 +281,8 @@ def test_list_pull_requests_for_author_allowlist_is_case_insensitive(monkeypatch
     assert prs[0]["number"] == 10
 
 
-def test_list_open_pull_requests_for_author_scopes_search_to_repo() -> None:
+def test_list_open_pull_requests_for_author_scopes_search_to_repo(monkeypatch) -> None:
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
     adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
     client = _SearchMockClient(
         {
@@ -309,4 +310,31 @@ def test_list_open_pull_requests_for_author_scopes_search_to_repo() -> None:
     assert prs[0]["number"] == 15
     assert "repo:AOSSIE-Org/PictoPy" in str(client.calls[0][2]["q"])
     assert "is:open" in str(client.calls[0][2]["q"])
+
+
+def test_list_open_pull_requests_for_author_rejects_invalid_repo_name(monkeypatch) -> None:
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    client = _SearchMockClient({"items": []})
+    adapter._client = client  # type: ignore[assignment]
+
+    assert adapter.list_open_pull_requests_for_author("alice", repo="PictoPy org:other") == []
+    assert adapter.list_open_pull_requests_for_author("alice", repo="..") == []
+    assert client.calls == []
+
+
+def test_list_open_pull_requests_for_author_marks_incomplete_on_search_failure(monkeypatch) -> None:
+    import httpx
+
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+
+    class _FailingSearchClient:
+        def request(self, method: str, path: str, params: dict | None = None, **kwargs: object):
+            return httpx.Response(500, json={"message": "error"})
+
+    adapter._client = _FailingSearchClient()  # type: ignore[assignment]
+    prs = adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
+    assert prs == []
+    assert prs.incomplete is True
 

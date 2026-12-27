@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -1342,11 +1343,19 @@ def run_bot(config_path: str) -> None:
             list_for_author = getattr(github_adapter, "list_open_pull_requests_for_author", None)
             if callable(list_for_author):
                 try:
+                    sig = inspect.signature(list_for_author)
+                    accepts_repo = "repo" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_repo = True
+                if accepts_repo:
                     open_prs = await asyncio.to_thread(
                         list_for_author, github_user, repo=repo_name
                     )
-                except TypeError:
-                    # Legacy adapters may not accept repo=; fall back and filter locally.
+                else:
+                    # Legacy adapters without repo= support; fetch unscoped and filter locally.
                     open_prs = await asyncio.to_thread(list_for_author, github_user)
             else:
                 open_prs = await asyncio.to_thread(
@@ -1364,6 +1373,12 @@ def run_bot(config_path: str) -> None:
             return
 
         prs = list_open_prs_for_author(open_prs, github_user, repo=repo_name)
+        if getattr(open_prs, "incomplete", False):
+            await interaction.followup.send(
+                "⚠️ GitHub search did not complete; please try again in a moment.",
+                ephemeral=True,
+            )
+            return
         messages = format_open_prs_messages(
             contributor_mention=target.mention,
             github_user=github_user,

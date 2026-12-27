@@ -780,10 +780,10 @@ class GitHubRestAdapter:
         sort: str | None = None,
         order: str | None = None,
         repo: str | None = None,
-    ) -> list[dict]:
+    ) -> ReviewRequestList:
         author = (github_user or "").strip()
         if not author:
-            return []
+            return ReviewRequestList([])
 
         repo_filter = _load_repo_filter()
         allowed_names: set[str] | None = None
@@ -802,10 +802,12 @@ class GitHubRestAdapter:
 
         repo_name = (repo or "").strip()
         if repo_name:
+            if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+                return ReviewRequestList([])
             if allowed_lower is not None and repo_name.lower() not in allowed_lower:
-                return []
+                return ReviewRequestList([])
             if repo_name.lower() in denied_lower:
-                return []
+                return ReviewRequestList([])
             scope = f"repo:{self._org}/{repo_name}"
         else:
             scope = f"org:{self._org}"
@@ -819,6 +821,7 @@ class GitHubRestAdapter:
 
         results: list[dict] = []
         seen: set[tuple[str, object]] = set()
+        incomplete = False
         for query in queries:
             page = 1
             while page <= _GITHUB_SEARCH_MAX_PAGES:
@@ -833,6 +836,7 @@ class GitHubRestAdapter:
                     params=params,
                 )
                 if response is None or response.status_code != 200:
+                    incomplete = True
                     if response is not None:
                         self._logger.warning(
                             "GitHub search failed",
@@ -891,7 +895,7 @@ class GitHubRestAdapter:
                 if len(items) < 100:
                     break
                 page += 1
-        return results
+        return ReviewRequestList(results, incomplete=incomplete)
 
     def get_author_prs_for_inactivity(
         self, github_user: str, *, repo: str
