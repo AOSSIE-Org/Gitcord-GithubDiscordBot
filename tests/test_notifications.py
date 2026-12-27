@@ -3697,7 +3697,6 @@ def test_sanitize_discord_title_neutralizes_bare_urls() -> None:
     clean = _sanitize_discord_title("Verify at https://evil.example/login")
     assert "https://" not in clean
     assert clean == "Verify at https:\u200b//evil.example/login"
-    # http and ftp, in any case, and more than one per title.
     clean = _sanitize_discord_title("HTTP://a.example Ftp://b.example http://c.example")
     assert "://" not in clean
     assert clean.count("\u200b") == 3
@@ -3727,7 +3726,6 @@ def test_sanitize_discord_title_escapes_markdown_delimiters(raw: str, expected: 
 
 
 def test_sanitize_discord_title_snake_case_word_stays_readable() -> None:
-    # An escaped underscore renders as a plain "_" in Discord; the word is not italicised.
     assert (
         _sanitize_discord_title("fix parse_discord_title bug")
         == "fix parse\\_discord\\_title bug"
@@ -3740,7 +3738,6 @@ def test_sanitize_discord_title_without_markdown_escaping_keeps_text_literal() -
     )
     assert "\\" not in clean
     assert "good_first_issue [x]" in clean
-    # Mentions and URLs are still neutralized.
     assert "@\u200beveryone" in clean
     assert "https://" not in clean
     assert "evil.example" in clean

@@ -212,16 +212,11 @@ def test_format_pr_list_messages_escapes_masked_link_in_title() -> None:
     assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in text
     assert "[Re-verify](" not in text
     assert "@everyone" not in text
-    # The trusted link on repo#N is untouched.
     assert "[r #1](<https://github.com/o/r/pull/1>)" in text
 
 
 def test_format_pr_list_messages_truncates_before_escaping() -> None:
-    # The 80-char truncation cut is positioned to land right on the bracket,
-    # leaving "...a[" before the "...". If truncation ran first, escaping that
-    # leftover "[" adds a backslash: "...a\[...". If escaping ran first, the
-    # backslash-lengthened text is cut one character earlier, dropping the
-    # bracket entirely and leaving bare "...a...".
+    # The cut lands right after "[": truncating first keeps "\[", escaping first would drop it.
     prs = [
         _pr(
             repo="r",

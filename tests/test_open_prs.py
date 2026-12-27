@@ -392,16 +392,11 @@ def test_format_open_prs_report_escapes_masked_link_in_title() -> None:
     assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in report
     assert "[Re-verify](" not in report
     assert "@everyone" not in report
-    # The trusted PR URL line is untouched.
     assert "   https://github.com/o/r/pull/1" in report
 
 
 def test_format_open_prs_report_truncates_before_escaping() -> None:
-    # The 80-char truncation cut is positioned to land right on the bracket,
-    # leaving "...a[" before the "...". If truncation ran first, escaping that
-    # leftover "[" adds a backslash: "...a\[...". If escaping ran first, the
-    # backslash-lengthened text is cut one character earlier, dropping the
-    # bracket entirely and leaving bare "...a...".
+    # The cut lands right after "[": truncating first keeps "\[", escaping first would drop it.
     prs = [
         _pr(
             repo="r",
@@ -428,9 +423,7 @@ def test_format_open_prs_report_neutralizes_bare_url_in_title() -> None:
     ]
     report = format_open_prs_report(contributor_mention="<@1>", github_user="alice", prs=prs, org="o")
     title_line = next(ln for ln in report.splitlines() if "Verify at" in ln)
-    # The title stays readable but Discord can no longer auto-link it.
     assert "https://" not in title_line
     assert "evil.example" in title_line
     assert "Verify at https:\u200b//evil.example now" in title_line
-    # The trusted PR URL line is untouched.
     assert "   https://github.com/o/r/pull/1" in report

@@ -548,7 +548,6 @@ def test_build_pr_embed_escapes_masked_link_in_title() -> None:
 
 def test_build_pr_embed_cuts_title_before_escaping() -> None:
     value = _title_field_value("*" * 300)
-    # Cut to 256 first, so every kept character is escaped whole.
     assert value == "\\*" * 256
     assert len(value) <= 1024  # Discord field value limit
     assert (len(value) - len(value.rstrip("\\"))) % 2 == 0

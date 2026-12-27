@@ -1469,23 +1469,9 @@ def _sanitize_discord_title(
 ) -> str:
     """Make an attacker-controlled title render as plain text in Discord.
 
-    Used for PR and issue titles. In order:
-
-    * Truncate to ``max_len`` characters (default 100) *before* escaping so a cut
-      can never split an escape sequence; pass ``max_len=None`` to keep it all.
-    * Backslash-escape markdown (``\\ * _ ~ ` |``) and the link delimiters
-      ``[ ] ( )``, so a title cannot format text, hide it in a spoiler or build a
-      masked link.
-    * Neutralize ``@everyone`` / ``@here`` and structured Discord mentions
-      (``<@…>``, ``<@!…>``, ``<@&…>``, ``<#…>``). Trusted author / assignee
-      ``<@id>`` lines are built separately and are not passed through here.
-    * Break bare ``http://``, ``https://`` and ``ftp://`` URLs with a zero-width
-      space after the colon so Discord does not auto-link them. This runs last so
-      the zero-width space is never itself escaped.
-
-    Pass ``escape_markdown=False`` where the result is shown literally and
-    backslashes would be visible (inside a code span). Mentions and URLs are
-    still neutralized.
+    Truncates to ``max_len`` first (``None`` keeps it all), then escapes, so a cut
+    never splits an escape sequence. ``escape_markdown=False`` is for code spans,
+    where backslashes would show; mentions and URLs are still neutralized.
     """
     text = (title or "Untitled")[:max_len]
     if escape_markdown:

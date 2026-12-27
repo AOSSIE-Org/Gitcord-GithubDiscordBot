@@ -778,7 +778,6 @@ def test_format_single_issue_entry_escapes_masked_link_in_title():
     assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in lines[0]
     assert "[Re-verify](" not in lines[0]
     assert "@everyone" not in lines[0]
-    # The trusted issue link is untouched.
     assert lines[0].startswith("• [#5](<https://github.com/org/repo/issues/5>) — **")
 
 
@@ -795,7 +794,6 @@ def test_format_single_issue_entry_escapes_masked_link_in_label():
     lines = format_single_issue_entry(issue, org="org", repo="repo", storage=None)
     assert r"\[x\]\(https:" "\u200b" r"//evil.example\)" in lines[1]
     assert "[x](" not in lines[1]
-    # Underscores are escaped so the label cannot italicise; Discord renders it as written.
     assert "good\\_first\\_issue" in lines[1]
 
 
@@ -1005,7 +1003,6 @@ def test_format_single_issue_entry_replaces_backticks_in_title():
         "labels": [],
     }
     lines = format_single_issue_entry(issue, org="org", repo="repo", storage=None)
-    # No code span is opened, so the escapes below render as plain parentheses.
     assert "`" not in lines[0]
     assert r"Fix 'f\(x\)' parsing" in lines[0]
 

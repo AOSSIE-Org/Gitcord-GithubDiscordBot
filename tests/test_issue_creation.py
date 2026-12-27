@@ -165,7 +165,6 @@ def test_build_issue_created_embed_escapes_masked_link_in_title() -> None:
     assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in fields["Issue"]
     assert "[Re-verify](" not in fields["Issue"]
     assert "@everyone" not in fields["Issue"]
-    # The outer link to the issue stays intact.
     assert fields["Issue"].startswith("[#42: ")
     assert fields["Issue"].endswith("](https://github.com/org/repo/issues/42)")
 

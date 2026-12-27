@@ -2646,10 +2646,7 @@ def test_format_all_pr_status_escapes_masked_link_in_title() -> None:
 
 
 def test_format_all_pr_status_truncates_before_escaping() -> None:
-    # The 70-char dashboard cut lands right after the bracket, leaving "a...a[...".
-    # Truncating first means escaping that leftover "[" gives "a...a\[...". If
-    # escaping ran first, the backslash-lengthened text would be cut one character
-    # earlier, dropping the bracket and leaving "a...a\...".
+    # The cut lands right after "[": truncating first keeps "\[", escaping first would drop it.
     health = _make_health(title="a" * 66 + "[x](https://evil.example)")
     text = "\n".join(format_all_pr_status([health], "org", skip=0, total=1))
     assert "a" * 66 + r"\[..." in text

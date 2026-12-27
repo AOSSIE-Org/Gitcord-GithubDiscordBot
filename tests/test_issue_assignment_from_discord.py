@@ -276,7 +276,6 @@ def test_mutation_policy_write_disabled() -> None:
 
 
 def test_build_assignment_confirmation_embed_escapes_masked_link_in_title() -> None:
-    """The public confirmation embed must not render a title as a link."""
     now = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     issue = {
         "title": "[Re-verify](https://evil.example) @everyone",
