@@ -1544,6 +1544,7 @@ def test_verify_link_slash_command_messages_for_failure_modes(
 @pytest.mark.parametrize(
     ("verify_result", "expected_snippet"),
     [
+        ((False, "expired"), "Verification code expired"),
         ((False, "user-not-found"), "GitHub user 'octocat' not found"),
         ((False, "rate-limited"), "rate-limiting requests"),
         ((False, "unavailable"), "API or network error"),
@@ -1572,5 +1573,7 @@ def test_cli_verify_link_messages_for_failure_modes(
         patch.object(cli_mod, "load_config", return_value=fake_cfg),
         patch.object(cli_mod, "_build_identity_service", return_value=runtime),
     ):
-        cli_mod.main()
+        with pytest.raises(SystemExit) as exc:
+            cli_mod.main()
+    assert exc.value.code == 1
     assert expected_snippet in capsys.readouterr().out
