@@ -1208,3 +1208,71 @@ def test_service_passes_custom_reserve_to_paginated_reads() -> None:
     adapter = _ReserveCapturingAdapter(open_pr_count=1, remaining_quota=1000)
     service.get_sequence(adapter, "org", "repo")
     assert seen_reserves == [500, 500, 500]
+
+
+def test_rest_reviews_100_items_without_next_link_stops_in_one_request() -> None:
+    import httpx
+
+    calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        return httpx.Response(
+            200,
+            json=[{"user": {"login": f"u{i}"}, "state": "APPROVED"} for i in range(100)],
+            headers={"X-RateLimit-Remaining": "200"},
+        )
+
+    adapter = _make_rest_adapter_with_fake_client(handler)
+    reviews, incomplete = adapter.get_pull_request_reviews_paginated(
+        "test-org", "repo", 1, min_remaining_reserve=200
+    )
+    assert len(reviews) == 100
+    assert incomplete is False
+    assert calls[0] == 1
+
+
+def test_rest_strict_preserves_in_flight_reservations_and_ignores_stale_higher_header() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import httpx
+    from ghdcbot.adapters.github.rest import GitHubReadError
+
+    barrier = threading.Barrier(2)
+    req_num = [0]
+    req_lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        with req_lock:
+            req_num[0] += 1
+            n = req_num[0]
+        if n == 1:
+            return httpx.Response(200, json={"ok": 1}, headers={"X-RateLimit-Remaining": "202", "X-RateLimit-Reset": "999999"})
+        # Wait so two concurrent requests are both in flight at once; first returns stale 202, second returns 201
+        try:
+            barrier.wait(timeout=1.0)
+        except threading.BrokenBarrierError:
+            pass
+        return httpx.Response(
+            200,
+            json={"ok": n},
+            headers={"X-RateLimit-Remaining": "202" if n == 2 else "201", "X-RateLimit-Reset": "999999"},
+        )
+
+    adapter = _make_rest_adapter_with_fake_client(handler)
+    # Seed last_rem=202
+    adapter._request_strict_json("/seed", min_remaining_reserve=200)
+
+    # Two concurrent requests consume 202 -> effective 200 (allowed), third concurrent/subsequent sees <= 200 and stops
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(adapter._request_strict_json, "/r1", None, min_remaining_reserve=200)
+        f2 = pool.submit(adapter._request_strict_json, "/r2", None, min_remaining_reserve=200)
+        f1.result()
+        f2.result()
+
+    # Even though one response reported 202, min() kept 201; a 4th request at 201-0=201 runs once, then 201-1=200 stops
+    adapter._strict_last_rate_limit_remaining = 201
+    adapter._strict_in_flight = 1
+    with pytest.raises(GitHubReadError) as exc_info:
+        adapter._request_strict_json("/r3", min_remaining_reserve=200)
+    assert exc_info.value.rate_limited is True

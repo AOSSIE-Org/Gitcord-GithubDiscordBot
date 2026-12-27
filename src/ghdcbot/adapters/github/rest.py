@@ -3385,28 +3385,48 @@ class GitHubRestAdapter:
     ) -> tuple[Any, dict[str, str]]:
         """Execute a GET request without sleeping on rate limits; raise GitHubReadError on failure."""
         lock = self._strict_rate_limit_lock()
+        reserved = False
         if min_remaining_reserve is not None:
             with lock:
                 last_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
-                if last_rem is not None and last_rem <= min_remaining_reserve:
+                in_flight = getattr(self, "_strict_in_flight", 0)
+                if last_rem is not None and (last_rem - in_flight) <= min_remaining_reserve:
                     raise GitHubReadError(
                         f"GitHub rate limit reserve ({min_remaining_reserve}) reached before {path}",
                         rate_limited=True,
                     )
-                if last_rem is not None:
-                    self._strict_last_rate_limit_remaining = last_rem - 1
-        response = self._execute_request_with_retries(
-            "GET",
-            path,
-            params,
-            sleep_on_rate_limit=False,
-        )
+                self._strict_in_flight = in_flight + 1
+                reserved = True
+        try:
+            response = self._execute_request_with_retries(
+                "GET",
+                path,
+                params,
+                sleep_on_rate_limit=False,
+            )
+        finally:
+            if reserved:
+                with lock:
+                    self._strict_in_flight = max(
+                        0, getattr(self, "_strict_in_flight", 1) - 1
+                    )
         if response is None:
             raise GitHubReadError(f"GitHub request failed or timed out for {path}")
         rl = _parse_rate_limit(response.headers)
         if rl.remaining is not None:
+            reset_ts = _rate_limit_reset_timestamp(response.headers)
             with lock:
-                self._strict_last_rate_limit_remaining = rl.remaining
+                prev_reset = getattr(self, "_strict_rate_limit_reset_epoch", None)
+                prev_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
+                if reset_ts is not None and prev_reset is not None and reset_ts != prev_reset:
+                    self._strict_rate_limit_reset_epoch = reset_ts
+                    self._strict_last_rate_limit_remaining = rl.remaining
+                else:
+                    if reset_ts is not None and prev_reset is None:
+                        self._strict_rate_limit_reset_epoch = reset_ts
+                    self._strict_last_rate_limit_remaining = (
+                        rl.remaining if prev_rem is None else min(prev_rem, rl.remaining)
+                    )
         if _is_rate_limit_exhausted(response):
             raise GitHubReadError(
                 f"GitHub rate limit exhausted for {path} (HTTP {response.status_code})",
@@ -3502,7 +3522,7 @@ class GitHubRestAdapter:
             if not isinstance(data, list):
                 return reviews, True
             reviews.extend(item for item in data if isinstance(item, dict))
-            if not _has_next_page(headers.get("Link") or headers.get("link")) and len(data) < 100:
+            if not _has_next_page(headers.get("Link") or headers.get("link")):
                 break
             if page == max_pages:
                 incomplete = True
