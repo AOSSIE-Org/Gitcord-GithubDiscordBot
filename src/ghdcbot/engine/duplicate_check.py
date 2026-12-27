@@ -114,7 +114,7 @@ def clamp_duplicate_limit(limit: int | None = None) -> int:
 
 def is_pull_request(item: dict[str, Any]) -> bool:
     """Return True if a GitHub item dict represents a pull request."""
-    if "pull_request" in item:
+    if "pull_request" in item or ("head" in item and "base" in item):
         return True
     html_url = str(item.get("html_url") or "")
     return "/pull/" in html_url

@@ -123,8 +123,9 @@ def test_has_duplicate_label_handles_dicts_and_strings() -> None:
 
 def test_is_pull_request_detection() -> None:
     assert is_pull_request(_pr(1, "PR")) is True
-    assert is_pull_request({"number": 2, "html_url": "https://github.com/org/repo/pull/2"}) is True
-    assert is_pull_request(_issue(3, "Issue")) is False
+    assert is_pull_request({"number": 2, "head": {"ref": "feat"}, "base": {"ref": "main"}}) is True
+    assert is_pull_request({"number": 3, "html_url": "https://github.com/org/repo/pull/3"}) is True
+    assert is_pull_request(_issue(4, "Issue")) is False
 
 
 def test_clamp_duplicate_limit() -> None:
