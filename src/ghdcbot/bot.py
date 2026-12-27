@@ -804,6 +804,32 @@ def unassigned_open_issue_autocomplete_entries(
     return entries
 
 
+async def _deliver_sync_status(
+    interaction: discord.Interaction,
+    status_msg: Any,
+    text: str,
+    *,
+    log: logging.Logger,
+) -> None:
+    """Update the /sync progress message, handling expired (>15m) webhook tokens."""
+    if status_msg is not None:
+        try:
+            await status_msg.edit(content=text)
+            return
+        except discord.HTTPException as edit_exc:
+            log.debug(
+                "Could not edit /sync status message; trying followup: %s",
+                edit_exc,
+            )
+    try:
+        await interaction.followup.send(text, ephemeral=True)
+    except discord.HTTPException as followup_exc:
+        log.warning(
+            "Failed to deliver /sync status (interaction token may have expired): %s",
+            followup_exc,
+        )
+
+
 def run_bot(config_path: str) -> None:
     """Run the Discord bot with /link, /verify-link, /help-link, /profile, and /summary."""
     config = load_config(config_path)
@@ -872,6 +898,7 @@ def run_bot(config_path: str) -> None:
     client = discord.Client(intents=intents)
     tree = app_commands.CommandTree(client)
     guild_id = int(config.discord.guild_id)
+    sync_lock = asyncio.Lock()
 
     @tree.command(
         name="link",
@@ -1906,74 +1933,94 @@ def run_bot(config_path: str) -> None:
     async def sync_cmd(interaction: discord.Interaction) -> None:
         """Manually trigger run-once to sync GitHub events and send notifications."""
         await interaction.response.defer(ephemeral=True)
-
-        status_msg = None
-        try:
-            # Build orchestrator and run once
-            from ghdcbot.engine.orchestrator import Orchestrator
-
-            github_adapter_for_sync = build_adapter(
-                config.runtime.github_adapter,
-                token=github_token,
-                org=config.github.org,
-                api_base=str(config.github.api_base),
-            )
-            discord_reader_for_sync = build_adapter(
-                config.runtime.discord_adapter,
-                token=config.discord.token,
-                guild_id=config.discord.guild_id,
-            )
-            github_writer_for_sync = build_adapter(
-                config.runtime.github_adapter,
-                token=github_token,
-                org=config.github.org,
-                api_base=str(config.github.api_base),
-            )
-            discord_writer_for_sync = build_adapter(
-                config.runtime.discord_adapter,
-                token=config.discord.token,
-                guild_id=config.discord.guild_id,
-            )
-
-            orchestrator = Orchestrator(
-                github_reader=github_adapter_for_sync,
-                github_writer=github_writer_for_sync,
-                discord_reader=discord_reader_for_sync,
-                discord_writer=discord_writer_for_sync,
-                storage=storage,
-                config=config,
-            )
-
-            status_msg = await interaction.followup.send(
-                "🔄 Syncing GitHub events and sending notifications...",
+        if sync_lock.locked():
+            await interaction.followup.send(
+                "⏳ A sync is already in progress. Please wait for it to finish.",
                 ephemeral=True,
-                wait=True,
             )
+            return
 
-            # run_once() is synchronous and can take many minutes for large orgs; running it on the
-            # event loop blocks Discord heartbeats and delays other slash commands (they then hit
-            # "application did not respond"). Run it in a worker thread instead.
-            def _run_sync_and_close() -> None:
-                try:
-                    orchestrator.run_once()
-                finally:
-                    orchestrator.close()
+        async with sync_lock:
+            status_msg = None
+            orchestrator = None
+            try:
+                # Build orchestrator and run once
+                from ghdcbot.engine.orchestrator import Orchestrator
 
-            await asyncio.to_thread(_run_sync_and_close)
+                github_adapter_for_sync = build_adapter(
+                    config.runtime.github_adapter,
+                    token=github_token,
+                    org=config.github.org,
+                    api_base=str(config.github.api_base),
+                )
+                discord_reader_for_sync = build_adapter(
+                    config.runtime.discord_adapter,
+                    token=config.discord.token,
+                    guild_id=config.discord.guild_id,
+                )
+                github_writer_for_sync = build_adapter(
+                    config.runtime.github_adapter,
+                    token=github_token,
+                    org=config.github.org,
+                    api_base=str(config.github.api_base),
+                )
+                discord_writer_for_sync = build_adapter(
+                    config.runtime.discord_adapter,
+                    token=config.discord.token,
+                    guild_id=config.discord.guild_id,
+                )
 
-            await status_msg.edit(
-                content="✅ Sync complete! Notifications sent for new GitHub events.",
-            )
-        except Exception as exc:
-            logger.exception("Sync failed")
-            err_text = f"❌ Sync failed: {exc}"
-            if status_msg is not None:
-                try:
-                    await status_msg.edit(content=err_text)
-                except Exception:
-                    await interaction.followup.send(err_text, ephemeral=True)
-            else:
-                await interaction.followup.send(err_text, ephemeral=True)
+                orchestrator = Orchestrator(
+                    github_reader=github_adapter_for_sync,
+                    github_writer=github_writer_for_sync,
+                    discord_reader=discord_reader_for_sync,
+                    discord_writer=discord_writer_for_sync,
+                    storage=storage,
+                    config=config,
+                )
+
+                status_msg = await interaction.followup.send(
+                    "🔄 Syncing GitHub events and sending notifications...",
+                    ephemeral=True,
+                    wait=True,
+                )
+
+                # run_once() is synchronous and can take many minutes for large orgs; running it on
+                # the event loop blocks Discord heartbeats and delays other slash commands (they
+                # then hit "application did not respond"). Run it in a worker thread instead.
+                active_orchestrator = orchestrator
+                orchestrator = None
+
+                def _run_sync_and_close() -> None:
+                    try:
+                        active_orchestrator.run_once()
+                    finally:
+                        active_orchestrator.close()
+
+                await asyncio.to_thread(_run_sync_and_close)
+
+                await _deliver_sync_status(
+                    interaction,
+                    status_msg,
+                    "✅ Sync complete! Notifications sent for new GitHub events.",
+                    log=logger,
+                )
+            except Exception as exc:
+                logger.exception("Sync failed")
+                if orchestrator is not None:
+                    try:
+                        await asyncio.to_thread(orchestrator.close)
+                    except Exception:
+                        logger.debug(
+                            "Failed to close orchestrator after sync setup error",
+                            exc_info=True,
+                        )
+                await _deliver_sync_status(
+                    interaction,
+                    status_msg,
+                    f"❌ Sync failed: {exc}",
+                    log=logger,
+                )
 
     pr_channel_group = app_commands.Group(
         name=PR_CHANNEL_COMMAND,
