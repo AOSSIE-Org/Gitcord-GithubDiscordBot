@@ -470,7 +470,7 @@ class Orchestrator:
                 close()
 
 
-def _notification_event_sort_key(event: ContributionEvent) -> datetime:
+def _notification_event_sort_key(event: ContributionEvent) -> tuple[datetime, bool]:
     """Sort key so Discord notifications go out in chronological order.
 
     Ingestion often yields GitHub API order (newest-first within a repo). Sorting
@@ -479,7 +479,12 @@ def _notification_event_sort_key(event: ContributionEvent) -> datetime:
     Equal timestamps keep ingestion order (stable sort) so timeline pairs like
     unassign→assign at the same second are not reordered by event_type.
     """
-    return event.created_at
+    # An issue closed and reopened at the same second must end in its current GitHub state.
+    matches_current_state = (event.event_type, event.payload.get("state")) in {
+        ("issue_closed", "closed"),
+        ("issue_reopened", "open"),
+    }
+    return event.created_at, matches_current_state
 
 
 def _send_notifications_for_new_events(

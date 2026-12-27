@@ -3145,6 +3145,51 @@ def test_notification_sort_preserves_equal_timestamp_ingest_order() -> None:
     assert [e.event_type for e in ordered_rev] == ["issue_assigned", "issue_unassigned"]
 
 
+def _status_after_same_second_close_and_reopen(tmp_path, state: str, event_types: list[str]) -> str:
+    """Process both events at one timestamp and return the stored announcement status."""
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    storage.save_issue_channel_announcement(
+        repo="Repo",
+        issue_number=1,
+        channel_id="chan",
+        message_id="m1",
+        issue_title="Fix docs",
+        author_github="alice",
+        assignee_github=None,
+        status="closed",
+    )
+    ts = datetime(2026, 12, 26, 10, 0, 0, tzinfo=UTC)
+    events = [
+        ContributionEvent("mentor", event_type, "Repo", ts, {"issue_number": 1, "state": state})
+        for event_type in event_types
+    ]
+    discord_writer = MockDiscordWriter()
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+    _send_notifications_for_new_events(
+        events, storage, discord_writer, policy, NotificationConfig(enabled=True), "AOSSIE-Org"
+    )
+    _, _, _, embeds = discord_writer.messages_edited[-1]
+    assert ("Closed" in embeds[0]["description"]) is (state == "closed")
+    return storage.get_issue_channel_announcement("Repo", 1)["status"]
+
+
+def test_same_second_reopen_and_close_ends_closed(tmp_path) -> None:
+    status = _status_after_same_second_close_and_reopen(
+        tmp_path, "closed", ["issue_closed", "issue_reopened"]
+    )
+    assert status == "closed"
+
+
+def test_same_second_close_and_reopen_ends_open(tmp_path) -> None:
+    status = _status_after_same_second_close_and_reopen(
+        tmp_path, "open", ["issue_reopened", "issue_closed"]
+    )
+    assert status == "open"
+
+
 def test_pr_opened_github_link_comment_concurrent_claim(tmp_path) -> None:
     storage = SqliteStorage(str(tmp_path))
     storage.init_schema()
