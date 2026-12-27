@@ -280,3 +280,33 @@ def test_list_pull_requests_for_author_allowlist_is_case_insensitive(monkeypatch
     assert prs[0]["repo"] == "PictoPy"
     assert prs[0]["number"] == 10
 
+
+def test_list_open_pull_requests_for_author_scopes_search_to_repo() -> None:
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    client = _SearchMockClient(
+        {
+            "items": [
+                {
+                    "number": 15,
+                    "title": "Scoped open PR",
+                    "state": "open",
+                    "html_url": "https://github.com/AOSSIE-Org/PictoPy/pull/15",
+                    "created_at": "2026-07-11T10:00:00Z",
+                    "updated_at": "2026-07-12T10:00:00Z",
+                    "repository_url": "https://api.github.com/repos/AOSSIE-Org/PictoPy",
+                    "user": {"login": "alice"},
+                    "pull_request": {},
+                },
+            ]
+        }
+    )
+    adapter._client = client  # type: ignore[assignment]
+
+    prs = adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
+
+    assert len(prs) == 1
+    assert prs[0]["repo"] == "PictoPy"
+    assert prs[0]["number"] == 15
+    assert "repo:AOSSIE-Org/PictoPy" in str(client.calls[0][2]["q"])
+    assert "is:open" in str(client.calls[0][2]["q"])
+

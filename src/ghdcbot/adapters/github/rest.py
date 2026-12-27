@@ -451,17 +451,21 @@ class GitHubRestAdapter:
         self._pr_listing_incomplete = incomplete
         return prs
 
-    def list_open_pull_requests_for_author(self, github_user: str) -> list[dict]:
+    def list_open_pull_requests_for_author(
+        self, github_user: str, *, repo: str | None = None
+    ) -> list[dict]:
         """List open PRs by one author via Search API (avoids scanning every repo).
 
         Results are limited to the configured org and filtered by the active repo
-        allowlist/denylist when present. Shape matches ``list_open_pull_requests``.
+        allowlist/denylist when present. When ``repo`` is set, search is limited to
+        that repository name. Shape matches ``list_open_pull_requests``.
         """
         return self._search_pull_requests_for_author(
             github_user,
             query_extra="is:open",
             include_status=False,
             log_label="open PRs",
+            repo=repo,
         )
 
     def list_pull_requests_for_author(

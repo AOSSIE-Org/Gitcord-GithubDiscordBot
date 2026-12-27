@@ -1341,7 +1341,13 @@ def run_bot(config_path: str) -> None:
             # Prefer author-scoped Search API (one query) over scanning every configured repo.
             list_for_author = getattr(github_adapter, "list_open_pull_requests_for_author", None)
             if callable(list_for_author):
-                open_prs = await asyncio.to_thread(list_for_author, github_user)
+                try:
+                    open_prs = await asyncio.to_thread(
+                        list_for_author, github_user, repo=repo_name
+                    )
+                except TypeError:
+                    # Legacy adapters may not accept repo=; fall back and filter locally.
+                    open_prs = await asyncio.to_thread(list_for_author, github_user)
             else:
                 open_prs = await asyncio.to_thread(
                     lambda: list(github_adapter.list_open_pull_requests())
