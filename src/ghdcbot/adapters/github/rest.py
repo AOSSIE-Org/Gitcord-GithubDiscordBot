@@ -349,10 +349,12 @@ class GitHubRestAdapter:
         """Return every non-archived org repo name, ignoring the repos allow/deny filter.
 
         Used by /pr-channel, which must be able to connect repos not yet on the allowlist.
-        Raises RuntimeError when GitHub does not return the repo list.
+        Raises RuntimeError when GitHub does not return a complete repo list.
         """
-        repos, status, _ = self._list_repos_from_path_with_status(f"/orgs/{self._org}/repos")
-        if status != 200:
+        repos, status, incomplete = self._list_repos_from_path_with_status(
+            f"/orgs/{self._org}/repos"
+        )
+        if status != 200 or incomplete:
             raise RuntimeError(f"Could not list repositories for {self._org} (status {status})")
         return [
             str(r["name"])
@@ -2839,12 +2841,8 @@ class GitHubRestAdapter:
                     extra={"path": path, "status_code": response.status_code},
                 )
                 return
-            data = response.json()
-            if not isinstance(data, list):
-                if raise_on_error:
-                    raise GitHubPaginationError(
-                        f"Expected JSON array from {path}, got {type(data).__name__}"
-                    )
+            data = self._parse_json_list(response, path=path, raise_on_error=raise_on_error)
+            if data is None:
                 self._mark_ingestion_incomplete(path)
                 return
             if not data:
@@ -2866,6 +2864,35 @@ class GitHubRestAdapter:
             )
         self._sync_incomplete_repos.add(repo_name)
 
+    def _parse_json_list(
+        self,
+        response: httpx.Response,
+        *,
+        path: str,
+        raise_on_error: bool = False,
+    ) -> list | None:
+        try:
+            data = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            if raise_on_error:
+                raise GitHubPaginationError(
+                    f"GitHub request returned invalid JSON: {path}"
+                ) from exc
+            self._logger.warning(
+                "Invalid JSON in GitHub paginated response",
+                extra={"path": path, "error": str(exc)},
+            )
+            return None
+        if not isinstance(data, list):
+            if raise_on_error:
+                raise GitHubPaginationError(f"GitHub request returned non-list data: {path}")
+            self._logger.warning(
+                "Unexpected non-list payload in GitHub paginated response",
+                extra={"path": path, "payload_type": type(data).__name__},
+            )
+            return None
+        return data
+
     def _list_repos_from_path_with_status(
         self, path: str
     ) -> tuple[list[dict], int | None, bool]:
@@ -2876,8 +2903,8 @@ class GitHubRestAdapter:
             return [], None, True
         if response.status_code != 200:
             return [], response.status_code, True
-        data = response.json()
-        if not isinstance(data, list):
+        data = self._parse_json_list(response, path=path, raise_on_error=False)
+        if data is None:
             return [], response.status_code, True
         repos.extend(data)
         incomplete = False
@@ -2923,12 +2950,8 @@ class GitHubRestAdapter:
                     extra={"path": path, "status_code": response.status_code},
                 )
                 return pages, True
-            data = response.json()
-            if not isinstance(data, list):
-                if raise_on_error:
-                    raise GitHubPaginationError(
-                        f"Expected JSON array from {path}, got {type(data).__name__}"
-                    )
+            data = self._parse_json_list(response, path=path, raise_on_error=raise_on_error)
+            if data is None:
                 return pages, True
             if not data:
                 return pages, False
