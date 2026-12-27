@@ -3369,6 +3369,13 @@ class GitHubRestAdapter:
             self._log_not_found(path, response)
         return response
 
+    def _strict_rate_limit_lock(self) -> threading.Lock:
+        lock = getattr(self, "_strict_rl_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._strict_rl_lock = lock
+        return lock
+
     def _request_strict_json(
         self,
         path: str,
@@ -3377,13 +3384,17 @@ class GitHubRestAdapter:
         min_remaining_reserve: int | None = None,
     ) -> tuple[Any, dict[str, str]]:
         """Execute a GET request without sleeping on rate limits; raise GitHubReadError on failure."""
+        lock = self._strict_rate_limit_lock()
         if min_remaining_reserve is not None:
-            last_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
-            if last_rem is not None and last_rem < min_remaining_reserve:
-                raise GitHubReadError(
-                    f"GitHub rate limit reserve ({min_remaining_reserve}) reached before {path}",
-                    rate_limited=True,
-                )
+            with lock:
+                last_rem = getattr(self, "_strict_last_rate_limit_remaining", None)
+                if last_rem is not None and last_rem <= min_remaining_reserve:
+                    raise GitHubReadError(
+                        f"GitHub rate limit reserve ({min_remaining_reserve}) reached before {path}",
+                        rate_limited=True,
+                    )
+                if last_rem is not None:
+                    self._strict_last_rate_limit_remaining = last_rem - 1
         response = self._execute_request_with_retries(
             "GET",
             path,
@@ -3394,7 +3405,8 @@ class GitHubRestAdapter:
             raise GitHubReadError(f"GitHub request failed or timed out for {path}")
         rl = _parse_rate_limit(response.headers)
         if rl.remaining is not None:
-            self._strict_last_rate_limit_remaining = rl.remaining
+            with lock:
+                self._strict_last_rate_limit_remaining = rl.remaining
         if _is_rate_limit_exhausted(response):
             raise GitHubReadError(
                 f"GitHub rate limit exhausted for {path} (HTTP {response.status_code})",

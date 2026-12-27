@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import inspect
 import re
 import threading
 import time
@@ -394,6 +395,14 @@ def _call_with_semaphore(
         return fn(*args, **kwargs)
 
 
+def _supports_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters
+
+
 def fetch_repo_pr_sequence_inputs(
     github_adapter: Any,
     owner: str,
@@ -405,6 +414,7 @@ def fetch_repo_pr_sequence_inputs(
     max_files: int = MAX_FILES_PER_PR,
     max_external_deps: int = MAX_EXTERNAL_DEPS,
     max_workers: int = MAX_CONCURRENT_REQUESTS,
+    min_remaining_reserve: int = RATE_LIMIT_RESERVE,
     request_semaphore: threading.Semaphore | None = None,
 ) -> tuple[list[PRSequenceInput], dict[int, str], bool, str]:
     """Fetch PR inputs and external dependency states for ``owner/repo``.
@@ -437,19 +447,49 @@ def fetch_repo_pr_sequence_inputs(
         head_sha = str(((pr_detail.get("head") or {}).get("sha")) or "")
         base_ref = str(((pr_detail.get("base") or {}).get("ref")) or "")
 
+        rev_kwargs = (
+            {"min_remaining_reserve": min_remaining_reserve}
+            if _supports_kwarg(github_adapter.get_pull_request_reviews_paginated, "min_remaining_reserve")
+            else {}
+        )
         reviews, reviews_incomplete = _call_with_semaphore(
-            sem, github_adapter.get_pull_request_reviews_paginated, owner, repo, pr_number
+            sem,
+            github_adapter.get_pull_request_reviews_paginated,
+            owner,
+            repo,
+            pr_number,
+            **rev_kwargs,
+        )
+        cr_kwargs = (
+            {"min_remaining_reserve": min_remaining_reserve}
+            if _supports_kwarg(github_adapter.get_pull_request_check_runs_paginated, "min_remaining_reserve")
+            else {}
         )
         check_runs, cr_incomplete = (
             _call_with_semaphore(
-                sem, github_adapter.get_pull_request_check_runs_paginated, owner, repo, head_sha
+                sem,
+                github_adapter.get_pull_request_check_runs_paginated,
+                owner,
+                repo,
+                head_sha,
+                **cr_kwargs,
             )
             if head_sha
             else ([], True)
         )
+        st_kwargs = (
+            {"min_remaining_reserve": min_remaining_reserve}
+            if _supports_kwarg(github_adapter.get_commit_status_paginated, "min_remaining_reserve")
+            else {}
+        )
         status_state, status_total, status_incomplete = (
             _call_with_semaphore(
-                sem, github_adapter.get_commit_status_paginated, owner, repo, head_sha
+                sem,
+                github_adapter.get_commit_status_paginated,
+                owner,
+                repo,
+                head_sha,
+                **st_kwargs,
             )
             if head_sha
             else (None, 0, True)
@@ -746,6 +786,7 @@ class PRSequenceService:
             max_prs=self._max_prs,
             max_files=self._max_files,
             max_external_deps=self._max_external_deps,
+            min_remaining_reserve=self._rate_limit_reserve,
             request_semaphore=self._semaphore,
         )
         planned = plan_pr_sequence(

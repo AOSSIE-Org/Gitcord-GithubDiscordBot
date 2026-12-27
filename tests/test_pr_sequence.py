@@ -1157,3 +1157,54 @@ async def test_pr_sequence_cmd_rejects_path_traversal_in_deny_mode(tmp_path) -> 
     assert fake_gh.method_calls == []
     assert inter.response.defer.await_count == 0
     assert "not allowed" in inter.response.send_message.await_args.args[0]
+
+
+def test_rest_paginated_stops_when_remaining_equals_reserve() -> None:
+    import httpx
+    from ghdcbot.adapters.github.rest import GitHubReadError
+
+    calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        return httpx.Response(
+            200,
+            json=[{"user": {"login": "u"}, "state": "COMMENTED"}] * 100,
+            headers={
+                "Link": '<https://api.github.com/repos/test-org/repo/pulls/1/reviews?page=2>; rel="next"',
+                "X-RateLimit-Remaining": "200",
+            },
+        )
+
+    adapter = _make_rest_adapter_with_fake_client(handler)
+    with pytest.raises(GitHubReadError) as exc_info:
+        adapter.get_pull_request_reviews_paginated("test-org", "repo", 1, min_remaining_reserve=200)
+    assert exc_info.value.rate_limited is True
+    assert calls[0] == 1
+
+
+def test_service_passes_custom_reserve_to_paginated_reads() -> None:
+    from ghdcbot.engine.pr_sequence import PRSequenceCache, PRSequenceService
+
+    seen_reserves: list[int | None] = []
+
+    class _ReserveCapturingAdapter(_FakePhase3Adapter):
+        def get_pull_request_reviews_paginated(self, owner, repo, pr_number, *, min_remaining_reserve=200):
+            seen_reserves.append(min_remaining_reserve)
+            return super().get_pull_request_reviews_paginated(owner, repo, pr_number)
+
+        def get_pull_request_check_runs_paginated(self, owner, repo, head_sha, *, min_remaining_reserve=200):
+            seen_reserves.append(min_remaining_reserve)
+            return super().get_pull_request_check_runs_paginated(owner, repo, head_sha)
+
+        def get_commit_status_paginated(self, owner, repo, head_sha, *, min_remaining_reserve=200):
+            seen_reserves.append(min_remaining_reserve)
+            return super().get_commit_status_paginated(owner, repo, head_sha)
+
+    service = PRSequenceService(
+        cache=PRSequenceCache(monotonic_clock=lambda: 100.0),
+        rate_limit_reserve=500,
+    )
+    adapter = _ReserveCapturingAdapter(open_pr_count=1, remaining_quota=1000)
+    service.get_sequence(adapter, "org", "repo")
+    assert seen_reserves == [500, 500, 500]
