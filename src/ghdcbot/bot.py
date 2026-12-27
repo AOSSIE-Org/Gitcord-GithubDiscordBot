@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -1791,9 +1793,6 @@ def run_bot(config_path: str) -> None:
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-
-        import re
-        from contextlib import nullcontext
 
         if resolved_repo in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", resolved_repo):
             await interaction.followup.send(

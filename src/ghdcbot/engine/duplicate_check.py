@@ -390,8 +390,9 @@ def format_duplicate_results(
         pct = int(round(threshold * 100))
         lines.append("")
         if scan_truncated:
+            ordering = "most recently updated" if is_pull_request(target) else "newest"
             lines.append(
-                f"No likely duplicates found in the {scan_limit} most recently updated open "
+                f"No likely duplicates found in the {scan_limit} {ordering} open "
                 f"items (similarity threshold: {pct}%); older items were not scanned."
             )
         else:
@@ -419,9 +420,10 @@ def format_duplicate_results(
         )
 
     if scan_truncated:
+        ordering = "most recently updated" if is_pull_request(target) else "newest"
         lines.append("")
         lines.append(
-            f"⚠️ Scanned the {scan_limit} most recently updated open items; "
+            f"⚠️ Scanned the {scan_limit} {ordering} open items; "
             "older items were not checked."
         )
 
