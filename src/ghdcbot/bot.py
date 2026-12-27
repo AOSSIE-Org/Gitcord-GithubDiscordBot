@@ -1440,11 +1440,16 @@ def run_bot(config_path: str) -> None:
 
         channel_id = interaction.channel_id
         channel_name = getattr(interaction.channel, "name", None)
+        parent_channel_id = getattr(interaction.channel, "parent_id", None)
+        parent_channel = getattr(interaction.channel, "parent", None)
+        parent_channel_name = getattr(parent_channel, "name", None)
         resolved_repo, error_msg = resolve_repo_for_issue(
             config=config,
             channel_id=channel_id,
             channel_name=channel_name,
             repo=repo,
+            parent_channel_id=parent_channel_id,
+            parent_channel_name=parent_channel_name,
         )
         if error_msg or not resolved_repo:
             await interaction.followup.send(

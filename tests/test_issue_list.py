@@ -938,3 +938,148 @@ def test_issue_cmd_passes_label_and_unassigned_filters() -> None:
     assert sent_text == (
         "No open issues found in **Devr.AI** with label **good first issue,bug** and no assignee."
     )
+
+
+def test_resolve_repo_for_issue_falls_back_to_parent_channel_in_thread(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import discord
+
+    from ghdcbot.bot import run_bot
+    from ghdcbot.engine.issue_list import resolve_repo_for_issue
+
+    cfg = SimpleNamespace(
+        github=SimpleNamespace(repos=SimpleNamespace(mode="allow", names=["repo-a", "repo-b"])),
+        discord=SimpleNamespace(pr_open_channels={"repo-a": "111222333"}),
+    )
+
+    resolved, err = resolve_repo_for_issue(
+        cfg,
+        channel_id="999888777",
+        channel_name="bug-discussion",
+        parent_channel_id="111222333",
+        parent_channel_name="general",
+    )
+    assert err is None
+    assert resolved == "repo-a"
+
+    resolved_by_name, err_by_name = resolve_repo_for_issue(
+        cfg,
+        channel_id="999888777",
+        channel_name="bug-discussion",
+        parent_channel_id="444555666",
+        parent_channel_name="repo-b",
+    )
+    assert err_by_name is None
+    assert resolved_by_name == "repo-b"
+
+    # End-to-end check through /issue slash command callback inside a Discord thread
+    captured_tree = None
+    mock_client = MagicMock()
+    mock_client.event = MagicMock(return_value=lambda f: f)
+    mock_client.run = MagicMock()
+    mock_tree = MagicMock()
+
+    def _capture_tree(client):
+        nonlocal captured_tree
+        captured_tree = mock_tree
+        return mock_tree
+
+    commands_by_name = {}
+
+    def _fake_command(**kwargs):
+        def _decorator(fn):
+            cmd = MagicMock()
+            cmd.callback = fn
+            cmd.autocomplete = lambda param: (lambda afn: afn)
+            commands_by_name[kwargs.get("name")] = cmd
+            return cmd
+        return _decorator
+
+    mock_tree.command = _fake_command
+
+    mock_gh = MagicMock()
+    mock_gh.list_repo_open_issues.return_value = []
+
+    bot_cfg = SimpleNamespace(
+        runtime=SimpleNamespace(
+            github_adapter="github_rest",
+            discord_adapter="discord_api",
+            storage_adapter="sqlite",
+            data_dir=".",
+            log_level="INFO",
+            mode="active",
+        ),
+        github=SimpleNamespace(
+            org="test-org",
+            token="tok",
+            api_base="https://api.github.com",
+            repos=SimpleNamespace(mode="allow", names=["repo-a", "repo-b"]),
+        ),
+        discord=SimpleNamespace(
+            token="dtok",
+            guild_id="123456",
+            pr_open_channels={"repo-a": "111222333"},
+        ),
+        identity=None,
+    )
+
+    monkeypatch.setattr("ghdcbot.bot.load_config", lambda _: bot_cfg)
+    monkeypatch.setattr("ghdcbot.bot.configure_logging", lambda _: None)
+    monkeypatch.setattr("ghdcbot.bot.resolve_github_token", lambda **_: "tok")
+    monkeypatch.setattr(
+        "ghdcbot.bot.build_adapter",
+        lambda name, **_: mock_gh if name == "github_rest" else MagicMock(),
+    )
+    monkeypatch.setattr("ghdcbot.bot.discord.Client", lambda **_: mock_client)
+    monkeypatch.setattr("ghdcbot.bot.app_commands.CommandTree", _capture_tree)
+
+    run_bot("dummy.yaml")
+    issue_cmd = commands_by_name["issue"]
+
+    mock_interaction = MagicMock(spec=discord.Interaction)
+    mock_interaction.user = MagicMock(id=999)
+    mock_interaction.channel_id = 999888777
+    mock_interaction.channel = SimpleNamespace(
+        id=999888777,
+        name="bug-discussion",
+        parent_id=111222333,
+        parent=SimpleNamespace(name="general"),
+    )
+
+    async def _defer(**kwargs):
+        return None
+
+    async def _send(*args, **kwargs):
+        return None
+
+    mock_interaction.response.defer = MagicMock(side_effect=_defer)
+    mock_interaction.followup.send = MagicMock(side_effect=_send)
+
+    asyncio.run(issue_cmd.callback(mock_interaction, limit=5))
+    mock_gh.list_repo_open_issues.assert_called_once_with("test-org", "repo-a", 5)
+
+    # Also verify uncached parent (parent is None, parent_id still populated)
+    mock_gh.list_repo_open_issues.reset_mock()
+    mock_interaction.channel = SimpleNamespace(
+        id=999888777,
+        name="bug-discussion",
+        parent_id=111222333,
+        parent=None,
+    )
+    asyncio.run(issue_cmd.callback(mock_interaction, limit=5))
+    mock_gh.list_repo_open_issues.assert_called_once_with("test-org", "repo-a", 5)
+
+    # Thread name takes precedence over parent channel ID when both match different repos
+    resolved_conflict, err_conflict = resolve_repo_for_issue(
+        cfg,
+        channel_id="999888777",
+        channel_name="repo-b",
+        parent_channel_id="111222333",
+        parent_channel_name="general",
+    )
+    assert err_conflict is None
+    assert resolved_conflict == "repo-b"
+
