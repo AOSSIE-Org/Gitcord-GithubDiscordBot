@@ -1578,6 +1578,88 @@ def test_cli_verify_link_messages_for_failure_modes(
     assert expected_snippet in capsys.readouterr().out
 
 
+def test_cli_verify_link_handles_replaced_pending_claim_gracefully(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from unittest.mock import MagicMock, patch
+
+    from ghdcbot import cli as cli_mod
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("runtime: {}\n", encoding="utf-8")
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+
+    class _ReplacingGitHubIdentity:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            assert github_user == "octocat"
+            assert code == initial_claim.verification_code
+            svc.create_claim("1", "octocat")
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_ReplacingGitHubIdentity())
+    initial_claim = svc.create_claim("1", "octocat")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ghdcbot", "--config", str(cfg_path), "verify-link", "--discord-user-id", "1", "@octocat"],
+    )
+    fake_cfg = SimpleNamespace(runtime=SimpleNamespace(log_level="INFO"))
+    runtime = (svc, MagicMock(), MagicMock())
+    with (
+        patch.object(cli_mod, "load_config", return_value=fake_cfg),
+        patch.object(cli_mod, "configure_logging"),
+        patch.object(cli_mod, "_build_identity_service", return_value=runtime),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli_mod.main()
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Verification failed:" in out
+    assert "replaced" in out
+    assert "Unhandled error" not in caplog.text
+
+
+def test_cli_verify_link_preserves_unhandled_behavior_for_unrelated_value_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from unittest.mock import MagicMock, patch
+
+    from ghdcbot import cli as cli_mod
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("runtime: {}\n", encoding="utf-8")
+    service = MagicMock(verify_claim=MagicMock(side_effect=ValueError("unrelated failure")))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ghdcbot", "--config", str(cfg_path), "verify-link", "--discord-user-id", "1", "@octocat"],
+    )
+    fake_cfg = SimpleNamespace(runtime=SimpleNamespace(log_level="INFO"))
+    runtime = (service, MagicMock(), MagicMock())
+    with (
+        patch.object(cli_mod, "load_config", return_value=fake_cfg),
+        patch.object(cli_mod, "configure_logging"),
+        patch.object(cli_mod, "_build_identity_service", return_value=runtime),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli_mod.main()
+
+    assert exc_info.value.code == 1
+    assert "Verification failed:" not in capsys.readouterr().out
+    assert "Unhandled error" in caplog.text
+
+
 def test_verify_claim_rejects_replaced_pending_claim_during_github_lookup(tmp_path: Path) -> None:
     storage = SqliteStorage(data_dir=str(tmp_path))
     storage.init_schema()
@@ -1797,7 +1879,7 @@ def test_verify_claim_concurrent_duplicate_verification_both_succeed(tmp_path: P
 
     assert not t1.is_alive()
     assert not t2.is_alive()
-    assert errors == []
+    assert not errors
     assert results == [(True, "bio"), (True, "bio")]
 
     row = storage.get_identity_link("d1", "octocat")
@@ -1832,7 +1914,7 @@ def test_verify_claim_expires_while_waiting_for_write_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sqlite3
-    from contextlib import contextmanager
+    from contextlib import contextmanager, suppress
 
     storage = SqliteStorage(data_dir=str(tmp_path))
     storage.init_schema()
@@ -1921,10 +2003,8 @@ def test_verify_claim_expires_while_waiting_for_write_lock(
     finally:
         holder_acquired.set()
         if not holder_released:
-            try:
+            with suppress(sqlite3.Error):
                 holder.rollback()
-            except sqlite3.Error:
-                pass
         holder.close()
         if worker.is_alive():
             worker.join(timeout=5.0)

@@ -20,6 +20,10 @@ class IdentityClaimExpiredError(ValueError):
     """Raised when a pending identity claim expires before verification commits."""
 
 
+class IdentityClaimChangedError(ValueError):
+    """Raised when a pending identity claim changes or is replaced during verification."""
+
+
 class SqliteStorage:
     def __init__(self, data_dir: str, *, read_only: bool = False) -> None:
         self._db_path = Path(data_dir) / "state.db"
@@ -746,7 +750,7 @@ class SqliteStorage:
                         raise IdentityClaimExpiredError(
                             "Identity verification code expired during verification; please try again."
                         )
-                    raise ValueError(
+                    raise IdentityClaimChangedError(
                         "Pending identity claim changed or was replaced during verification; please try again."
                     )
             else:

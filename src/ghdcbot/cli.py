@@ -13,6 +13,7 @@ from ghdcbot.config.sync_safety import assert_sync_safe, collect_sync_safety_vio
 from ghdcbot.core.errors import AdapterError, ConfigError
 from ghdcbot.adapters.github.app_auth import resolve_github_token
 from ghdcbot.adapters.github.identity import GitHubIdentityReader
+from ghdcbot.adapters.storage.sqlite import IdentityClaimChangedError
 from ghdcbot.engine.identity_linking import IdentityLinkService
 from ghdcbot.engine.orchestrator import Orchestrator
 from ghdcbot.logging.setup import configure_logging
@@ -523,7 +524,11 @@ def main() -> None:
                     )
                 )
             else:
-                ok, location = service.verify_claim(args.discord_user_id, args.github_user)
+                try:
+                    ok, location = service.verify_claim(args.discord_user_id, args.github_user)
+                except IdentityClaimChangedError as exc:
+                    print(f"Verification failed: {exc}")
+                    raise SystemExit(1) from exc
                 if ok:
                     print(f"Verified: {args.github_user} ↔ {args.discord_user_id} (found in {location})")
                 elif location == "expired":
