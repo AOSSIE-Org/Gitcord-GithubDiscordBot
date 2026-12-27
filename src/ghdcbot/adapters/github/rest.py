@@ -261,7 +261,9 @@ class GitHubRestAdapter:
         for repo in self._list_repos():
             yield from self._list_repo_open_prs(repo)
 
-    def list_open_pull_requests_for_author(self, github_user: str) -> list[dict]:
+    def list_open_pull_requests_for_author(
+            self, github_user: str, *, repo: str | None = None
+    ) -> list[dict]:
         """List open PRs by one author via Search API (avoids scanning every repo).
 
         Results are limited to the configured org and filtered by the active repo
@@ -269,6 +271,7 @@ class GitHubRestAdapter:
         """
         return self._search_pull_requests_for_author(
             github_user,
+            repo=repo,
             query_extra="is:open",
             include_status=False,
             log_label="open PRs",
