@@ -415,7 +415,7 @@ def test_group_pending_requests_by_repo_deterministic_ordering() -> None:
     assert r1[1]["repo"] == "b" and r1[1]["count"] == 1
 
 
-def _mentor_embed_issue_field(title: str) -> str:
+def _mentor_embed_fields(title: str, labels: list[dict] | None = None) -> dict[str, str]:
     now = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
     request = {
         "request_id": "req-1",
@@ -432,7 +432,7 @@ def _mentor_embed_issue_field(title: str) -> str:
         "title": title,
         "state": "open",
         "number": 42,
-        "labels": [],
+        "labels": labels or [],
         "assignees": [],
         "created_at": now.isoformat(),
         "html_url": request["issue_url"],
@@ -450,11 +450,11 @@ def _mentor_embed_issue_field(title: str) -> str:
         period_days=30,
         now=now,
     )
-    return next(f["value"] for f in embed["fields"] if f["name"] == "Issue")
+    return {f["name"]: f["value"] for f in embed["fields"]}
 
 
 def test_build_mentor_request_embed_escapes_masked_link_in_title() -> None:
-    value = _mentor_embed_issue_field("[Re-verify](https://evil.example) @everyone")
+    value = _mentor_embed_fields("[Re-verify](https://evil.example) @everyone")["Issue"]
     assert r"\[Re-verify\]\(https:" in value
     assert "[Re-verify](" not in value
     assert "@everyone" not in value
@@ -462,5 +462,13 @@ def test_build_mentor_request_embed_escapes_masked_link_in_title() -> None:
 
 
 def test_build_mentor_request_embed_cuts_title_at_200_before_escaping() -> None:
-    value = _mentor_embed_issue_field("*" * 300)
+    value = _mentor_embed_fields("*" * 300)["Issue"]
     assert value == "#42: " + "\\*" * 200
+
+
+def test_build_mentor_request_embed_escapes_masked_link_in_label() -> None:
+    labels = [{"name": "[x](https://evil.example)"}, {"name": "good_first_issue"}]
+    value = _mentor_embed_fields("Plain title", labels)["Labels"]
+    assert "[x](" not in value
+    assert "https://evil.example" not in value
+    assert "good\\_first\\_issue" in value
