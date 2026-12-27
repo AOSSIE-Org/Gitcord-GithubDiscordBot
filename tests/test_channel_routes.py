@@ -317,6 +317,86 @@ def test_list_all_org_repo_names_raises_on_incomplete_page_and_preserves_flag(mo
         with pytest.raises(RuntimeError):
             adapter.list_all_org_repo_names()
         assert adapter._repo_listing_incomplete is False
+
+        def handler_empty_with_next(request: httpx.Request) -> httpx.Response:
+            if request.url.params.get("page") == "1":
+                return httpx.Response(
+                    200,
+                    json=[{"name": "Agora", "archived": False}],
+                    headers={
+                        "Link": '<https://api.github.com/orgs/test-org/repos?per_page=100&page=2>; rel="next"'
+                    },
+                )
+            return httpx.Response(
+                200,
+                json=[],
+                headers={
+                    "Link": '<https://api.github.com/orgs/test-org/repos?per_page=100&page=3>; rel="next"'
+                },
+            )
+
+        adapter._client.close()
+        adapter._client = httpx.Client(
+            base_url="https://api.github.com",
+            transport=httpx.MockTransport(handler_empty_with_next),
+        )
+        with pytest.raises(RuntimeError):
+            adapter.list_all_org_repo_names()
+        assert adapter._repo_listing_incomplete is False
+    finally:
+        adapter.close()
+
+
+def test_list_all_org_repo_names_concurrent_calls_do_not_mask_incomplete_flag(monkeypatch) -> None:
+    import concurrent.futures
+    import threading
+
+    import httpx
+
+    from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+    monkeypatch.setattr("ghdcbot.adapters.github.rest.time.sleep", lambda _s: None)
+    barrier = threading.Barrier(2)
+    call_counter = {"n": 0}
+    lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page")
+        if page == "1":
+            with lock:
+                call_counter["n"] += 1
+                idx = call_counter["n"]
+            barrier.wait(timeout=5)
+            if idx == 1:
+                return httpx.Response(
+                    200,
+                    json=[{"name": "Agora", "archived": False}],
+                    headers={
+                        "Link": '<https://api.github.com/orgs/test-org/repos?per_page=100&page=2>; rel="next"'
+                    },
+                )
+            return httpx.Response(200, json=[{"name": "Website", "archived": False}])
+        return httpx.Response(200, content=b"{bad-json")
+
+    adapter = GitHubRestAdapter(token="fake", org="test-org", api_base="https://api.github.com")
+    adapter._client = httpx.Client(
+        base_url="https://api.github.com",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(adapter.list_all_org_repo_names)
+            f2 = pool.submit(adapter.list_all_org_repo_names)
+            results = []
+            errors = []
+            for fut in (f1, f2):
+                try:
+                    results.append(fut.result())
+                except RuntimeError as exc:
+                    errors.append(exc)
+        assert len(results) == 1 and results[0] == ["Website"]
+        assert len(errors) == 1 and "status 200" in str(errors[0])
+        assert adapter._repo_listing_incomplete is False
     finally:
         adapter.close()
 
