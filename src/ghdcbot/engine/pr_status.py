@@ -281,12 +281,12 @@ class PRHealthStatus:
             return "blocked"
         if self.review_state == "changes_requested":
             return "blocked"
-        # Safe to merge: CI passing/unknown (when fetch completed), approved, mergeable, no CodeRabbit
+        # Safe to merge: CI passing/unknown (when fetch completed), approved, confirmed mergeable, no CodeRabbit
         if (
             self.review_state == "approved"
             and not self.ci_incomplete
             and self.ci_status in ("passing", "unknown")
-            and self.mergeable is not False
+            and self.mergeable is True
             and not self.has_coderabbit_comments
         ):
             return "safe_to_merge"

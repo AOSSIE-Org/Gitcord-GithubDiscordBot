@@ -97,6 +97,31 @@ def test_build_pr_status_embeds_single_embed() -> None:
     assert single.description == embed.description
 
 
+def test_unknown_mergeable_not_safe_to_merge_in_embeds() -> None:
+    from ghdcbot.pr_status_dashboard import build_single_pr_embed
+
+    pr = _make_health(
+        ci_status="passing",
+        mergeable=None,
+        review_state="approved",
+        has_coderabbit_comments=False,
+    )
+
+    dashboard = build_pr_status_embed([pr], "org", skip=0, total=1)
+    assert dashboard.color is not None
+    assert dashboard.color.value == 0xFEE75C
+    assert "safe" not in (dashboard.description or "").lower()
+    assert "attention" in (dashboard.description or "").lower()
+
+    detail = build_single_pr_embed(pr, "org")
+    assert detail.color is not None
+    assert detail.color.value == 0xFEE75C
+    fields = {f.name: f.value for f in detail.fields}
+    assert "Safe to Merge" not in fields["📊 Health"]
+    assert "Needs Attention" in fields["📊 Health"]
+    assert fields["Mergeable"] == "❓ Unknown"
+
+
 def test_build_pr_status_embeds_respects_combined_6000_char_limit() -> None:
     """25 verbose PRs must produce a payload whose combined chars stay <= 6000."""
     statuses = _verbose_statuses(25)

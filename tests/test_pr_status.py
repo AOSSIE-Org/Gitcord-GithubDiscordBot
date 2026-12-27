@@ -112,6 +112,16 @@ class TestHealthIndicator:
         h = _make_health(mergeable=False)
         assert h.health_indicator == "blocked"
 
+    def test_needs_attention_mergeable_unknown(self) -> None:
+        """mergeable=None → needs attention."""
+        h = _make_health(
+            ci_status="passing",
+            mergeable=None,
+            review_state="approved",
+            has_coderabbit_comments=False,
+        )
+        assert h.health_indicator == "needs_attention"
+
     def test_blocked_changes_requested(self) -> None:
         """Changes requested → blocked."""
         h = _make_health(
@@ -429,6 +439,20 @@ class TestFetchPRHealth:
         assert health is not None
         assert health.mergeable is False
         assert health.health_indicator == "blocked"
+
+    def test_mergeable_unknown_needs_attention(self) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data(mergeable=None)
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.mergeable is None
+        assert health.health_indicator == "needs_attention"
 
     def test_draft_pr(self) -> None:
         adapter = MagicMock()
@@ -1196,6 +1220,23 @@ class TestFormatSinglePRStatus:
         assert "Merge Conflicts" in result
         assert "Changes Requested" in result
         assert "Blocked" in result
+
+    def test_unknown_mergeable_format(self) -> None:
+        h = _make_health(
+            ci_status="passing",
+            mergeable=None,
+            review_state="approved",
+            has_coderabbit_comments=False,
+        )
+        result = format_single_pr_status(h, "org")
+
+        assert "**Mergeable:** Unknown" in result
+        assert "Needs Attention" in result
+        assert "Safe to Merge" not in result
+
+        all_text = "\n".join(format_all_pr_status([h], "org", skip=0, total=1))
+        assert "safe to merge" not in all_text.lower()
+        assert "1 need attention" in all_text
 
     def test_draft_format(self) -> None:
         h = _make_health(is_draft=True)
