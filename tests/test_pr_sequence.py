@@ -1239,46 +1239,55 @@ def test_rest_strict_preserves_in_flight_reservations_and_ignores_stale_higher_h
     from ghdcbot.adapters.github.rest import GitHubReadError
 
     both_in_flight = threading.Barrier(3, timeout=2.0)
-    release_workers = threading.Event()
-    req_num = [0]
-    req_lock = threading.Lock()
+    release_first = threading.Event()
+    release_second = threading.Event()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        with req_lock:
-            req_num[0] += 1
-            n = req_num[0]
-        if n == 1:
+        path = request.url.path
+        if path == "/seed":
             return httpx.Response(
                 200,
                 json={"ok": 1},
                 headers={"X-RateLimit-Remaining": "202", "X-RateLimit-Reset": "999999"},
             )
         both_in_flight.wait()
-        assert release_workers.wait(timeout=2.0)
+        if path == "/r1":
+            # Worker 1 returns 201 and finishes FIRST
+            assert release_first.wait(timeout=2.0)
+            return httpx.Response(
+                200,
+                json={"ok": 1},
+                headers={"X-RateLimit-Remaining": "201", "X-RateLimit-Reset": "999999"},
+            )
+        # Worker 2 returns stale higher 202 and finishes SECOND
+        assert release_second.wait(timeout=2.0)
         return httpx.Response(
             200,
-            json={"ok": n},
-            headers={
-                "X-RateLimit-Remaining": "202" if n == 2 else "201",
-                "X-RateLimit-Reset": "999999",
-            },
+            json={"ok": 2},
+            headers={"X-RateLimit-Remaining": "202", "X-RateLimit-Reset": "999999"},
         )
 
     adapter = _make_rest_adapter_with_fake_client(handler)
     adapter._request_strict_json("/seed", min_remaining_reserve=200)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(adapter._request_strict_json, "/r1", None, min_remaining_reserve=200)
-        f2 = pool.submit(adapter._request_strict_json, "/r2", None, min_remaining_reserve=200)
+        f_first = pool.submit(adapter._request_strict_json, "/r1", None, min_remaining_reserve=200)
+        f_second = pool.submit(adapter._request_strict_json, "/r2", None, min_remaining_reserve=200)
         # Wait until both workers are confirmed in flight at the same time.
         both_in_flight.wait()
         # With 202 - 2 == 200 <= 200, a 3rd concurrent request must be rejected immediately.
         with pytest.raises(GitHubReadError) as exc_info:
             adapter._request_strict_json("/r3", min_remaining_reserve=200)
         assert exc_info.value.rate_limited is True
-        release_workers.set()
-        f1.result()
-        f2.result()
+
+        # Release 201 first, verify stored quota is 201, then release stale 202 and verify 201 is kept.
+        release_first.set()
+        f_first.result()
+        assert adapter._strict_last_rate_limit_remaining == 201
+        assert adapter._strict_in_flight == 1
+
+        release_second.set()
+        f_second.result()
 
     assert adapter._strict_in_flight == 0
     assert adapter._strict_last_rate_limit_remaining == 201
