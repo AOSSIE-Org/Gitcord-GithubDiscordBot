@@ -40,6 +40,12 @@ from ghdcbot.engine.channel_routes import (
     resolve_org_repo_name,
     routing_base_for,
 )
+from ghdcbot.engine.duplicate_check import (
+    clamp_duplicate_limit,
+    find_duplicates,
+    format_duplicate_results,
+    is_pull_request,
+)
 from ghdcbot.engine.identity_linking import IdentityLinkService, LinkClaim
 from ghdcbot.engine.issue_assignment import (
     resolve_discord_to_github,
@@ -1745,6 +1751,141 @@ def run_bot(config_path: str) -> None:
             len(choices),
         )
         return choices
+
+    @tree.command(
+        name="duplicate",
+        description="Find potential duplicate open PRs or issues in a repository (read-only)",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        number="PR or issue number to check for duplicates",
+        repo="Repository name (optional; auto-detected from channel or config if omitted)",
+        limit="Maximum number of matches to show (optional, default 5, max 20)",
+    )
+    @app_commands.checks.cooldown(1, 15.0)
+    async def duplicate_cmd(
+        interaction: discord.Interaction,
+        number: app_commands.Range[int, 1, None],
+        repo: str | None = None,
+        limit: app_commands.Range[int, 1, 20] = 5,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        channel_id = interaction.channel_id
+        channel_name = getattr(interaction.channel, "name", None)
+        parent_channel_id = getattr(interaction.channel, "parent_id", None)
+        parent_channel = getattr(interaction.channel, "parent", None)
+        parent_channel_name = getattr(parent_channel, "name", None)
+        resolved_repo, error_msg = resolve_repo_for_issue(
+            config=config,
+            channel_id=channel_id,
+            channel_name=channel_name,
+            repo=repo,
+            parent_channel_id=parent_channel_id,
+            parent_channel_name=parent_channel_name,
+        )
+        if error_msg or not resolved_repo:
+            await interaction.followup.send(
+                error_msg or "❌ Unable to determine repository.",
+                ephemeral=True,
+            )
+            return
+
+        effective_limit = clamp_duplicate_limit(limit)
+        get_item = getattr(github_adapter, "get_issue", None)
+        if not callable(get_item):
+            await interaction.followup.send(
+                "❌ This GitHub adapter cannot fetch repository issues or pull requests.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            target = await asyncio.to_thread(
+                get_item, config.github.org, resolved_repo, int(number)
+            )
+        except Exception:
+            logger.exception(
+                "Failed to fetch target item for /duplicate",
+                extra={
+                    "repo": resolved_repo,
+                    "number": number,
+                    "user_id": str(interaction.user.id),
+                },
+            )
+            await interaction.followup.send(
+                "❌ Error fetching that issue or PR. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        if not isinstance(target, dict):
+            await interaction.followup.send(
+                f"❌ Issue or PR **#{number}** could not be fetched from **{resolved_repo}**.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        target_is_pr = is_pull_request(target)
+        list_method_name = (
+            "list_repo_open_pull_requests" if target_is_pr else "list_repo_open_issues"
+        )
+        list_candidates = getattr(github_adapter, list_method_name, None)
+        if not callable(list_candidates):
+            await interaction.followup.send(
+                f"❌ This GitHub adapter cannot list open {'PRs' if target_is_pr else 'issues'}.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            candidates = await asyncio.to_thread(
+                list_candidates, config.github.org, resolved_repo, 100
+            )
+        except Exception:
+            logger.exception(
+                "Failed to list candidates for /duplicate",
+                extra={
+                    "repo": resolved_repo,
+                    "number": number,
+                    "user_id": str(interaction.user.id),
+                },
+            )
+            await interaction.followup.send(
+                "❌ Error fetching repository candidates. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        if candidates is None:
+            await interaction.followup.send(
+                "❌ Error fetching repository candidates. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        matches = find_duplicates(target, candidates, limit=effective_limit)
+        messages = format_duplicate_results(
+            repo=resolved_repo,
+            org=config.github.org,
+            target=target,
+            matches=matches,
+        )
+        for message in messages:
+            await interaction.followup.send(
+                message,
+                ephemeral=True,
+                suppress_embeds=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+    @duplicate_cmd.autocomplete("repo")
+    async def duplicate_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return get_issue_repo_choices(config, current)
 
     @tree.command(
         name="who-is",

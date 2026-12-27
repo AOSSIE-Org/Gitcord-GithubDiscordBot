@@ -1390,6 +1390,49 @@ class GitHubRestAdapter:
 
         return issues
 
+    def list_repo_open_pull_requests(
+        self,
+        owner: str,
+        repo: str,
+        limit: int = 100,
+        per_page: int = 100,
+    ) -> list[dict] | None:
+        """Fetch open pull requests for a repository, most recently updated first.
+
+        :param owner: Repository owner/org.
+        :param repo: Repository name.
+        :param limit: Maximum number of open PRs to collect across pages.
+        :param per_page: Page size for each GitHub API request (clamped to 1..100).
+        :return: List of PR dicts, or None on fetch error.
+        """
+        if limit <= 0:
+            return []
+
+        prs: list[dict] = []
+        page_size = max(1, min(per_page, 100))
+        params = {"state": "open", "sort": "updated", "direction": "desc", "per_page": page_size}
+        try:
+            pages = self._paginate(
+                f"/repos/{owner}/{repo}/pulls",
+                params=params,
+                raise_on_error=True,
+            )
+            if pages is None:
+                return None
+            for page in pages:
+                if page is None:
+                    return None
+                for item in page:
+                    if not isinstance(item, dict):
+                        continue
+                    prs.append(item)
+                    if len(prs) >= limit:
+                        return prs
+        except GitHubPaginationError:
+            return None
+
+        return prs
+
     def get_pull_request(self, owner: str, repo: str, pr_number: int) -> dict | None:
         """Fetch a single pull request by number.
 
