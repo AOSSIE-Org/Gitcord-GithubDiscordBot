@@ -376,3 +376,47 @@ def test_format_open_prs_messages_empty_list_unchanged() -> None:
     assert len(chunks) == 1
     assert chunks[0] == expected_report
     assert "No open PRs found in configured repos." in chunks[0]
+
+
+def test_open_prs_repo_filter_and_formatting() -> None:
+    open_prs = [
+        {
+            "repo": "RepoA",
+            "number": 10,
+            "author": "alice",
+            "title": "First PR",
+            "created_at": "2026-01-02T10:00:00Z",
+        },
+        {
+            "repo": "RepoB",
+            "number": 20,
+            "author": "alice",
+            "title": "Second PR",
+            "created_at": "2026-01-03T10:00:00Z",
+        },
+    ]
+
+    filtered = list_open_prs_for_author(open_prs, "alice", repo="repoa")
+    assert [pr["number"] for pr in filtered] == [10]
+
+    chunks = format_open_prs_messages(
+        contributor_mention="<@123>",
+        github_user="alice",
+        prs=filtered,
+        org="AOSSIE-Org",
+        repo="RepoA",
+    )
+    assert len(chunks) == 1
+    assert "Open PRs for <@123> (GitHub: alice) in `RepoA`" in chunks[0]
+    assert "**RepoA**#10" in chunks[0]
+    assert "**RepoB**#20" not in chunks[0]
+
+    empty_chunks = format_open_prs_messages(
+        contributor_mention="<@123>",
+        github_user="alice",
+        prs=[],
+        org="AOSSIE-Org",
+        repo="RepoC",
+    )
+    assert len(empty_chunks) == 1
+    assert "No open PRs found in `RepoC`." in empty_chunks[0]
