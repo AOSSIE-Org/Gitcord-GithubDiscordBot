@@ -4,10 +4,41 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+MAX_PR_PREVIEW_URLS = 3
+PR_PREVIEW_COOLDOWN_SECONDS = 30.0
+PR_PREVIEW_COOLDOWN_MAX_ENTRIES = 1024
+
+
+class PRPreviewRateLimiter:
+    """Bounded per-(channel_id, user_id) cooldown tracker for passive PR previews."""
+
+    def __init__(
+        self,
+        cooldown_seconds: float = PR_PREVIEW_COOLDOWN_SECONDS,
+        max_entries: int = PR_PREVIEW_COOLDOWN_MAX_ENTRIES,
+    ) -> None:
+        self._cooldown_seconds = cooldown_seconds
+        self._max_entries = max_entries
+        self._last_seen: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+    def allow(self, channel_id: str, user_id: str, *, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        key = (channel_id, user_id)
+        prev = self._last_seen.get(key)
+        if prev is not None and (ts - prev) < self._cooldown_seconds:
+            return False
+        self._last_seen[key] = ts
+        self._last_seen.move_to_end(key)
+        while len(self._last_seen) > self._max_entries:
+            self._last_seen.popitem(last=False)
+        return True
 
 
 # A GitHub PR link inside free text. The match is only accepted when "github.com" (or
@@ -39,6 +70,32 @@ def _starts_at_token_boundary(text: str, start: int) -> bool:
     return prev.isspace() or prev in _URL_PREFIX_CHARS
 
 
+def parse_pr_urls(url: str, *, limit: int = MAX_PR_PREVIEW_URLS) -> list[tuple[str, str, int]]:
+    """Extract up to ``limit`` unique GitHub PR URLs from free text."""
+    if not isinstance(url, str) or limit <= 0:
+        return []
+    results: list[tuple[str, str, int]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for match in _PR_URL_PATTERN.finditer(url):
+        if not _starts_at_token_boundary(url, match.start()):
+            continue
+        owner, repo, pr_num_str = match.groups()
+        if owner in {".", ".."} or repo in {".", ".."}:
+            continue
+        pr_number = int(pr_num_str)
+        if pr_number <= 0:
+            continue
+        item = (owner, repo, pr_number)
+        dedupe_key = (owner.lower(), repo.lower(), pr_number)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        results.append(item)
+        if len(results) >= limit:
+            break
+    return results
+
+
 def parse_pr_url(url: str) -> tuple[str, str, int] | None:
     """Parse a GitHub PR URL into (owner, repo, pr_number).
 
@@ -54,19 +111,8 @@ def parse_pr_url(url: str) -> tuple[str, str, int] | None:
     hosts, URLs with a port or embedded credentials, and non-numeric PR ids are not
     matched.
     """
-    if not isinstance(url, str):
-        return None
-    for match in _PR_URL_PATTERN.finditer(url):
-        if not _starts_at_token_boundary(url, match.start()):
-            continue
-        owner, repo, pr_num_str = match.groups()
-        if owner in {".", ".."} or repo in {".", ".."}:
-            continue
-        pr_number = int(pr_num_str)
-        if pr_number <= 0:
-            continue
-        return (owner, repo, pr_number)
-    return None
+    matches = parse_pr_urls(url, limit=1)
+    return matches[0] if matches else None
 
 
 def format_relative_time(timestamp: datetime | None, now: datetime) -> str:
