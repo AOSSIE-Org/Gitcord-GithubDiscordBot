@@ -376,3 +376,183 @@ def test_format_open_prs_messages_empty_list_unchanged() -> None:
     assert len(chunks) == 1
     assert chunks[0] == expected_report
     assert "No open PRs found in configured repos." in chunks[0]
+
+
+def test_list_open_prs_for_author_filters_by_repo_case_insensitively() -> None:
+    prs = [
+        _pr(repo="Gitcord", number=1, author="alice", title="One", created_at="2026-07-01T10:00:00Z"),
+        _pr(repo="other", number=2, author="alice", title="Two", created_at="2026-07-02T10:00:00Z"),
+        _pr(repo="Gitcord", number=3, author="bob", title="Three", created_at="2026-07-03T10:00:00Z"),
+    ]
+
+    matched = list_open_prs_for_author(prs, "alice", repo="gitcord")
+
+    assert [pr["number"] for pr in matched] == [1]
+
+
+def test_list_open_prs_for_author_without_repo_keeps_all_repos() -> None:
+    prs = [
+        _pr(repo="a", number=1, author="alice", title="One", created_at="2026-07-01T10:00:00Z"),
+        _pr(repo="b", number=2, author="alice", title="Two", created_at="2026-07-02T10:00:00Z"),
+    ]
+
+    assert [pr["number"] for pr in list_open_prs_for_author(prs, "alice", repo=None)] == [2, 1]
+    assert [pr["number"] for pr in list_open_prs_for_author(prs, "alice", repo="  ")] == [2, 1]
+
+
+def test_format_open_prs_report_with_repo_shows_repo_in_header() -> None:
+    prs = [
+        _pr(repo="gitcord", number=7, author="alice", title="Fix", created_at="2026-07-01T10:00:00Z"),
+    ]
+
+    message = format_open_prs_report(
+        contributor_mention="@alice",
+        github_user="alice",
+        prs=prs,
+        org="AOSSIE-Org",
+        repo="gitcord",
+    )
+
+    assert message.splitlines()[0] == "Open PRs for @alice (GitHub: alice) in `gitcord`"
+    assert "**gitcord**#7" in message
+
+
+def test_format_open_prs_report_empty_state_mentions_repo() -> None:
+    message = format_open_prs_report(
+        contributor_mention="@alice",
+        github_user="alice",
+        prs=[],
+        org="AOSSIE-Org",
+        repo="gitcord",
+    )
+
+    assert message.endswith("No open PRs found in `gitcord`.")
+
+
+def test_format_open_prs_report_empty_state_without_repo_is_unchanged() -> None:
+    message = format_open_prs_report(
+        contributor_mention="@alice",
+        github_user="alice",
+        prs=[],
+        org="AOSSIE-Org",
+    )
+
+    assert message.endswith("No open PRs found in configured repos.")
+    assert " in `" not in message.splitlines()[0]
+
+
+def test_format_open_prs_messages_passes_repo_through() -> None:
+    messages = format_open_prs_messages(
+        contributor_mention="@alice",
+        github_user="alice",
+        prs=[],
+        org="AOSSIE-Org",
+        repo="gitcord",
+    )
+
+    assert "No open PRs found in `gitcord`." in messages[0]
+
+
+def test_open_prs_command_repo_option_filters_and_validates() -> None:
+    import asyncio
+    from typing import Any
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import discord
+
+    from ghdcbot.bot import run_bot
+    from ghdcbot.config.models import (
+        BotConfig,
+        DiscordConfig,
+        GitHubConfig,
+        RepoFilterConfig,
+        RuntimeConfig,
+    )
+
+    cfg = BotConfig(
+        runtime=RuntimeConfig(
+            data_dir="./data",
+            github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+            discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+            storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+        ),
+        github=GitHubConfig(
+            org="AOSSIE-Org",
+            repos=RepoFilterConfig(mode="allow", names=["Repository-01", "Repository-02"]),
+        ),
+        discord=DiscordConfig(guild_id="123", token="fake"),
+    )
+
+    captured: list[Any] = []
+    orig_tree_init = discord.app_commands.CommandTree.__init__
+
+    def mock_tree_init(tree_self: Any, client: Any) -> None:
+        captured.append(tree_self)
+        orig_tree_init(tree_self, client)
+
+    mock_gh = MagicMock()
+    mock_gh.list_open_pull_requests_for_author.return_value = [
+        _pr(
+            repo="Repository-01",
+            number=11,
+            author="alice",
+            title="In repo one",
+            created_at="2026-07-01T10:00:00Z",
+        ),
+        _pr(
+            repo="Repository-02",
+            number=22,
+            author="alice",
+            title="In repo two",
+            created_at="2026-07-02T10:00:00Z",
+        ),
+    ]
+
+    with (
+        patch("ghdcbot.bot.load_config", return_value=cfg),
+        patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+        patch("ghdcbot.bot.build_adapter", return_value=mock_gh),
+        patch("ghdcbot.bot.GitHubIdentityReader"),
+        patch("ghdcbot.bot.IdentityLinkService"),
+        patch("ghdcbot.bot.SocialProfileService"),
+        patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+        patch("discord.Client.run", side_effect=SystemExit(0)),
+    ):
+        try:
+            run_bot("dummy.yaml")
+        except SystemExit:
+            pass
+
+    tree = captured[0]
+    cmd = next(c for c in tree.get_commands(guild=discord.Object(id=123)) if c.name == "open-prs")
+
+    repo_param = next(p for p in cmd.parameters if p.name == "repo")
+    assert repo_param.required is False
+    assert repo_param.autocomplete is True
+
+    mock_interaction = MagicMock()
+    mock_interaction.response.defer = AsyncMock()
+    mock_interaction.followup.send = AsyncMock()
+    mock_contributor = MagicMock()
+    mock_contributor.id = 12345
+    mock_contributor.mention = "<@12345>"
+
+    # Repo filter keeps only that repository (case-insensitive) and names it in the header.
+    with patch("ghdcbot.bot.resolve_discord_to_github", return_value="alice"):
+        asyncio.run(cmd.callback(mock_interaction, mock_contributor, "repository-01"))
+
+    mock_interaction.followup.send.assert_called_once()
+    sent = mock_interaction.followup.send.call_args.args[0]
+    assert "in `repository-01`" in sent.splitlines()[0]
+    assert "#11" in sent
+    assert "#22" not in sent
+
+    # A repository outside the allow list is rejected before any GitHub call.
+    mock_gh.list_open_pull_requests_for_author.reset_mock()
+    mock_interaction.followup.send.reset_mock()
+    with patch("ghdcbot.bot.resolve_discord_to_github", return_value="alice"):
+        asyncio.run(cmd.callback(mock_interaction, mock_contributor, "Not-Allowed"))
+
+    mock_interaction.followup.send.assert_called_once()
+    assert "not allowed" in mock_interaction.followup.send.call_args.args[0]
+    mock_gh.list_open_pull_requests_for_author.assert_not_called()
