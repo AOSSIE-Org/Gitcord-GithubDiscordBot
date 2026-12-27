@@ -217,7 +217,7 @@ def test_build_issue_created_embed_escapes_markdown_and_rejects_unsafe_url() -> 
     assert embed["url"] == "https://github.com/AOSSIE-Org/Gitcord/issues/7"
     fields = {f["name"]: f["value"] for f in embed["fields"]}
     assert fields["Issue"] == (
-        "[#7: Fix \\[click me\\]\\(https://evil.example\\) next line]"
+        "[#7: Fix \\[click me\\]\\(https:\u200b//evil.example\\) next line]"
         "(https://github.com/AOSSIE-Org/Gitcord/issues/7)"
     )
     assert fields["Labels"] == "`bug'inject`"
