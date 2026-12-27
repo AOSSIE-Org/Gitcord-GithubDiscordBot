@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ghdcbot.engine.metrics import same_github_user
+from ghdcbot.engine.notifications import _sanitize_discord_title
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +200,7 @@ def build_mentor_request_embed(
     github_user = request["github_user"]
 
     # Issue context
-    issue_title = (issue.get("title") or "Untitled")[:200]
+    issue_title = _sanitize_discord_title(issue.get("title") or "Untitled", max_len=200)
     labels = issue.get("labels", [])
     label_names = [lb.get("name", "") for lb in labels if isinstance(lb, dict)]
     labels_str = ", ".join(label_names[:10]) if label_names else "None"
