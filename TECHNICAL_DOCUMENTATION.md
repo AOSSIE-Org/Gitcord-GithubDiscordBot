@@ -148,7 +148,7 @@ discord:
     issue_assignment: true           # When issue is assigned
     pr_review_requested: true        # When reviewer is requested
     pr_review_result: true           # When review is approved or changes requested
-    pr_review_comment: true          # When comment posted on review
+    pr_review_comment: false         # Ignored: comment-only reviews never send a DM
     pr_merged: true                  # When PR is merged
     pr_closed: true                  # When PR is closed without merge
     issue_reopened: true             # When issue is reopened
