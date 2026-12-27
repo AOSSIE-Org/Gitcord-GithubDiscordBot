@@ -26,8 +26,7 @@ def classify_review_staleness(
         - ("aging", "🟡") if 2-5 days (48h - 120h)
         - ("stale", "🔴") if >= 5 days (120h+)
     """
-    if now is None:
-        now = datetime.now(UTC)
+    now = _ensure_utc(now)
 
     dt = _parse_iso_datetime(created_at)
     if dt is None:
@@ -49,8 +48,7 @@ def format_review_wait_time(
     now: datetime | None = None,
 ) -> str:
     """Format human-readable wait time for pending review."""
-    if now is None:
-        now = datetime.now(UTC)
+    now = _ensure_utc(now)
 
     dt = _parse_iso_datetime(created_at)
     if dt is None:
@@ -85,8 +83,7 @@ def build_review_queue_embed(
     Enforces Discord's 6000-character embed limit and partitions items across budget-aware pages.
     Returns dict suitable for discord.Embed.from_dict().
     """
-    if now is None:
-        now = datetime.now(UTC)
+    now = _ensure_utc(now)
 
     if not reviews:
         if incomplete:
@@ -330,6 +327,15 @@ def _partition_into_pages(
         pages.append(current_page_fields)
 
     return pages
+
+
+def _ensure_utc(value: datetime | None) -> datetime:
+    """Return a UTC-aware datetime, treating naive values as UTC."""
+    if value is None:
+        return datetime.now(UTC)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _parse_iso_datetime(value: object) -> datetime | None:
