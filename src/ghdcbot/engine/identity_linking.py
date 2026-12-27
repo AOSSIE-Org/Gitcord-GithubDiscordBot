@@ -113,6 +113,25 @@ class IdentityLinkService:
             return False, "expired"
 
         match: VerificationMatch = self._github.search_verification_code(github_user, code)
+        if match.error is not None:
+            append_audit = getattr(self._storage, "append_audit_event", None)
+            if callable(append_audit):
+                append_audit({
+                    "actor_type": "discord_user",
+                    "actor_id": discord_user_id,
+                    "event_type": "identity_verification_failed",
+                    "context": {"github_user": github_user, "reason": match.error},
+                })
+            self._logger.warning(
+                "Identity verification lookup failed",
+                extra={
+                    "discord_user_id": discord_user_id,
+                    "github_user": github_user,
+                    "reason": match.error,
+                },
+            )
+            return False, match.error
+
         if not match.found:
             append_audit = getattr(self._storage, "append_audit_event", None)
             if callable(append_audit):

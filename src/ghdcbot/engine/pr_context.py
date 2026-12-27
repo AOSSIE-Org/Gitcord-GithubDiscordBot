@@ -4,12 +4,43 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
 from ghdcbot.engine.notifications import _sanitize_discord_title
 
 logger = logging.getLogger(__name__)
+
+MAX_PR_PREVIEW_URLS = 3
+PR_PREVIEW_COOLDOWN_SECONDS = 30.0
+PR_PREVIEW_COOLDOWN_MAX_ENTRIES = 1024
+
+
+class PRPreviewRateLimiter:
+    """Bounded per-(channel_id, user_id) cooldown tracker for passive PR previews."""
+
+    def __init__(
+        self,
+        cooldown_seconds: float = PR_PREVIEW_COOLDOWN_SECONDS,
+        max_entries: int = PR_PREVIEW_COOLDOWN_MAX_ENTRIES,
+    ) -> None:
+        self._cooldown_seconds = cooldown_seconds
+        self._max_entries = max_entries
+        self._last_seen: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+    def allow(self, channel_id: str, user_id: str, *, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        key = (channel_id, user_id)
+        prev = self._last_seen.get(key)
+        if prev is not None and (ts - prev) < self._cooldown_seconds:
+            return False
+        self._last_seen[key] = ts
+        self._last_seen.move_to_end(key)
+        while len(self._last_seen) > self._max_entries:
+            self._last_seen.popitem(last=False)
+        return True
 
 
 # A GitHub PR link inside free text. The match is only accepted when "github.com" (or
@@ -41,6 +72,32 @@ def _starts_at_token_boundary(text: str, start: int) -> bool:
     return prev.isspace() or prev in _URL_PREFIX_CHARS
 
 
+def parse_pr_urls(url: str, *, limit: int = MAX_PR_PREVIEW_URLS) -> list[tuple[str, str, int]]:
+    """Extract up to ``limit`` unique GitHub PR URLs from free text."""
+    if not isinstance(url, str) or limit <= 0:
+        return []
+    results: list[tuple[str, str, int]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for match in _PR_URL_PATTERN.finditer(url):
+        if not _starts_at_token_boundary(url, match.start()):
+            continue
+        owner, repo, pr_num_str = match.groups()
+        if owner in {".", ".."} or repo in {".", ".."}:
+            continue
+        pr_number = int(pr_num_str)
+        if pr_number <= 0:
+            continue
+        item = (owner, repo, pr_number)
+        dedupe_key = (owner.lower(), repo.lower(), pr_number)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        results.append(item)
+        if len(results) >= limit:
+            break
+    return results
+
+
 def parse_pr_url(url: str) -> tuple[str, str, int] | None:
     """Parse a GitHub PR URL into (owner, repo, pr_number).
 
@@ -56,19 +113,8 @@ def parse_pr_url(url: str) -> tuple[str, str, int] | None:
     hosts, URLs with a port or embedded credentials, and non-numeric PR ids are not
     matched.
     """
-    if not isinstance(url, str):
-        return None
-    for match in _PR_URL_PATTERN.finditer(url):
-        if not _starts_at_token_boundary(url, match.start()):
-            continue
-        owner, repo, pr_num_str = match.groups()
-        if owner in {".", ".."} or repo in {".", ".."}:
-            continue
-        pr_number = int(pr_num_str)
-        if pr_number <= 0:
-            continue
-        return (owner, repo, pr_number)
-    return None
+    matches = parse_pr_urls(url, limit=1)
+    return matches[0] if matches else None
 
 
 def format_relative_time(timestamp: datetime | None, now: datetime) -> str:
@@ -196,6 +242,9 @@ def determine_mentor_signal(
     # Check CI status
     if ci_status == "failing":
         return "Blocked by CI"
+
+    if reviews is None:
+        return "Reviews unavailable"
     
     # Check review state
     states = current_review_states(reviews)
@@ -206,6 +255,8 @@ def determine_mentor_signal(
         return "Waiting on contributor"
     
     if approved_count > 0 and mergeable is True:
+        if ci_status in ("incomplete", "pending"):
+            return "Waiting on reviewer"
         return "Ready to merge"
     
     if approved_count > 0 and mergeable is not True:
@@ -225,7 +276,7 @@ def build_pr_embed(
     pr: dict,
     owner: str,
     repo: str,
-    reviews: list[dict],
+    reviews: list[dict] | None,
     ci_status: str,
     last_commit_time: datetime | None,
     discord_mention: str | None = None,
@@ -276,12 +327,15 @@ def build_pr_embed(
     ci_display = ci_status.title() if ci_status != "unknown" else "Unknown"
     
     # Review state
-    states = current_review_states(reviews)
-    approved_count = states.count("APPROVED")
-    changes_requested_count = states.count("CHANGES_REQUESTED")
-    review_state = f"{approved_count} approval{'s' if approved_count != 1 else ''}"
-    if changes_requested_count > 0:
-        review_state += f", {changes_requested_count} change{'s' if changes_requested_count != 1 else ''} requested"
+    if reviews is None:
+        review_state = "Unavailable"
+    else:
+        states = current_review_states(reviews)
+        approved_count = states.count("APPROVED")
+        changes_requested_count = states.count("CHANGES_REQUESTED")
+        review_state = f"{approved_count} approval{'s' if approved_count != 1 else ''}"
+        if changes_requested_count > 0:
+            review_state += f", {changes_requested_count} change{'s' if changes_requested_count != 1 else ''} requested"
     
     # Assignment
     assignees = pr.get("assignees", [])
@@ -375,8 +429,10 @@ def fetch_pr_context(
     if not pr:
         return (None, [], "unknown", None)
     
-    # Fetch reviews
+    # Fetch reviews (preserve None / incomplete as unavailable rather than empty list)
     reviews = github_adapter.get_pull_request_reviews(owner, repo, pr_number)
+    if reviews is not None and getattr(reviews, "incomplete", False):
+        reviews = None
     
     # Fetch CI status from check runs
     head_sha = pr.get("head", {}).get("sha")
@@ -385,7 +441,10 @@ def fetch_pr_context(
     
     if head_sha:
         check_runs = github_adapter.get_pull_request_check_runs(owner, repo, head_sha)
-        if check_runs:
+        if check_runs is None:
+            ci_status = "incomplete"
+        elif check_runs:
+            is_incomplete = bool(getattr(check_runs, "is_incomplete", False))
             # Determine CI status from check runs
             statuses = [cr.get("status", "").lower() for cr in check_runs]
             conclusions = [
@@ -394,10 +453,12 @@ def fetch_pr_context(
             
             if any(c == "failure" for c in conclusions):
                 ci_status = "failing"
-            elif any(c == "success" for c in conclusions) and not any(c == "failure" for c in conclusions):
-                ci_status = "success"
-            elif any(s == "in_progress" or s == "queued" for s in statuses):
+            elif is_incomplete:
+                ci_status = "incomplete"
+            elif any(s in ("in_progress", "queued", "waiting", "requested", "pending") for s in statuses):
                 ci_status = "pending"
+            elif any(c == "success" for c in conclusions):
+                ci_status = "success"
             else:
                 ci_status = "unknown"
     

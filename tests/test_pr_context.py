@@ -408,6 +408,22 @@ def test_fetch_pr_context_ci_status() -> None:
     _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
     assert ci_status == "pending"
 
+    # Test mixed success + in_progress CI returns pending
+    mock_adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "in_progress", "conclusion": None},
+    ]
+    _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert ci_status == "pending"
+
+    # Test mixed success + waiting CI returns pending
+    mock_adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "waiting", "conclusion": None},
+    ]
+    _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert ci_status == "pending"
+
 
 def test_build_pr_embed_empty_assignees() -> None:
     """Test embed handles empty assignees/reviewers."""
@@ -462,6 +478,42 @@ def test_build_pr_embed_long_title() -> None:
     
     title_field = next(f for f in embed["fields"] if f["name"] == "Title")
     assert len(title_field["value"]) <= 256  # Discord limit
+
+
+def test_fetch_pr_context_and_embed_preserve_unavailable_reviews() -> None:
+    """Failed or incomplete reviews stay None and render as unavailable instead of Waiting on reviewer."""
+    mock_adapter = MagicMock()
+    pr_data = {
+        "title": "Test PR",
+        "state": "open",
+        "draft": False,
+        "mergeable": True,
+        "user": {"login": "testuser"},
+        "assignees": [],
+        "requested_reviewers": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "html_url": "https://github.com/owner/repo/pull/123",
+        "head": {"sha": "abc123"},
+    }
+    mock_adapter.get_pull_request.return_value = pr_data
+    mock_adapter.get_pull_request_reviews.return_value = None
+    mock_adapter.get_pull_request_check_runs.return_value = []
+
+    pr, reviews, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert pr == pr_data
+    assert reviews is None
+
+    assert determine_mentor_signal(pr_data, reviews, ci_status, True) == "Reviews unavailable"
+    embed = build_pr_embed(
+        pr=pr_data,
+        owner="owner",
+        repo="repo",
+        reviews=reviews,
+        ci_status=ci_status,
+        last_commit_time=None,
+    )
+    checks_field = next(f for f in embed["fields"] if f["name"] == "Checks")
+    assert "Unavailable" in checks_field["value"]
 
 
 def _title_field_value(title: str) -> str:

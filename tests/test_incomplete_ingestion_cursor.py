@@ -448,7 +448,9 @@ def test_held_cursor_never_falls_behind_activity_window(tmp_path) -> None:
 def test_restart_points_are_saved_before_the_global_cursor(tmp_path) -> None:
     writes: list[str] = []
 
-    class _Recording(SqliteStorage):
+    class _FallbackRecording(SqliteStorage):
+        commit_sync_cursors = None  # exercise non-atomic set_cursor fallback ordering
+
         def set_cursor(self, source, cursor):
             writes.append(source)
             super().set_cursor(source, cursor)
@@ -456,13 +458,28 @@ def test_restart_points_are_saved_before_the_global_cursor(tmp_path) -> None:
     now = datetime.now(UTC)
     reader = _FakeReader([_event("repo-b", now - timedelta(hours=1))], incomplete={"repo-a"})
     orchestrator, _ = _orchestrator(tmp_path, reader)
-    recording = _Recording(data_dir=str(tmp_path))
+    recording = _FallbackRecording(data_dir=str(tmp_path))
     recording.set_cursor("github", now - timedelta(days=2))
     writes.clear()
 
     _rebuilt(orchestrator, reader, recording).run_once()
 
     assert writes.index("github:retry:repo-a") < writes.index("github")
+
+
+def test_atomic_commit_sync_cursors_persists_global_and_retry_together(tmp_path) -> None:
+    now = datetime.now(UTC)
+    reader = _FakeReader([_event("repo-b", now - timedelta(hours=1))], incomplete={"repo-a"})
+    orchestrator, _ = _orchestrator(tmp_path, reader)
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    prior = now - timedelta(days=2)
+    storage.set_cursor("github", prior)
+
+    _rebuilt(orchestrator, reader, storage).run_once()
+
+    assert storage.get_cursor("github") >= now - timedelta(hours=1)
+    assert storage.get_cursor("github:retry:repo-a") == prior
 
 
 # --- Storage ----------------------------------------------------------------------

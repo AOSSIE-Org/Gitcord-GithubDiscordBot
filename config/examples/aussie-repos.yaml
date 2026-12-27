@@ -1,0 +1,23 @@
+# Shared AOSSIE repo allowlist for Gitcord sync (19 repos).
+# Copy of config/aussie-repos.yaml so the examples stay self-contained.
+mode: allow
+names:
+  - "Agora-Blockchain"
+  - "BabyNest"
+  - "DebateAI"
+  - "Devr.AI"
+  - "EduAid"
+  - "Ell-ena"
+  - "Gitcord-GithubDiscordBot"
+  - "Gitcord-Test"
+  - "InPactAI"
+  - "NeuroTrack"
+  - "Perspective"
+  - "PictoPy"
+  - "PullRequestDashboard"
+  - "Rein"
+  - "Resonate"
+  - "Resonate-Website"
+  - "SkillBot"
+  - "Skills"
+  - "Template-Repo"

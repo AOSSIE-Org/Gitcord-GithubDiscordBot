@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
@@ -154,7 +155,9 @@ def send_notification_for_event(
     
     # Deduplication: check if we already sent this notification
     dedupe_key = _build_dedupe_key(event, target_github_user)
-    if _was_notification_sent(storage, dedupe_key):
+    if _was_notification_sent(storage, dedupe_key) or _was_sent_with_old_key(
+        storage, event, target_github_user
+    ):
         logger.info(
             "Skipping duplicate notification",
             extra={
@@ -1806,7 +1809,8 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
     """Build deduplication key: event_type:repo:target:target_github_user (lowercase for case-insensitivity).
 
     For all pr_reviewed states, coalesce by reviewer + state (not review_id) so many
-    messages/review rounds from the same reviewer only produce one DM per state.
+    messages from the same reviewer only produce one DM per state. A person's review also
+    counts the reviewed commit, so a new round after a push sends a new DM.
     """
     target = event.payload.get("issue_number") or event.payload.get("pr_number") or "unknown"
     # Use target_github_user (who receives notification) for dedupe; normalize to lowercase (GitHub is case-insensitive)
@@ -1819,7 +1823,13 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
         if state in {"COMMENT", "COMMENTED"}:
             state = "COMMENT"
         if state:
-            return f"{event.event_type}:{event.repo}:{target}:{user_key}:{reviewer}:{state}"
+            key = f"{event.event_type}:{event.repo}:{target}:{user_key}:{reviewer}:{state}"
+            # A person reviewing newer commits is a new round, so the author should hear about it.
+            # Bots review every push, so they stay at one DM per state.
+            commit_id = event.payload.get("commit_id")
+            if commit_id and not _is_github_bot_login(reviewer):
+                return f"{key}:{commit_id}"
+            return key
 
     if event.event_type == "pr_closed":
         closed_at = event.payload.get("closed_at") or event.created_at.isoformat()
@@ -1828,6 +1838,10 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
     if event.event_type in {"issue_reopened", "pr_reopened"}:
         reopened_at = event.payload.get("reopened_at") or event.created_at.isoformat()
         return f"{event.event_type}:{event.repo}:{target}:{user_key}:{reopened_at}"
+
+    if event.event_type == "issue_assigned":
+        # The same user can be unassigned and assigned again; each assignment is a new event.
+        return f"{event.event_type}:{event.repo}:{target}:{user_key}:{event.created_at.isoformat()}"
 
     return f"{event.event_type}:{event.repo}:{target}:{user_key}"
 
@@ -1838,6 +1852,28 @@ def _was_notification_sent(storage: Storage, dedupe_key: str) -> bool:
     if callable(check):
         return check(dedupe_key)
     return False
+
+
+def _was_sent_with_old_key(
+    storage: Storage, event: ContributionEvent, target_github_user: str
+) -> bool:
+    """Check if this event was notified before its dedupe key had the event time or commit.
+
+    A record older than the event belongs to an earlier assignment or review, so it does not count.
+    """
+    if event.event_type not in {"issue_assigned", "pr_reviewed"}:
+        return False
+    sent_at = getattr(storage, "notification_sent_at", None)
+    if not callable(sent_at):
+        return False
+    if event.event_type == "pr_reviewed":
+        old_payload = {**event.payload, "commit_id": None}
+        old_key = _build_dedupe_key(replace(event, payload=old_payload), target_github_user)
+    else:
+        user_key = (target_github_user or "").strip().lower()
+        old_key = f"issue_assigned:{event.repo}:{event.payload.get('issue_number')}:{user_key}"
+    old_sent_at = sent_at(old_key)
+    return old_sent_at is not None and old_sent_at >= event.created_at
 
 
 def _claim_notification_sent(
@@ -2062,11 +2098,16 @@ def _send_discord_notification(
         send_msg = getattr(discord_writer, "send_message", None)
         if callable(send_msg):
             try:
-                send_msg(channel_id, message)
-                return True
+                sent = bool(send_msg(channel_id, message))
             except Exception as exc:
                 logger.warning("Failed to send channel notification", exc_info=True, extra={"error": str(exc)})
                 return False
+            if not sent:
+                logger.warning(
+                    "Discord channel send returned False; skipping dedupe/audit so sync can retry",
+                    extra={"channel_id": channel_id},
+                )
+            return sent
     else:
         send_dm = getattr(discord_writer, "send_dm", None)
         if callable(send_dm):
@@ -2107,6 +2148,8 @@ def run_coderabbit_reminders(
     if not callable(get_comments):
         logger.debug("CodeRabbit reminders: GitHub adapter has no get_pull_request_review_comments")
         return
+    get_reviews = getattr(github_reader, "get_pull_request_reviews", None)
+    get_threads = getattr(github_reader, "get_pull_request_review_threads", None)
     sent_count = 0
     for pr in github_reader.list_open_pull_requests():
         repo = pr.get("repo")
@@ -2114,9 +2157,105 @@ def run_coderabbit_reminders(
         author = pr.get("author")
         if not repo or pr_number is None or not author:
             continue
+        if bool(pr.get("draft")):
+            logger.debug(
+                "Skipping CodeRabbit reminder for draft PR",
+                extra={"repo": repo, "pr_number": pr_number},
+            )
+            continue
         discord_user_id = _resolve_github_to_discord(storage, author)
         if not discord_user_id:
             continue
+
+        dedupe_key = f"coderabbit_reminder:{repo}:{pr_number}:{discord_user_id}"
+        if _was_notification_sent(storage, dedupe_key):
+            continue
+
+        # Check if latest CodeRabbit review is APPROVED (ignoring non-decisive COMMENTED reviews)
+        if callable(get_reviews):
+            try:
+                reviews = get_reviews(github_org, repo, pr_number)
+                if (
+                    reviews is None
+                    or getattr(reviews, "incomplete", False)
+                    or getattr(reviews, "truncated", False)
+                ):
+                    logger.warning(
+                        "Reviews read failed or was incomplete; postponing CodeRabbit reminder",
+                        extra={"repo": repo, "pr_number": pr_number},
+                    )
+                    continue
+                qualifying_states = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+                cr_reviews = [
+                    r
+                    for r in reviews
+                    if ((r.get("user") or {}).get("login") or "").strip().lower() in bot_logins_lower
+                    and (r.get("state") or "").upper() in qualifying_states
+                ]
+                if cr_reviews:
+                    latest_cr = cr_reviews[-1]
+                    if (latest_cr.get("state") or "").upper() == "APPROVED":
+                        logger.debug(
+                            "CodeRabbit latest qualifying review is approved; skipping reminder",
+                            extra={"repo": repo, "pr_number": pr_number},
+                        )
+                        continue
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to fetch PR reviews for CodeRabbit check; postponing reminder",
+                    extra={"repo": repo, "pr_number": pr_number, "error": str(exc)},
+                )
+                continue
+
+        # Check GraphQL review threads if available; fall back to REST comment filters when GraphQL fails/is unavailable
+        resolved_thread_comment_ids: set[int] = set()
+        if callable(get_threads):
+            try:
+                threads = get_threads(github_org, repo, pr_number)
+                if threads is None:
+                    logger.debug(
+                        "Review threads unavailable for CodeRabbit check; falling back to REST comments",
+                        extra={"repo": repo, "pr_number": pr_number},
+                    )
+                else:
+                    is_incomplete = bool(
+                        getattr(threads, "truncated", False) or getattr(threads, "incomplete", False)
+                    )
+                    if is_incomplete:
+                        logger.warning(
+                            "Review threads read was incomplete; postponing reminder",
+                            extra={"repo": repo, "pr_number": pr_number},
+                        )
+                        continue
+                    cr_threads = [
+                        t
+                        for t in threads
+                        if isinstance(t, dict)
+                        and any(a in bot_logins_lower for a in (t.get("authors") or []))
+                    ]
+                    unresolved_cr_threads = [
+                        t
+                        for t in cr_threads
+                        if not t.get("is_resolved") and not t.get("is_outdated")
+                    ]
+                    if cr_threads and not unresolved_cr_threads:
+                        logger.debug(
+                            "All CodeRabbit review threads resolved or outdated; skipping reminder",
+                            extra={"repo": repo, "pr_number": pr_number},
+                        )
+                        continue
+                    for t in threads:
+                        if isinstance(t, dict) and (t.get("is_resolved") or t.get("is_outdated")):
+                            for cid in (t.get("comment_ids") or []):
+                                if isinstance(cid, int):
+                                    resolved_thread_comment_ids.add(cid)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Failed to fetch review threads for CodeRabbit check; falling back to REST comments",
+                    extra={"repo": repo, "pr_number": pr_number, "error": str(exc)},
+                )
+
+        head_sha = pr.get("head_sha") or (pr.get("head") or {}).get("sha")
         try:
             comments = get_comments(github_org, repo, pr_number)
         except Exception as exc:
@@ -2125,13 +2264,24 @@ def run_coderabbit_reminders(
                 extra={"repo": repo, "pr_number": pr_number, "error": str(exc)},
             )
             continue
+        if comments is None:
+            logger.warning(
+                "PR review comments read failed for CodeRabbit check; postponing reminder",
+                extra={"repo": repo, "pr_number": pr_number},
+            )
+            continue
         old_bot_comments = [
-            c for c in comments if _is_coderabbit_comment(c, bot_logins_lower, cutoff)
+            c
+            for c in comments
+            if _is_coderabbit_comment(
+                c,
+                bot_logins_lower,
+                cutoff,
+                head_sha=head_sha,
+                resolved_comment_ids=resolved_thread_comment_ids,
+            )
         ]
         if not old_bot_comments:
-            continue
-        dedupe_key = f"coderabbit_reminder:{repo}:{pr_number}:{discord_user_id}"
-        if _was_notification_sent(storage, dedupe_key):
             continue
         message = _build_coderabbit_reminder_message(github_org, repo, pr_number, after_hours)
         sent = _send_discord_notification(
@@ -2157,12 +2307,62 @@ def run_coderabbit_reminders(
         logger.info("CodeRabbit reminders sent", extra={"count": sent_count})
 
 
-def _is_coderabbit_comment(comment: dict, bot_logins_lower: list[str], cutoff: datetime) -> bool:
-    """True if comment is from a configured bot login and was created before cutoff."""
+_CHECKED_TASK_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]*\[[xX]\]")
+_UNCHECKED_TASK_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]*\[[ \t]\]")
+
+
+def is_completed_checklist_only(body: str) -> bool:
+    """Return True when body has checked markdown tasks and no unchecked tasks or active prose."""
+    text = (body or "").strip()
+    if not text:
+        return False
+    clean_body = re.sub(r"```[\s\S]*?```|~~~[\s\S]*?~~~", "", text)
+    clean_body = re.sub(r"`[^`\n]+`", "", clean_body)
+    has_checked = False
+    for line in clean_body.splitlines():
+        if not line.strip():
+            continue
+        if _CHECKED_TASK_RE.match(line):
+            has_checked = True
+        elif _UNCHECKED_TASK_RE.match(line):
+            return False
+        else:
+            return False
+    return has_checked
+
+
+def _is_coderabbit_comment(
+    comment: dict,
+    bot_logins_lower: list[str],
+    cutoff: datetime,
+    head_sha: str | None = None,
+    resolved_comment_ids: set[int] | None = None,
+) -> bool:
+    """True if comment is from a configured bot login, is still active/unresolved, and was created before cutoff."""
     user = comment.get("user") or {}
     login = (user.get("login") or "").strip().lower()
     if not login or login not in bot_logins_lower:
         return False
+
+    # Check if comment is in a thread known to be resolved or outdated
+    comment_id = comment.get("id")
+    if resolved_comment_ids and isinstance(comment_id, int) and comment_id in resolved_comment_ids:
+        return False
+
+    # Outdated diff check: GitHub sets position to null when code changes supersede it
+    if comment.get("position") is None and comment.get("original_position") is not None:
+        return False
+    if comment.get("outdated") is True or comment.get("is_outdated") is True:
+        return False
+
+    # Resolved flag check
+    if comment.get("resolved") is True or comment.get("is_resolved") is True:
+        return False
+
+    # Body check: all items resolved in markdown checklist (supports both unordered and ordered markers)
+    if is_completed_checklist_only(comment.get("body") or ""):
+        return False
+
     created_at = comment.get("created_at")
     if not created_at:
         return False

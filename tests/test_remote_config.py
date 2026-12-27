@@ -181,6 +181,46 @@ def test_load_config_remote_merge_and_env_expand(
     assert config.remote_config.enabled is True
     assert (data_dir / "remote_config_cache.yaml").is_file()
 
+
+def test_load_config_can_skip_writing_the_remote_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    bootstrap = {
+        "runtime": {"data_dir": str(data_dir)},
+        "remote_config": {
+            "enabled": True,
+            "owner": "AOSSIE-Org",
+            "repo": ".github",
+            "path": "gitcord.yaml",
+            "ref": "main",
+        },
+        "github": {"token": "${GITHUB_TOKEN}"},
+        "discord": {"token": "${DISCORD_TOKEN}"},
+    }
+    bootstrap_path = tmp_path / "bootstrap.yaml"
+    bootstrap_path.write_text(yaml.safe_dump(bootstrap), encoding="utf-8")
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test")
+    monkeypatch.setenv("DISCORD_TOKEN", "discord_test")
+    monkeypatch.setattr(
+        "ghdcbot.config.loader.fetch_remote_config_yaml",
+        lambda **kwargs: MagicMock(
+            data=_minimal_remote_dict(),
+            sha="cafef00d",
+            source="AOSSIE-Org/.github/gitcord.yaml@main",
+        ),
+    )
+
+    config = load_config(str(bootstrap_path), write_remote_cache=False)
+
+    # The remote config is still fetched and merged, but nothing is written.
+    assert config.github.org == "AOSSIE-Org"
+    assert not (data_dir / "remote_config_cache.yaml").exists()
+    assert not (data_dir / "remote_config_cache.meta.yaml").exists()
+
+
 @pytest.mark.parametrize("error_type", [ConfigError, RuntimeError])
 def test_load_config_uses_cache_when_fetch_fails(
     tmp_path: Path,

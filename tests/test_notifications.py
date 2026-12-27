@@ -1,6 +1,6 @@
 """Tests for verified-only GitHub → Discord notifications."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Thread
 from unittest.mock import MagicMock
 
@@ -186,12 +186,13 @@ def test_build_dedupe_key() -> None:
         created_at=datetime.now(UTC),
         payload={"issue_number": 123},
     )
+    assigned_at = event.created_at.isoformat()
     key = _build_dedupe_key(event, "alice")
-    assert key == "issue_assigned:test-repo:123:alice"
+    assert key == f"issue_assigned:test-repo:123:alice:{assigned_at}"
     
     # Different target user (for pr_reviewed)
     key2 = _build_dedupe_key(event, "bob")
-    assert key2 == "issue_assigned:test-repo:123:bob"
+    assert key2 == f"issue_assigned:test-repo:123:bob:{assigned_at}"
 
 
 def test_build_notification_message_issue_assigned() -> None:
@@ -536,7 +537,6 @@ def test_send_notification_deduplication() -> None:
     storage.verified_mappings = [
         {"discord_user_id": "discord123", "github_user": "alice"},
     ]
-    storage.notifications_sent.add("issue_assigned:test-repo:123:alice")
     discord_writer = MockDiscordWriter()
     config = NotificationConfig(enabled=True, issue_assignment=True)
     policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
@@ -549,12 +549,129 @@ def test_send_notification_deduplication() -> None:
         payload={"issue_number": 123, "title": "Test"},
     )
     
+    storage.notifications_sent.add(_build_dedupe_key(event, "alice"))
+
     result = send_notification_for_event(
         event, storage, discord_writer, policy, config, "test-org"
     )
     
     assert result is False
     assert len(discord_writer.dms_sent) == 0
+
+
+def test_send_notification_when_issue_is_assigned_again() -> None:
+    """A second assignment of the same issue is a new event, so it gets its own DM."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+    first = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def assign(when: datetime) -> bool:
+        event = ContributionEvent(
+            github_user="alice",
+            event_type="issue_assigned",
+            repo="test-repo",
+            created_at=when,
+            payload={"issue_number": 123, "title": "Test", "assigned_by": "mentor"},
+        )
+        return send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert assign(first) is True
+    assert assign(first) is False  # same event read again by the next sync
+    assert assign(first + timedelta(days=20)) is True
+    assert len(discord_writer.dms_sent) == 2
+
+
+def test_notification_sent_at(tmp_path) -> None:
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123},
+    )
+    assert storage.notification_sent_at("key") is None
+
+    before = datetime.now(UTC)
+    storage.claim_notification_sent("key", event, "discord123", None)
+    assert before <= storage.notification_sent_at("key") <= datetime.now(UTC)
+
+
+def test_assignment_sent_with_old_key_is_not_sent_again(tmp_path) -> None:
+    """Records saved before the key had the event time still stop a repeat DM."""
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    storage.list_verified_identity_mappings = lambda: [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    def assigned(when: datetime) -> ContributionEvent:
+        return ContributionEvent(
+            github_user="alice",
+            event_type="issue_assigned",
+            repo="test-repo",
+            created_at=when,
+            payload={"issue_number": 123, "title": "Test", "assigned_by": "mentor"},
+        )
+
+    now = datetime.now(UTC)
+    old = assigned(now - timedelta(hours=1))
+    storage.claim_notification_sent("issue_assigned:test-repo:123:alice", old, "discord123", None)
+
+    def send(event: ContributionEvent) -> bool:
+        return send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert send(old) is False  # already sent with the old key
+    assert send(assigned(now + timedelta(hours=1))) is True  # assigned again later
+    assert len(discord_writer.dms_sent) == 1
+
+
+def test_review_sent_with_old_key_is_not_sent_again(tmp_path) -> None:
+    """Records saved before the key had the commit still stop a repeat DM."""
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    storage.list_verified_identity_mappings = lambda: [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_result=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    def reviewed(when: datetime, commit_id: str) -> ContributionEvent:
+        return ContributionEvent(
+            github_user="mentor",
+            event_type="pr_reviewed",
+            repo="test-repo",
+            created_at=when,
+            payload={
+                "pr_number": 56,
+                "state": "CHANGES_REQUESTED",
+                "pr_author": "alice",
+                "commit_id": commit_id,
+            },
+        )
+
+    now = datetime.now(UTC)
+    old = reviewed(now - timedelta(hours=1), "aaa")
+    storage.claim_notification_sent(
+        "pr_reviewed:test-repo:56:alice:mentor:CHANGES_REQUESTED", old, "discord123", None
+    )
+
+    def send(event: ContributionEvent) -> bool:
+        return send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert send(old) is False  # already sent with the old key
+    assert send(reviewed(now + timedelta(hours=1), "bbb")) is True  # reviewed again after a push
+    assert len(discord_writer.dms_sent) == 1
 
 
 def test_send_notification_dry_run() -> None:
@@ -862,6 +979,36 @@ def test_changes_requested_coalesces_multiple_reviews_from_same_reviewer() -> No
     assert "Changes Requested" in discord_writer.dms_sent[0][1]
 
 
+@pytest.mark.parametrize(("reviewer", "expected_dms"), [("mentor1", 2), ("coderabbitai[bot]", 1)])
+def test_changes_requested_again_after_new_commits(reviewer: str, expected_dms: int) -> None:
+    """A person's second round on new commits sends a DM; a bot's does not."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "contributor"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_result=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    for review_id, commit_id in [(1, "aaa"), (2, "aaa"), (3, "bbb")]:
+        event = ContributionEvent(
+            github_user=reviewer,
+            event_type="pr_reviewed",
+            repo="test-repo",
+            created_at=datetime.now(UTC),
+            payload={
+                "pr_number": 56,
+                "state": "CHANGES_REQUESTED",
+                "pr_author": "contributor",
+                "review_id": review_id,
+                "commit_id": commit_id,
+            },
+        )
+        send_notification_for_event(event, storage, discord_writer, policy, config, "test-org")
+
+    assert len(discord_writer.dms_sent) == expected_dms
+
+
 def test_build_dedupe_key_comment_reviews_ignore_review_id() -> None:
     base = {
         "pr_number": 56,
@@ -914,6 +1061,58 @@ def test_send_notification_channel_mode() -> None:
     assert len(discord_writer.messages_sent) == 1
     assert discord_writer.messages_sent[0][0] == "channel123"
     assert len(discord_writer.dms_sent) == 0
+
+
+def test_send_notification_channel_failure_does_not_dedupe() -> None:
+    """Regression: a False return from the channel adapter must propagate so the
+    engine does not mark a never-delivered notification as sent.
+
+    The DiscordApiAdapter returns False when create_message returns None (429,
+    404, 403, httpx transport errors). Before the fix _send_discord_notification
+    discarded that bool in the channel branch and unconditionally returned True,
+    so the dedupe row went in and the next sync's retry never happened.
+    """
+
+    class FailingChannelWriter(MockDiscordWriter):
+        def send_message(self, channel_id: str, content: str) -> bool:
+            # Record the attempt but report failure the way the real adapter would
+            # on a non-raising 429/5xx response.
+            self.messages_sent.append((channel_id, content))
+            self.message_embeds.append(None)
+            return False
+
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = FailingChannelWriter()
+    config = NotificationConfig(
+        enabled=True, issue_assignment=True, channel_id="channel123"
+    )
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True
+    )
+
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123, "title": "Test"},
+    )
+
+    result = send_notification_for_event(
+        event, storage, discord_writer, policy, config, "test-org"
+    )
+
+    # The send was attempted.
+    assert len(discord_writer.messages_sent) == 1
+    assert discord_writer.messages_sent[0][0] == "channel123"
+    # But the adapter said no, so the dispatcher must report failure.
+    assert result is False
+    # And must not pollute dedupe or audit — otherwise the retry never fires.
+    assert storage.notifications_sent == set()
+    assert storage.audit_events == []
 
 
 def test_send_notification_audit_logging() -> None:
@@ -3010,6 +3209,51 @@ def test_notification_sort_preserves_equal_timestamp_ingest_order() -> None:
     # Opposite ingest order stays opposite (stable sort on equal created_at).
     ordered_rev = sorted([assign, unassign], key=_notification_event_sort_key)
     assert [e.event_type for e in ordered_rev] == ["issue_assigned", "issue_unassigned"]
+
+
+def _status_after_same_second_close_and_reopen(tmp_path, state: str, event_types: list[str]) -> str:
+    """Process both events at one timestamp and return the stored announcement status."""
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    storage.save_issue_channel_announcement(
+        repo="Repo",
+        issue_number=1,
+        channel_id="chan",
+        message_id="m1",
+        issue_title="Fix docs",
+        author_github="alice",
+        assignee_github=None,
+        status="closed",
+    )
+    ts = datetime(2026, 12, 26, 10, 0, 0, tzinfo=UTC)
+    events = [
+        ContributionEvent("mentor", event_type, "Repo", ts, {"issue_number": 1, "state": state})
+        for event_type in event_types
+    ]
+    discord_writer = MockDiscordWriter()
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+    _send_notifications_for_new_events(
+        events, storage, discord_writer, policy, NotificationConfig(enabled=True), "AOSSIE-Org"
+    )
+    _, _, _, embeds = discord_writer.messages_edited[-1]
+    assert ("Closed" in embeds[0]["description"]) is (state == "closed")
+    return storage.get_issue_channel_announcement("Repo", 1)["status"]
+
+
+def test_same_second_reopen_and_close_ends_closed(tmp_path) -> None:
+    status = _status_after_same_second_close_and_reopen(
+        tmp_path, "closed", ["issue_closed", "issue_reopened"]
+    )
+    assert status == "closed"
+
+
+def test_same_second_close_and_reopen_ends_open(tmp_path) -> None:
+    status = _status_after_same_second_close_and_reopen(
+        tmp_path, "open", ["issue_reopened", "issue_closed"]
+    )
+    assert status == "open"
 
 
 def test_pr_opened_github_link_comment_concurrent_claim(tmp_path) -> None:

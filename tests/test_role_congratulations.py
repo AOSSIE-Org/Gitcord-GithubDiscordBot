@@ -415,3 +415,92 @@ def test_no_message_if_send_dm_not_available(tmp_path) -> None:
     
     # send_dm should not exist on this writer
     assert not hasattr(mock_discord_writer, "send_dm")
+
+
+def test_no_congratulation_when_add_role_returns_false(tmp_path) -> None:
+    """No congratulation DM is sent when add_role fails (returns False)."""
+    from ghdcbot.config.models import IdentityMapping, RoleMappingConfig
+
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+
+    period_end = datetime.now(timezone.utc)
+    period_start = period_end - timedelta(days=30)
+
+    mock_discord_writer = MagicMock()
+    mock_discord_writer.add_role = MagicMock(return_value=False)
+    mock_discord_writer.send_dm = MagicMock(return_value=True)
+
+    scores = [
+        Score(
+            github_user="alice",
+            period_start=period_start,
+            period_end=period_end,
+            points=10,
+        ),
+    ]
+    identity_mappings = [IdentityMapping(github_user="alice", discord_user_id="123")]
+    role_mappings = [RoleMappingConfig(discord_role="Contributor", min_score=10)]
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE,
+        discord_write_allowed=True,
+        github_write_allowed=False,
+    )
+
+    apply_discord_roles(
+        discord_writer=mock_discord_writer,
+        member_roles={},
+        scores=scores,
+        identity_mappings=identity_mappings,
+        role_mappings=role_mappings,
+        policy=policy,
+    )
+
+    mock_discord_writer.add_role.assert_called_once_with("123", "Contributor")
+    mock_discord_writer.send_dm.assert_not_called()
+
+
+def test_discord_api_adapter_add_role_returns_bool() -> None:
+    """DiscordApiAdapter.add_role returns True on 200/204 and False on failure."""
+    import httpx
+
+    from ghdcbot.adapters.discord.api import DiscordApiAdapter
+
+    def _make_adapter(handler):
+        adapter = DiscordApiAdapter(token="test", guild_id="123")
+        adapter._client = httpx.Client(
+            base_url="https://discord.com/api/v10",
+            transport=httpx.MockTransport(handler),
+        )
+        return adapter
+
+    # 1. Success (204)
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/roles"):
+            return httpx.Response(200, json=[{"id": "r1", "name": "Contributor", "position": 1}])
+        return httpx.Response(204)
+
+    with _make_adapter(ok_handler) as adapter:
+        assert adapter.add_role("u1", "Contributor") is True
+
+    # 2. Missing role
+    with _make_adapter(ok_handler) as adapter:
+        assert adapter.add_role("u1", "NonExistentRole") is False
+
+    # 3. 403 Forbidden (hierarchy / permission error)
+    def forbidden_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/roles"):
+            return httpx.Response(200, json=[{"id": "r1", "name": "Contributor", "position": 1}])
+        return httpx.Response(403, text="Missing Permissions")
+
+    with _make_adapter(forbidden_handler) as adapter:
+        assert adapter.add_role("u1", "Contributor") is False
+
+    # 4. Network error
+    def error_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/roles"):
+            return httpx.Response(200, json=[{"id": "r1", "name": "Contributor", "position": 1}])
+        raise httpx.ConnectError("network down", request=request)
+
+    with _make_adapter(error_handler) as adapter:
+        assert adapter.add_role("u1", "Contributor") is False

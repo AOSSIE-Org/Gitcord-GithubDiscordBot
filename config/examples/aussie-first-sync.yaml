@@ -31,7 +31,7 @@ github:
     read: true
     write: false   # FIRST SYNC: no issue auto-assignment on GitHub
   user_fallback: false
-  repos: !include ../aussie-repos.yaml
+  repos: !include aussie-repos.yaml
 
 discord:
   guild_id: "1022871757289422898"

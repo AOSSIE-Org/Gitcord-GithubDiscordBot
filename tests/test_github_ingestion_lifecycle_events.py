@@ -592,3 +592,43 @@ def test_issue_unassigned_emitted_from_timeline(monkeypatch) -> None:
     assert unassigned[0].payload["issue_number"] == 40
     assert unassigned[0].payload.get("unassigned_by") == "mentor"
     assert unassigned[0].payload.get("unassigned_at") == "2024-01-11T12:00:00Z"
+
+
+def test_pr_merged_with_failed_ci_ignores_null_check_run_conclusion():
+    from ghdcbot.adapters.github.rest import _check_pr_ci_status
+
+    class _GetMockClient(_MockClient):
+        def get(self, path: str, **kwargs: object) -> httpx.Response:
+            return self.request("GET", path, **kwargs)
+
+    routes = {
+        "/repos/owner/repo/commits/sha-mixed/check-runs": {
+            "check_runs": [
+                {"status": "in_progress", "conclusion": None},
+                {"status": "completed", "conclusion": "failure"},
+            ]
+        },
+        "/repos/owner/repo/commits/sha-legacy/check-runs": {
+            "check_runs": [
+                {"status": "queued", "conclusion": None},
+            ]
+        },
+        "/repos/owner/repo/commits/sha-legacy/status": {
+            "state": "failure",
+        },
+    }
+    client = _GetMockClient(routes)
+
+    assert _check_pr_ci_status(
+        {"number": 10, "merged_at": "2024-01-10T00:00:00Z", "merge_commit_sha": "sha-mixed"},
+        "owner",
+        "repo",
+        client,
+    ) is True
+    assert _check_pr_ci_status(
+        {"number": 11, "merged_at": "2024-01-10T00:00:00Z", "merge_commit_sha": "sha-legacy"},
+        "owner",
+        "repo",
+        client,
+    ) is True
+

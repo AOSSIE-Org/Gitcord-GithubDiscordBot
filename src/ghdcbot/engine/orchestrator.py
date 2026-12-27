@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import time
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -33,7 +35,11 @@ from ghdcbot.engine.notifications import (
 from ghdcbot.engine.digest import maybe_post_weekly_digest
 from ghdcbot.engine.planning import matching_repo_contributor_roles, plan_discord_roles
 from ghdcbot.engine.pr_timeline_refresh import refresh_pr_channel_timelines, timeline_enabled
-from ghdcbot.engine.reporting import write_reports, write_activity_report
+from ghdcbot.engine.reporting import (
+    build_activity_feed_markdown,
+    write_activity_report,
+    write_reports,
+)
 from ghdcbot.logging.sync_context import SyncSession
 
 
@@ -128,13 +134,117 @@ class Orchestrator:
 
         identity_mappings = _resolve_identity_mappings(self.storage, self.config.identity_mappings)
 
-        prior_cursor = self.storage.get_cursor("github") or period_start
+        inflight_key: str | None = None
+        sync_uuid = uuid.uuid4().hex
+        acquire_fn = getattr(self.storage, "acquire_inflight_watermark", None)
+        renew_fn = getattr(self.storage, "renew_inflight_watermark", None)
+        set_cursor_fn = getattr(self.storage, "set_cursor", None)
+        delete_cursor_fn = getattr(self.storage, "delete_cursor", None)
+        list_cursors_fn = getattr(self.storage, "list_cursors", None)
+        retry_from_snapshot: dict[str, datetime] | None = None
+        now_epoch = int(time.time())
+        stale_before_epoch = now_epoch - (6 * 3600)
+
+        if callable(acquire_fn):
+            inflight_key = f"github:inflight:{now_epoch}:{sync_uuid}"
+            prior_cursor, retry_from_snapshot = acquire_fn(
+                inflight_key,
+                period_start,
+                stale_before_epoch=stale_before_epoch,
+            )
+        else:
+            prior_cursor = self.storage.get_cursor("github") or period_start
+            retry_from_snapshot = _load_repo_retry_cursors(self.storage, period_start)
+            if callable(set_cursor_fn) and callable(delete_cursor_fn):
+                if callable(list_cursors_fn):
+                    try:
+                        for existing_src in list(list_cursors_fn("github:inflight:")):
+                            parts = existing_src.split(":")
+                            if len(parts) >= 3 and parts[2].isdigit():
+                                if int(parts[2]) < stale_before_epoch:
+                                    delete_cursor_fn(existing_src)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("Failed to reclaim stale in-flight watermarks", exc_info=True)
+                inflight_key = f"github:inflight:{now_epoch}:{sync_uuid}"
+                watermark = min([prior_cursor, *retry_from_snapshot.values()])
+                set_cursor_fn(inflight_key, watermark)
+
+        def _ensure_inflight_lease() -> None:
+            nonlocal inflight_key
+            if inflight_key is None or not callable(renew_fn):
+                return
+            next_key = f"github:inflight:{int(time.time())}:{sync_uuid}"
+            if not renew_fn(inflight_key, next_key):
+                raise RuntimeError(
+                    f"In-flight sync watermark {inflight_key} expired or was reclaimed; aborting"
+                )
+            inflight_key = next_key
+
+        commit_fn = getattr(self.storage, "commit_sync_cursors", None)
+
+        def _commit_sync_cursors(
+            *,
+            github_cursor: datetime | None,
+            expected_prior_github: datetime | None,
+            save_retry_cursors: dict[str, datetime],
+            clear_retry_repos: list[str],
+        ) -> bool:
+            if not callable(commit_fn):
+                return False
+            if not commit_fn(
+                inflight_key=inflight_key,
+                github_cursor=github_cursor,
+                expected_prior_github=expected_prior_github,
+                save_retry_cursors=save_retry_cursors,
+                clear_retry_repos=clear_retry_repos,
+            ):
+                raise RuntimeError(
+                    f"In-flight sync watermark {inflight_key} expired or was reclaimed; aborting cursor commit"
+                )
+            return True
+
+        try:
+            self._run_once_with_cursor(
+                logger,
+                sync,
+                period_start,
+                period_end,
+                identity_mappings,
+                prior_cursor,
+                retry_from_override=retry_from_snapshot,
+                lease_check=_ensure_inflight_lease,
+                commit_cursors_fn=_commit_sync_cursors,
+            )
+        finally:
+            if inflight_key is not None and callable(delete_cursor_fn):
+                try:
+                    delete_cursor_fn(inflight_key)
+                except Exception:  # noqa: BLE001
+                    logger.debug("Failed to clear in-flight sync watermark", exc_info=True)
+
+    def _run_once_with_cursor(
+        self,
+        logger: logging.Logger,
+        sync: SyncSession,
+        period_start: datetime,
+        period_end: datetime,
+        identity_mappings: Any,
+        prior_cursor: datetime,
+        *,
+        retry_from_override: dict[str, datetime] | None = None,
+        lease_check: Any = None,
+        commit_cursors_fn: Any = None,
+    ) -> None:
         peek_repos = getattr(self.github_reader, "peek_repos_for_sync", None)
         repos_total = peek_repos() if callable(peek_repos) else 0
         sync.log_started(prior_cursor, repos_total)
 
         # Repos whose previous ingestion was incomplete are re-read from where they stopped.
-        retry_from = _load_repo_retry_cursors(self.storage, period_start)
+        retry_from = (
+            retry_from_override
+            if retry_from_override is not None
+            else _load_repo_retry_cursors(self.storage, period_start)
+        )
         if retry_from:
             logger.info(
                 "Retrying incompletely ingested repositories",
@@ -207,6 +317,8 @@ class Orchestrator:
         )
         
         # Send verified-only notifications for new events (if enabled)
+        if callable(lease_check):
+            lease_check()
         notification_config = getattr(self.config.discord, "notifications", None)
         if notification_config and notification_config.enabled:
             pr_open_channels = getattr(self.config.discord, "pr_open_channels", None) or {}
@@ -284,22 +396,54 @@ class Orchestrator:
                     )
 
         # Persist the GitHub cursor now that notifications have been dispatched.
-        # If the sync crashed during notifications above, the cursor stays at
-        # prior_cursor and the next run will re-fetch and re-notify those events.
-        if retry_supported:
-            _save_repo_retry_cursors(
-                self.storage,
-                incomplete_repos,
-                retry_from,
-                prior_cursor,
-                period_start,
-                logger,
+        # In dry-run/observer mode, leave cursors untouched so events are still
+        # eligible when switching to active mode. In active mode, if the sync
+        # crashed during notifications above, the cursor stays at prior_cursor
+        # and the next run will re-fetch and re-notify those events.
+        if policy.mode in {RunMode.DRY_RUN, RunMode.OBSERVER}:
+            cursor_after = prior_cursor
+            logger.info(
+                "Skipping GitHub cursor advancement in non-active mode",
+                extra={"mode": policy.mode.value, "prior_cursor": prior_cursor.isoformat()},
             )
-        if cursor_after > prior_cursor:
-            self.storage.set_cursor("github", cursor_after)
-        # A cut-short repo listing hides which repos were read, so keep every restart point.
-        if retry_supported and not repo_listing_incomplete:
-            _clear_repo_retry_cursors(self.storage, incomplete_repos, retry_from)
+        else:
+            committed = False
+            if callable(commit_cursors_fn):
+                save_map: dict[str, datetime] = {}
+                clear_list: list[str] = []
+                if retry_supported:
+                    for repo in sorted(incomplete_repos):
+                        restart = min(retry_from.get(repo, prior_cursor), prior_cursor)
+                        if restart < period_start:
+                            restart = period_start
+                        save_map[repo] = restart
+                    if not repo_listing_incomplete:
+                        clear_list = [r for r in retry_from if r not in incomplete_repos]
+                committed = bool(
+                    commit_cursors_fn(
+                        github_cursor=cursor_after if cursor_after > prior_cursor else None,
+                        expected_prior_github=prior_cursor,
+                        save_retry_cursors=save_map,
+                        clear_retry_repos=clear_list,
+                    )
+                )
+            if not committed:
+                if callable(lease_check):
+                    lease_check()
+                if retry_supported:
+                    _save_repo_retry_cursors(
+                        self.storage,
+                        incomplete_repos,
+                        retry_from,
+                        prior_cursor,
+                        period_start,
+                        logger,
+                    )
+                if cursor_after > prior_cursor:
+                    self.storage.set_cursor("github", cursor_after)
+                # A cut-short repo listing hides which repos were read, so keep every restart point.
+                if retry_supported and not repo_listing_incomplete:
+                    _clear_repo_retry_cursors(self.storage, incomplete_repos, retry_from)
 
         if not issues and not prs and not contributions:
             logging.getLogger("Planning").info(
@@ -367,18 +511,40 @@ class Orchestrator:
                             "report_dir": str(_activity_path.parent),
                         },
                     })
-                # Optional: post short summary to Discord if configured (only when mutations allowed)
-                if policy.allow_discord_mutations:
-                    activity_channel_id = getattr(
-                        self.config.discord, "activity_channel_id", None
+            except Exception as exc:
+                logger.exception(
+                    "Failed to generate run reports",
+                    extra={"error": str(exc)},
+                )
+                raise
+
+        if policy.allow_discord_mutations:
+            activity_channel_id = (
+                getattr(self.config.discord, "activity_channel_id", None) or ""
+            ).strip()
+            if activity_channel_id:
+                try:
+                    events_in_period = [
+                        e for e in recent
+                        if period_start <= e.created_at <= period_end
+                    ]
+                    activity_md = build_activity_feed_markdown(
+                        events_in_period, period_start, period_end, self.config.github.org
                     )
-                    if activity_channel_id and activity_md:
+                    if activity_md:
                         send_msg = getattr(self.discord_writer, "send_message", None)
                         if callable(send_msg):
-                            summary = activity_md[:1900] + ("..." if len(activity_md) > 1900 else "")
+                            summary = (
+                                activity_md[:1900]
+                                + ("..." if len(activity_md) > 1900 else "")
+                            )
                             send_msg(activity_channel_id, summary)
-            except Exception as exc:
-                logger.exception("Failed to write audit reports", extra={"error": str(exc)})
+                except Exception as exc:
+                    logger.warning(
+                        "Activity feed post failed (non-blocking)",
+                        exc_info=True,
+                        extra={"error": str(exc)},
+                    )
 
         apply_github_plans(self.github_writer, issue_plans, review_plans, policy, self.config.github.org)
         merge_role_rules = getattr(self.config, "merge_role_rules", None)
@@ -445,7 +611,7 @@ class Orchestrator:
                 close()
 
 
-def _notification_event_sort_key(event: ContributionEvent) -> datetime:
+def _notification_event_sort_key(event: ContributionEvent) -> tuple[datetime, bool]:
     """Sort key so Discord notifications go out in chronological order.
 
     Ingestion often yields GitHub API order (newest-first within a repo). Sorting
@@ -454,7 +620,12 @@ def _notification_event_sort_key(event: ContributionEvent) -> datetime:
     Equal timestamps keep ingestion order (stable sort) so timeline pairs like
     unassign→assign at the same second are not reordered by event_type.
     """
-    return event.created_at
+    # An issue closed and reopened at the same second must end in its current GitHub state.
+    matches_current_state = (event.event_type, event.payload.get("state")) in {
+        ("issue_closed", "closed"),
+        ("issue_reopened", "open"),
+    }
+    return event.created_at, matches_current_state
 
 
 def _send_notifications_for_new_events(
@@ -738,7 +909,9 @@ def apply_discord_roles(
                     )
                     break
         for role in newly_added_roles:
-            discord_writer.add_role(mapping.discord_user_id, role)
+            added = discord_writer.add_role(mapping.discord_user_id, role)
+            if added is False:
+                continue
             # Send congratulatory message for newly assigned roles
             _send_role_congratulation(
                 discord_writer=discord_writer,

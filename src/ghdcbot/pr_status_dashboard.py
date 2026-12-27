@@ -651,6 +651,8 @@ class PRStatusView(discord.ui.View):
         self._load_failed = False
         self._load_generation = 0
         self._load_task: asyncio.Task[None] | None = None
+        self._open_pr_snapshot: list[dict] = []
+        self._open_pr_snapshot_initialized = False
         self._active_claim_users: set[Any] = set()
         self._owns_message = True
         self.message: discord.Message | None = None
@@ -1040,6 +1042,8 @@ class PRStatusView(discord.ui.View):
                         PR_STATUS_MAX_PRS,
                         next_skip,
                         self.repo,
+                        self._open_pr_snapshot,
+                        True,
                     )
                 except Exception:
                     logger.warning(
@@ -1138,6 +1142,8 @@ class PRStatusView(discord.ui.View):
     ) -> None:
         self._cancel_background_load()
         generation = self._load_generation
+        self._open_pr_snapshot = []
+        self._open_pr_snapshot_initialized = False
 
         notification_config = getattr(self.config.discord, "notifications", None)
         coderabbit_logins = (
@@ -1155,6 +1161,8 @@ class PRStatusView(discord.ui.View):
                 PR_STATUS_MAX_PRS,
                 0,
                 self.repo,
+                self._open_pr_snapshot,
+                self._open_pr_snapshot_initialized,
             )
         except Exception:
             logger.exception("Failed to fetch initial open PR health batch")
@@ -1166,6 +1174,7 @@ class PRStatusView(discord.ui.View):
 
         if generation != self._load_generation:
             return
+        self._open_pr_snapshot_initialized = True
 
         initial_loaded = total if len(statuses) >= total else min(total, PR_STATUS_MAX_PRS)
         self.skip = skip

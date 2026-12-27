@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -22,6 +22,16 @@ class SqliteStorage:
         self._read_only = read_only
         if not read_only:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def _connect_inspect(self) -> Iterator[sqlite3.Connection]:
+        """Open a read-only SQLite connection without mutating journal_mode or PRAGMAs."""
+        conn = sqlite3.connect(f"{self._db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -197,6 +207,12 @@ class SqliteStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_issue_channel_announcements_status
                     ON issue_channel_announcements (status);
+                CREATE INDEX IF NOT EXISTS idx_contributions_created_at
+                    ON contributions (created_at);
+                CREATE INDEX IF NOT EXISTS idx_notifications_sent_sent_at
+                    ON notifications_sent (sent_at);
+                CREATE INDEX IF NOT EXISTS idx_identity_links_verified_expires_at
+                    ON identity_links (verified, expires_at);
 
                 CREATE TABLE IF NOT EXISTS issue_inactivity_tracking (
                     repo TEXT NOT NULL,
@@ -237,9 +253,9 @@ class SqliteStorage:
         stored = 0
         with self._connect() as conn:
             for event in events:
-                if _pr_event_already_stored(conn, event):
-                    continue
                 created_at = _ensure_utc(event.created_at).isoformat()
+                if _contribution_event_already_stored(conn, event, created_at):
+                    continue
                 payload_json = json.dumps(event.payload, separators=(",", ":"))
                 cur = conn.execute(
                     """
@@ -453,6 +469,74 @@ class SqliteStorage:
         with self._connect() as conn:
             conn.execute("DELETE FROM cursors WHERE source = ?", (source,))
 
+    def commit_sync_cursors(
+        self,
+        *,
+        inflight_key: str | None,
+        github_cursor: datetime | None,
+        expected_prior_github: datetime | None = None,
+        save_retry_cursors: dict[str, datetime] | None = None,
+        clear_retry_repos: Iterable[str] = (),
+    ) -> bool:
+        """Atomically verify inflight lease and commit sync cursors without moving 'github' backwards."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if inflight_key is not None:
+                lease_row = conn.execute(
+                    "SELECT 1 FROM cursors WHERE source = ?",
+                    (inflight_key,),
+                ).fetchone()
+                if lease_row is None:
+                    return False
+            existing_github: datetime | None = None
+            existing_row = conn.execute(
+                "SELECT cursor FROM cursors WHERE source = 'github'"
+            ).fetchone()
+            if existing_row and isinstance(existing_row["cursor"], str) and existing_row["cursor"].strip():
+                try:
+                    existing_github = _parse_utc(existing_row["cursor"])
+                except ValueError:
+                    existing_github = None
+
+            stale_against_newer_sync = False
+            if existing_github is not None and expected_prior_github is not None:
+                if existing_github > _ensure_utc(expected_prior_github):
+                    stale_against_newer_sync = True
+
+            if github_cursor is not None:
+                target_utc = _ensure_utc(github_cursor)
+                should_update = existing_github is None or existing_github < target_utc
+                if existing_github is not None and existing_github > target_utc:
+                    stale_against_newer_sync = True
+                if should_update:
+                    conn.execute(
+                        """
+                        INSERT INTO cursors (source, cursor)
+                        VALUES ('github', ?)
+                        ON CONFLICT(source) DO UPDATE SET cursor = excluded.cursor
+                        """,
+                        (target_utc.isoformat(),),
+                    )
+            for repo, restart in (save_retry_cursors or {}).items():
+                conn.execute(
+                    """
+                    INSERT INTO cursors (source, cursor)
+                    VALUES (?, ?)
+                    ON CONFLICT(source) DO UPDATE SET cursor = CASE
+                        WHEN excluded.cursor < cursors.cursor THEN excluded.cursor
+                        ELSE cursors.cursor
+                    END
+                    """,
+                    (f"github:retry:{repo}", _ensure_utc(restart).isoformat()),
+                )
+            if not stale_against_newer_sync:
+                for repo in clear_retry_repos:
+                    conn.execute(
+                        "DELETE FROM cursors WHERE source = ?",
+                        (f"github:retry:{repo}",),
+                    )
+            return True
+
     def create_identity_claim(
         self,
         discord_user_id: str,
@@ -491,11 +575,14 @@ class SqliteStorage:
             if row and row["discord_user_id"] != discord_user_id:
                 raise ValueError("github_user is already verified for another Discord user")
 
-            # Delete only expired pending rows for this github_user; active claims by other users stay
+            # Delete only expired pending rows for this github_user; active claims and unlinked history stay
             conn.execute(
                 """
                 DELETE FROM identity_links
-                WHERE github_user_normalized = ? AND verified = 0 AND (expires_at IS NULL OR expires_at <= ?)
+                WHERE github_user_normalized = ?
+                  AND verified = 0
+                  AND unlinked_at IS NULL
+                  AND (expires_at IS NULL OR expires_at <= ?)
                 """,
                 (gh_norm, now.isoformat()),
             )
@@ -561,7 +648,8 @@ class SqliteStorage:
             )
 
     def get_identity_link(self, discord_user_id: str, github_user: str) -> dict | None:
-        self.init_schema()
+        if not self._read_only:
+            self.init_schema()
         gh_norm = github_user.strip().removeprefix("@").strip().lower()
         with self._connect() as conn:
             row = conn.execute(
@@ -612,11 +700,15 @@ class SqliteStorage:
                 """,
                 (now, discord_user_id, gh_norm),
             )
-            # The owner proved control of the account: drop competing pending claims for it.
+            # The owner proved control of the account: drop competing pending claims for it,
+            # while preserving historical unlinked rows (unlinked_at IS NOT NULL).
             conn.execute(
                 """
                 DELETE FROM identity_links
-                WHERE github_user_normalized = ? AND verified = 0 AND discord_user_id != ?
+                WHERE github_user_normalized = ?
+                  AND verified = 0
+                  AND unlinked_at IS NULL
+                  AND discord_user_id != ?
                 """,
                 (gh_norm, discord_user_id),
             )
@@ -849,6 +941,15 @@ class SqliteStorage:
                 (dedupe_key,),
             ).fetchone()
         return row is not None
+
+    def notification_sent_at(self, dedupe_key: str) -> datetime | None:
+        """Return when a notification was sent, or None if it was not sent."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sent_at FROM notifications_sent WHERE dedupe_key = ?",
+                (dedupe_key,),
+            ).fetchone()
+        return _parse_utc(row["sent_at"]) if row else None
 
     def claim_notification_sent(
         self,
@@ -1460,6 +1561,14 @@ class SqliteStorage:
         verified_int = 1 if verified else 0
         
         with self._connect() as conn:
+            # SQLite LOWER() only folds ASCII; register Python .lower() so
+            # legacy verified non-ASCII handles (e.g. "É" -> "é") stay verified.
+            conn.create_function(
+                "UNICODE_LOWER",
+                1,
+                lambda s: s.lower() if s is not None else None,
+                deterministic=True,
+            )
             # Preserve existing verified=1 only when the handle is unchanged
             # (case-insensitive) or caller explicitly sets verified=True.
             conn.execute(
@@ -1473,7 +1582,7 @@ class SqliteStorage:
                     display_value = excluded.display_value,
                     verified = CASE
                         WHEN excluded.verified = 1 THEN 1
-                        WHEN LOWER(social_profiles.profile_handle) = LOWER(excluded.profile_handle)
+                        WHEN UNICODE_LOWER(social_profiles.profile_handle) = UNICODE_LOWER(excluded.profile_handle)
                             THEN social_profiles.verified
                         ELSE 0
                     END,
@@ -1890,30 +1999,412 @@ class SqliteStorage:
                     (status, now_str, repo, issue_number),
                 )
 
+    def _ensure_db_path_if_present(self) -> bool:
+        """Return True if the DB file exists; False if missing; raise OSError if non-file."""
+        if not (self._db_path.exists() or self._db_path.is_symlink()):
+            return False
+        if not self._db_path.is_file():
+            raise OSError(f"Database path exists and is not a regular file: {self._db_path}")
+        return True
 
-def _pr_event_already_stored(conn: sqlite3.Connection, event: ContributionEvent) -> bool:
-    """Whether this ``pr_opened`` or ``pr_merged`` event repeats one already stored.
+    def get_storage_diagnostics(self, *, now: datetime | None = None) -> dict:
+        """Inspect SQLite health, journal mode, file size, and table row counts."""
+        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        db_exists = self._ensure_db_path_if_present()
+        if not db_exists:
+            return {
+                "db_path": str(self._db_path),
+                "db_exists": False,
+                "db_size_bytes": 0,
+                "journal_mode": None,
+                "integrity_ok": False,
+                "table_counts": {},
+                "expired_pending_claims": 0,
+            }
+        db_size = self._db_path.stat().st_size
+        tables = (
+            "contributions",
+            "identity_links",
+            "notifications_sent",
+            "pr_channel_announcements",
+            "issue_inactivity_tracking",
+            "repo_channel_routes",
+        )
+        table_counts: dict[str, int] = {}
+        with self._connect_inspect() as conn:
+            journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(journal_row[0]).lower() if journal_row else None
+            integrity_row = conn.execute("PRAGMA integrity_check").fetchone()
+            integrity_ok = bool(integrity_row and str(integrity_row[0]).lower() == "ok")
+            existing_tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in tables:
+                if tbl in existing_tables:
+                    cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                    table_counts[tbl] = int(cnt[0]) if cnt else 0
+            expired_claims = 0
+            if "identity_links" in existing_tables:
+                exp_row = conn.execute(
+                    "SELECT COUNT(*) FROM identity_links WHERE verified = 0 AND expires_at < ?",
+                    (ref,),
+                ).fetchone()
+                expired_claims = int(exp_row[0]) if exp_row else 0
 
-    A pull request opens and merges once, but re-reading it (for example when a repo is
-    retried after an incomplete sync, or after its title/body is edited) can yield a
-    different payload, so the payload-based dedupe key alone would store it twice and
-    double count it.
-    """
-    if event.event_type not in {"pr_opened", "pr_merged"}:
-        return False
-    pr_number = event.payload.get("pr_number")
-    if pr_number is None:
-        return False
-    row = conn.execute(
+        return {
+            "db_path": str(self._db_path),
+            "db_exists": True,
+            "db_size_bytes": db_size,
+            "journal_mode": journal_mode,
+            "integrity_ok": integrity_ok,
+            "table_counts": table_counts,
+            "expired_pending_claims": expired_claims,
+        }
+
+    def acquire_inflight_watermark(
+        self,
+        inflight_key: str,
+        period_start: datetime,
+        *,
+        stale_before_epoch: int,
+    ) -> tuple[datetime, dict[str, datetime]]:
+        """Atomically reclaim stale in-flight watermarks, read cursors, and register ours."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT source, cursor FROM cursors").fetchall()
+            global_cursor: datetime | None = None
+            repo_retry_cursors: dict[str, datetime] = {}
+            stale_inflight_sources: list[str] = []
+            for row in rows:
+                src = str(row["source"] or "")
+                raw_val = row["cursor"]
+                if src.startswith("github:inflight:"):
+                    parts = src.split(":")
+                    if len(parts) >= 3 and parts[2].isdigit() and int(parts[2]) < stale_before_epoch:
+                        stale_inflight_sources.append(src)
+                    continue
+                if not isinstance(raw_val, str) or not raw_val.strip():
+                    continue
+                try:
+                    parsed = _parse_utc(raw_val)
+                except ValueError:
+                    continue
+                if src == "github":
+                    global_cursor = parsed
+                elif src.startswith("github:retry:"):
+                    repo_name = src[len("github:retry:"):]
+                    if repo_name:
+                        repo_retry_cursors[repo_name] = max(parsed, period_start)
+            for stale_src in stale_inflight_sources:
+                conn.execute("DELETE FROM cursors WHERE source = ?", (stale_src,))
+            prior_cursor = global_cursor or period_start
+            watermark = min([prior_cursor, *repo_retry_cursors.values()])
+            conn.execute(
+                "INSERT OR REPLACE INTO cursors (source, cursor) VALUES (?, ?)",
+                (inflight_key, watermark.isoformat()),
+            )
+            return prior_cursor, repo_retry_cursors
+
+    def renew_inflight_watermark(
+        self,
+        inflight_key: str,
+        new_inflight_key: str | None = None,
+    ) -> bool:
+        """Verify our in-flight watermark still exists and optionally renew its lease key."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT cursor FROM cursors WHERE source = ?",
+                (inflight_key,),
+            ).fetchone()
+            if row is None:
+                return False
+            if new_inflight_key and new_inflight_key != inflight_key:
+                conn.execute(
+                    "UPDATE cursors SET source = ? WHERE source = ?",
+                    (new_inflight_key, inflight_key),
+                )
+            return True
+
+    def prune_stale_records(
+        self,
+        *,
+        contribution_retention_days: int = 365,
+        notification_retention_days: int = 180,
+        expired_claim_grace_days: int = 7,
+        activity_period_days: int = 30,
+        prune_contributions: bool = False,
+        dry_run: bool = False,
+        batch_size: int = 1000,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Prune old notification dedupe keys, expired claims, and optional contributions.
+
+        Notes:
+        - ``prune_contributions`` defaults to ``False`` because ``/summary`` and role planning
+          rely on historical ``pr_opened``, review, and issue events; ``pr_merged`` rows are
+          always preserved.
+        - Persisted sync cursors clamp ``notification_retention_days`` so an old cursor keeps
+          dedupe keys for any still-replayable event.
+        - Deletes run in batches (``batch_size``). SQLite requires ``VACUUM`` afterward if
+          reclaimed pages must shrink the database file on disk.
         """
-        SELECT 1 FROM contributions
-        WHERE event_type = ? AND repo = ?
-          AND json_extract(payload_json, '$.pr_number') = ?
-        LIMIT 1
-        """,
-        (event.event_type, event.repo, pr_number),
-    ).fetchone()
-    return row is not None
+        for name, val in (
+            ("contribution_retention_days", contribution_retention_days),
+            ("notification_retention_days", notification_retention_days),
+            ("expired_claim_grace_days", expired_claim_grace_days),
+            ("activity_period_days", activity_period_days),
+            ("batch_size", batch_size),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"{name} must be a positive integer (>= 1).")
+
+        if not self._ensure_db_path_if_present():
+            return {
+                "deleted_contributions": 0,
+                "deleted_notifications": 0,
+                "deleted_expired_claims": 0,
+            }
+        ref = _ensure_utc(now or datetime.now(timezone.utc))
+        contrib_cutoff = (ref - timedelta(days=contribution_retention_days)).isoformat()
+        claim_cutoff = (ref - timedelta(days=expired_claim_grace_days)).isoformat()
+
+        def _batched_delete(
+            conn: sqlite3.Connection,
+            table: str,
+            where_sql: str,
+            params: tuple[Any, ...],
+            existing_tables: set[str],
+        ) -> int:
+            if table not in existing_tables:
+                return 0
+            if dry_run:
+                row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM {table} WHERE {where_sql}",
+                    params,
+                ).fetchone()
+                return int(row["cnt"]) if row else 0
+            deleted_total = 0
+            last_rowid = 0
+            while True:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    f"SELECT rowid FROM {table} WHERE rowid > ? AND ({where_sql}) "
+                    "ORDER BY rowid ASC LIMIT ?",
+                    (last_rowid, *params, batch_size),
+                ).fetchall()
+                if not rows:
+                    break
+                rowids = [(int(r[0]),) for r in rows]
+                last_rowid = rowids[-1][0]
+                for (rid,) in rowids:
+                    cur = conn.execute(
+                        f"DELETE FROM {table} WHERE rowid = ? AND ({where_sql})",
+                        (rid, *params),
+                    )
+                    deleted_total += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                if len(rows) < batch_size:
+                    break
+            return deleted_total
+
+        conn_ctx = self._connect_inspect() if dry_run else self._connect()
+        with conn_ctx as conn:
+            if not dry_run and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            existing_tables = {
+                row["name"]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            # Preserve notification dedupe keys for any event still replayable by a persisted sync cursor
+            # (or within the 30-day activity-window fallback when no global 'github' cursor exists).
+            cursor_rows = (
+                conn.execute("SELECT source, cursor FROM cursors").fetchall()
+                if existing_tables is None or "cursors" in existing_tables
+                else []
+            )
+            activity_window_start = ref - timedelta(days=activity_period_days)
+            oldest_cursor: datetime | None = None
+            has_global_cursor = False
+            stale_inflight_sources: list[str] = []
+            inflight_expiry_epoch = int(ref.timestamp()) - (6 * 3600)
+            for row in cursor_rows:
+                source_name = str(row["source"] or "")
+                if source_name == "github":
+                    has_global_cursor = True
+                if source_name.startswith("github:inflight:"):
+                    parts = source_name.split(":")
+                    if len(parts) >= 3 and parts[2].isdigit() and int(parts[2]) < inflight_expiry_epoch:
+                        stale_inflight_sources.append(source_name)
+                        continue
+                raw_cursor = row["cursor"]
+                if not isinstance(raw_cursor, str) or not raw_cursor.strip():
+                    continue
+                try:
+                    parsed_cursor = _parse_utc(raw_cursor)
+                except ValueError:
+                    continue
+                if source_name.startswith("github:retry:") and parsed_cursor < activity_window_start:
+                    parsed_cursor = activity_window_start
+                if oldest_cursor is None or parsed_cursor < oldest_cursor:
+                    oldest_cursor = parsed_cursor
+            if not dry_run and stale_inflight_sources:
+                for stale_src in stale_inflight_sources:
+                    conn.execute("DELETE FROM cursors WHERE source = ?", (stale_src,))
+            effective_notif_cutoff = ref - timedelta(days=notification_retention_days)
+            if oldest_cursor is not None and oldest_cursor < effective_notif_cutoff:
+                effective_notif_cutoff = oldest_cursor
+            notif_cutoff = effective_notif_cutoff.isoformat()
+            weekly_digest_cutoff = min(
+                effective_notif_cutoff,
+                ref - timedelta(days=14),
+            ).isoformat()
+
+            # Preserve pr_merged events so persistent repo-contributor roles never lose merge evidence.
+            deleted_contributions = (
+                _batched_delete(
+                    conn,
+                    "contributions",
+                    "created_at < ? AND event_type != 'pr_merged'",
+                    (contrib_cutoff,),
+                    existing_tables,
+                )
+                if prune_contributions
+                else 0
+            )
+            # Only prune notifications_sent once a global 'github' cursor is established,
+            # so widening first_sync_activity_window_hours on a cursorless volume cannot replay events.
+            # Also preserve CodeRabbit reminder, pr_reviewed, and recent weekly_digest keys.
+            deleted_notifications = (
+                _batched_delete(
+                    conn,
+                    "notifications_sent",
+                    "sent_at < ? AND event_type NOT IN ('coderabbit_reminder', 'pr_reviewed') "
+                    "AND dedupe_key NOT LIKE 'coderabbit_reminder:%' "
+                    "AND dedupe_key NOT LIKE 'pr_reviewed:%' "
+                    "AND ((event_type != 'weekly_digest' AND dedupe_key NOT LIKE 'weekly_digest:%') "
+                    "OR sent_at < ?)",
+                    (notif_cutoff, weekly_digest_cutoff),
+                    existing_tables,
+                )
+                if has_global_cursor
+                else 0
+            )
+            deleted_expired_claims = _batched_delete(
+                conn,
+                "identity_links",
+                "verified = 0 AND expires_at < ?",
+                (claim_cutoff,),
+                existing_tables,
+            )
+
+        return {
+            "deleted_contributions": deleted_contributions,
+            "deleted_notifications": deleted_notifications,
+            "deleted_expired_claims": deleted_expired_claims,
+        }
+
+
+def _contribution_event_already_stored(
+    conn: sqlite3.Connection, event: ContributionEvent, created_at: str
+) -> bool:
+    """Whether this event repeats one already stored, ignoring mutable payload edits.
+
+    - Single-occurrence item events (``pr_opened``, ``pr_merged``, ``issue_opened``)
+      are keyed by ``(event_type, repo, item_number)``.
+    - Repeatable lifecycle events whose payloads carry mutable fields (``title``,
+      ``state``, ``labels``, ``assignees``) are keyed by
+      ``(event_type, repo, github_user, created_at, item_number)`` so distinct
+      re-closes, re-opens, or multi-assignee events are kept while re-reads after
+      edits are skipped.
+    - Reviews (``pr_reviewed``) are keyed by ``(event_type, repo, review_id, state)``.
+    - All other event types fall through to the payload-based ``dedupe_key``.
+
+    Tradeoff: this keeps the first stored payload for an event and drops later edits.
+    """
+    event_type = event.event_type
+    if event_type in {"pr_opened", "pr_merged"}:
+        pr_number = event.payload.get("pr_number")
+        if pr_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ?
+              AND json_extract(payload_json, '$.pr_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, pr_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type == "issue_opened":
+        issue_number = event.payload.get("issue_number")
+        if issue_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ?
+              AND json_extract(payload_json, '$.issue_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, issue_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type in {"issue_closed", "issue_assigned", "issue_unassigned", "issue_reopened"}:
+        issue_number = event.payload.get("issue_number")
+        if issue_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
+              AND json_extract(payload_json, '$.issue_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, event.github_user, created_at, issue_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type in {"pr_closed", "pr_reopened"}:
+        pr_number = event.payload.get("pr_number")
+        if pr_number is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
+              AND json_extract(payload_json, '$.pr_number') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, event.github_user, created_at, pr_number),
+        ).fetchone()
+        return row is not None
+
+    if event_type == "pr_reviewed":
+        review_id = event.payload.get("review_id")
+        if review_id is None:
+            return False
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ?
+              AND json_extract(payload_json, '$.review_id') = ?
+              AND json_extract(payload_json, '$.state') = ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, review_id, event.payload.get("state")),
+        ).fetchone()
+        return row is not None
+
+    return False
 
 
 def _dedupe_contributions(conn: sqlite3.Connection) -> None:

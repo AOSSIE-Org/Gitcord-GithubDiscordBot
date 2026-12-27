@@ -520,3 +520,16 @@ def test_digest_plain_title_unchanged() -> None:
     line = _digest_line_for_title("fix: handle  `None`\nin parser")
     assert " fix: handle 'None' in parser — open 3 days" in line
 
+
+
+def test_digest_groups_repository_casing_variants() -> None:
+    now = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+    events = [
+        _ev("alice", "pr_opened", "Gitcord", now, pr_number=10),
+        _ev("bob", "issue_opened", "Gitcord", now, issue_number=11),
+        _ev("alice", "pr_merged", "gitcord", now, pr_number=10),
+        _ev("carol", "pr_opened", "Other", now, pr_number=10),
+    ]
+
+    counts = (count_new_prs_still_open(events), build_digest_pulse(events).active_repos)
+    assert counts == (1, 1)

@@ -125,10 +125,10 @@ Gitcord supports **9 notification types** that cover the full GitHub contributio
 
 | Notification Type | Config Flag | Trigger | Recipient | Message | Dedup Key |
 |---|---|---|---|---|---|
-| **Issue Assigned** | `issue_assignment` | Issue assigned to a user | Assignee | 📋 Assigned to you: `[title]` | `issue_assigned:{repo}:{issue_number}:{user}` |
+| **Issue Assigned** | `issue_assignment` | Issue assigned to a user | Assignee | 📋 Assigned to you: `[title]` | `issue_assigned:{repo}:{issue_number}:{user}:{assigned_at}` |
 | **PR Review Requested** | `pr_review_requested` | Reviewer requested on PR | Reviewer | 👀 Review requested: `[title]` | `pr_review_requested:{repo}:{pr_number}:{user}:{reviewer_id}` |
-| **PR Approved** | `pr_review_result` | PR review approved | PR Author | ✅ Approved: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{review_id}:APPROVED` |
-| **Changes Requested** | `pr_review_result` | Changes requested on PR | PR Author | 🔁 Changes requested: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{review_id}:CHANGES_REQUESTED` |
+| **PR Approved** | `pr_review_result` | PR review approved | PR Author | ✅ Approved: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{reviewer}:APPROVED:{commit_id}` |
+| **Changes Requested** | `pr_review_result` | Changes requested on PR | PR Author | 🔁 Changes requested: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{reviewer}:CHANGES_REQUESTED:{commit_id}` |
 | **Review Comment** | `pr_review_comment` | Comment posted on PR review | PR Author | 💬 Review comment: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{review_id}:COMMENT` |
 | **PR Merged** | `pr_merged` | PR merged to main | PR Author | 🎉 Merged: `[title]` | `pr_merged:{repo}:{pr_number}:{user}` |
 | **PR Closed** | `pr_closed` | PR closed without merge | PR Author | 🚫 Closed: `[title]` | `pr_closed:{repo}:{pr_number}:{user}:{closed_at}` |
@@ -534,6 +534,7 @@ All persisted data now stays local in `data_dir`: SQLite (`state.db`, applicatio
 - `/summary` - Contribution metrics (self or another verified contributor)
 - `/open-prs` - List a contributor's open PRs
 - `/pr` - List a contributor's recent PRs grouped by closed / merged / open (`count` N, optional `skip` M)
+- `/reviews` - List open PRs awaiting review (self-lookup for verified users; optional `contributor`, `repo`, `page`; viewing another member's queue is gated via `discord.command_permissions.reviews`, falling back to `assignments.issue_assignees` when omitted)
 - `/unlink` - Remove verified link (cooldown applies)
 
 ### 4.2 Notifications (Verified-Only)
