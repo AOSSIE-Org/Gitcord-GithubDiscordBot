@@ -65,6 +65,8 @@ def test_extract_referenced_issue_numbers_closing_keywords_only() -> None:
     ) == frozenset({12, 34, 56, 78, 90})
     assert extract_referenced_issue_numbers(None) == frozenset()
     assert extract_referenced_issue_numbers("") == frozenset()
+    oversized = "Fixes #" + "9" * 4301 + " and closes #42"
+    assert extract_referenced_issue_numbers(oversized) == frozenset({42})
 
 
 def test_find_duplicates_preserves_unicode_titles() -> None:

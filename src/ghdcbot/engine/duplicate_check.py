@@ -145,14 +145,20 @@ def extract_referenced_issue_numbers(
     found: set[int] = set()
     for match in _LINKED_ISSUE_RE.finditer(text):
         qual_repo, qual_num, url_repo, url_num, plain_num = match.groups()
+        raw_num: str | None = None
         if plain_num is not None:
-            found.add(int(plain_num))
+            raw_num = plain_num
         elif qual_repo is not None and qual_num is not None:
             if expected_repo and qual_repo.lower() == expected_repo:
-                found.add(int(qual_num))
+                raw_num = qual_num
         elif url_repo is not None and url_num is not None:
             if expected_repo and url_repo.lower() == expected_repo:
-                found.add(int(url_num))
+                raw_num = url_num
+        if raw_num is not None:
+            try:
+                found.add(int(raw_num))
+            except ValueError:
+                continue
     return frozenset(found)
 
 
