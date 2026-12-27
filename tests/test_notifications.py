@@ -3955,11 +3955,38 @@ def test_send_notification_for_event_atomic_claim_prevents_duplicate_dm(tmp_path
         created_at=datetime.now(UTC),
         payload={"issue_number": 123, "title": "Fix bug"},
     )
+    # Interlock both threads on the dedupe operations themselves: each read of
+    # the dedupe state returns only after both threads have read it, and both
+    # threads reach the atomic claim together. Against the old
+    # was -> send -> mark implementation both reads observe the unsent key and
+    # both threads send, so this test deterministically fails there; an entry
+    # barrier alone would let one thread finish check-send-mark before the
+    # other checks.
     barrier = Barrier(2)
+    real_notification_sent_at = storage.notification_sent_at
+    real_was_notification_sent = storage.was_notification_sent
+    real_claim_notification_sent = storage.claim_notification_sent
+
+    def _synced_notification_sent_at(dedupe_key: str):
+        result = real_notification_sent_at(dedupe_key)
+        barrier.wait(timeout=10)
+        return result
+
+    def _synced_was_notification_sent(dedupe_key: str) -> bool:
+        result = real_was_notification_sent(dedupe_key)
+        barrier.wait(timeout=10)
+        return result
+
+    def _synced_claim_notification_sent(*args, **kwargs) -> bool:
+        barrier.wait(timeout=10)
+        return real_claim_notification_sent(*args, **kwargs)
+
+    storage.notification_sent_at = _synced_notification_sent_at
+    storage.was_notification_sent = _synced_was_notification_sent
+    storage.claim_notification_sent = _synced_claim_notification_sent
     results: list[bool] = []
 
     def _run() -> None:
-        barrier.wait()
         results.append(
             send_notification_for_event(
                 event, storage, discord_writer, policy, config, "test-org"
@@ -3971,6 +3998,10 @@ def test_send_notification_for_event_atomic_claim_prevents_duplicate_dm(tmp_path
         thread.start()
     for thread in threads:
         thread.join()
+    # Restore the unwrapped storage methods for the assertions below.
+    storage.notification_sent_at = real_notification_sent_at
+    storage.was_notification_sent = real_was_notification_sent
+    storage.claim_notification_sent = real_claim_notification_sent
 
     # Exactly one claimant wins, exactly one DM leaves the bot.
     assert sorted(results) == [False, True]

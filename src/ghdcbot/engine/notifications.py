@@ -175,21 +175,38 @@ def send_notification_for_event(
     if not message:
         return False
 
-    try:
-        claimed = _claim_notification_sent(
-            storage, dedupe_key, event, discord_user_id, config.channel_id, target_github_user
-        )
-    except Exception as exc:
-        logger.warning(
-            "Failed to claim notification dedupe key",
-            exc_info=True,
-            extra={"error": str(exc), "dedupe_key": dedupe_key},
-        )
-        return False
-    if not claimed:
+    # Storages without reversible claim/release support keep the legacy
+    # was -> send -> mark flow so a failed send stays retryable.
+    atomic_claim = _supports_atomic_claim(storage)
+    if atomic_claim:
+        try:
+            claimed = _claim_notification_sent(
+                storage, dedupe_key, event, discord_user_id, config.channel_id, target_github_user
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to claim notification dedupe key",
+                exc_info=True,
+                extra={"error": str(exc), "dedupe_key": dedupe_key},
+            )
+            return False
+        if not claimed:
 
+            logger.info(
+                "Skipping duplicate notification (already claimed)",
+                extra={
+                    "dedupe_key": dedupe_key,
+                    "event_type": event.event_type,
+                    "target_github_user": target_github_user,
+                    "pr_number": event.payload.get("pr_number"),
+                    "review_id": event.payload.get("review_id"),
+                    "review_state": event.payload.get("state"),
+                },
+            )
+            return False
+    elif _was_notification_sent(storage, dedupe_key):
         logger.info(
-            "Skipping duplicate notification (already claimed)",
+            "Skipping duplicate notification",
             extra={
                 "dedupe_key": dedupe_key,
                 "event_type": event.event_type,
@@ -211,12 +228,18 @@ def send_notification_for_event(
     )
 
     if sent:
+        if not atomic_claim:
+            _mark_notification_sent(
+                storage, dedupe_key, event, discord_user_id, config.channel_id, target_github_user
+            )
         # Audit
         _audit_notification(storage, event, discord_user_id, config.channel_id, target_github_user)
         return True
 
-    # Release the claim so a later sync can retry.
-    _release_notification_claim(storage, dedupe_key)
+    # Release the claim so a later sync can retry. Legacy storages never
+    # marked the key, so there is nothing to release.
+    if atomic_claim:
+        _release_notification_claim(storage, dedupe_key)
     return False
 
 
@@ -1898,6 +1921,18 @@ def _was_sent_with_old_key(
     return old_sent_at is not None and old_sent_at >= event.created_at
 
 
+def _supports_atomic_claim(storage: Storage) -> bool:
+    """Return True when storage exposes both atomic claim and release methods.
+
+    Only then is a claim reversible, so callers may record the key before
+    sending. Storages lacking either method must keep the legacy
+    was -> send -> mark flow, where a failed send leaves no key behind.
+    """
+    return callable(getattr(storage, "claim_notification_sent", None)) and callable(
+        getattr(storage, "release_notification_claim", None)
+    )
+
+
 def _claim_notification_sent(
     storage: Storage,
     dedupe_key: str,
@@ -2313,30 +2348,40 @@ def run_coderabbit_reminders(
             created_at=datetime.now(timezone.utc),
             payload={"pr_number": pr_number},
         )
-        try:
-            claimed = _claim_notification_sent(
-                storage, dedupe_key, event, discord_user_id, config.channel_id, author
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to claim CodeRabbit reminder dedupe key",
-                exc_info=True,
-                extra={"error": str(exc), "repo": repo, "pr_number": pr_number},
-            )
-            continue
-        if not claimed:
+        # Storages without reversible claim/release support keep the legacy
+        # was -> send -> mark flow so a failed send stays retryable.
+        atomic_claim = _supports_atomic_claim(storage)
+        if atomic_claim:
+            try:
+                claimed = _claim_notification_sent(
+                    storage, dedupe_key, event, discord_user_id, config.channel_id, author
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to claim CodeRabbit reminder dedupe key",
+                    exc_info=True,
+                    extra={"error": str(exc), "repo": repo, "pr_number": pr_number},
+                )
+                continue
+            if not claimed:
+                continue
+        elif _was_notification_sent(storage, dedupe_key):
             continue
         message = _build_coderabbit_reminder_message(github_org, repo, pr_number, after_hours)
         sent = _send_discord_notification(
             discord_writer, discord_user_id, message, config.channel_id, policy
         )
         if sent:
+            if not atomic_claim:
+                _mark_notification_sent(
+                    storage, dedupe_key, event, discord_user_id, config.channel_id, author
+                )
             sent_count += 1
             logger.info(
                 "Sent CodeRabbit reminder",
                 extra={"repo": repo, "pr_number": pr_number, "github_user": author},
             )
-        else:
+        elif atomic_claim:
             _release_notification_claim(storage, dedupe_key)
     if sent_count > 0:
         logger.info("CodeRabbit reminders sent", extra={"count": sent_count})
