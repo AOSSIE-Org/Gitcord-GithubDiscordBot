@@ -2166,6 +2166,7 @@ class GitHubRestAdapter:
                     "review_id": review.get("id"),
                     "state": review.get("state"),
                     "submitted_at": review.get("submitted_at"),
+                    "commit_id": review.get("commit_id"),
                 }
                 if pr_author:
                     payload["pr_author"] = pr_author
