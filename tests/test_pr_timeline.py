@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -551,6 +551,62 @@ def test_refresh_edits_once_then_skips_unchanged(tmp_path) -> None:
     assert discord.created == [] and discord.sent == [] and discord.dms == []
 
 
+@pytest.mark.parametrize(
+    ("event_type", "initial_status", "pr_state", "merged", "expected_status"),
+    [
+        ("pr_merged", "open", "closed", True, "merged"),
+        ("pr_closed", "open", "closed", False, "closed"),
+        ("pr_reopened", "closed", "open", False, "open"),
+    ],
+)
+def test_refresh_lifecycle_mixed_case(
+    tmp_path, event_type, initial_status, pr_state, merged, expected_status
+) -> None:
+    storage = _storage(tmp_path)
+    _track(storage, status=initial_status)
+    github = FakeGitHub({"pr": _pr(state=pr_state, merged=merged), "timeline": [], "commits": []})
+    discord = FakeDiscord()
+    event = ContributionEvent(
+        github_user="contrib",
+        event_type=event_type,
+        repo=REPO.lower(),
+        created_at=datetime(2026, 9, 30, 5, 40, tzinfo=UTC),
+        payload={"pr_number": 106},
+    )
+
+    assert _run(storage, github, discord, events=[event]) == 1
+    assert github.calls == [(REPO, 106)]
+    assert [(channel, message) for channel, message, _, _ in discord.edits] == [
+        ("chan", "msg106")
+    ]
+    assert storage.get_pr_channel_announcement(REPO, 106)["status"] == expected_status
+    assert storage.list_pr_announcements_needing_refresh(10) == []
+
+
+def test_refresh_mixed_case_ambiguous_alias_skips_but_exact_match_wins(tmp_path) -> None:
+    storage = _storage(tmp_path)
+    _track(storage)
+    storage.save_pr_channel_announcement(
+        repo=REPO.upper(), pr_number=106, channel_id="other", message_id="other106"
+    )
+    github, discord = FakeGitHub(_snapshot()), FakeDiscord()
+    event = ContributionEvent(
+        github_user="contrib",
+        event_type="pr_merged",
+        repo=REPO.lower(),
+        created_at=datetime(2026, 9, 30, 5, 40, tzinfo=UTC),
+        payload={"pr_number": 106},
+    )
+
+    assert _run(storage, github, discord, events=[event]) == 0
+    assert github.calls == [] and discord.edits == []
+    assert _run(storage, github, discord, events=[_merged_event()]) == 1
+    assert github.calls == [(REPO, 106)]
+    assert discord.edits[0][:2] == ("chan", "msg106")
+    assert storage.get_pr_channel_announcement(REPO, 106)["status"] == "merged"
+    assert storage.get_pr_channel_announcement(REPO.upper(), 106)["status"] == "open"
+
+
 def test_refresh_dry_run_keeps_posts_queued_until_writes_allowed(tmp_path) -> None:
     storage = _storage(tmp_path)
     _track(storage)
@@ -612,6 +668,54 @@ def test_refresh_detects_push_from_open_pr_heads(tmp_path) -> None:
     _run(storage, github, discord, events=[], open_prs=[{"repo": REPO, "number": 106, "head_sha": "a2"}])
     assert github.calls == [(REPO, 106)]
     assert discord.edits[-1][3][0]["description"].startswith("🟡 ")
+
+
+def test_refresh_head_observations_mixed_case(tmp_path) -> None:
+    storage = _storage(tmp_path)
+    _track(storage)
+    snapshot = {
+        "pr": _pr(),
+        "timeline": [_review("rev", "APPROVED", "29T09:00:00")],
+        "commits": [_commit("a1", "contrib", "29T08:00:00")],
+    }
+    github, discord = FakeGitHub(snapshot), FakeDiscord()
+    t1 = datetime(2026, 9, 29, 9, 30, tzinfo=UTC)
+    assert storage.observe_pr_heads([(REPO.lower(), 106, "a1")], now=t1) == []
+    assert storage.list_pr_announcements_needing_refresh(10) == []
+
+    snapshot["commits"].append(_commit("a2", "contrib", "29T08:30:00"))
+    assert _run(
+        storage,
+        github,
+        discord,
+        events=[],
+        open_prs=[{"repo": REPO.lower(), "number": 106, "head_sha": "a2"}],
+    ) == 1
+    assert github.calls == [(REPO, 106)]
+    assert discord.edits[0][:2] == ("chan", "msg106")
+    assert discord.edits[-1][3][0]["description"].startswith("🟡 ")
+    assert storage.get_pr_head_observations(REPO, 106) == {"a2": t1}
+
+
+def test_observe_pr_heads_mixed_case_skips_ambiguous_and_closed_exact(tmp_path) -> None:
+    storage = _storage(tmp_path)
+    _track(storage)
+    storage.save_pr_channel_announcement(
+        repo=REPO.upper(), pr_number=106, channel_id="other", message_id="other106", status="merged"
+    )
+    t1 = datetime(2026, 9, 29, 9, tzinfo=UTC)
+    t2 = t1 + timedelta(minutes=10)
+    assert storage.observe_pr_heads([(REPO, 106, "a1")], now=t1) == []
+    assert storage.observe_pr_heads([(REPO.lower(), 106, "a2")], now=t2) == []
+    assert storage.observe_pr_heads([(REPO.upper(), 106, "a2")], now=t2) == []
+    assert storage.list_pr_announcements_needing_refresh(10) == []
+    assert storage.get_pr_head_observations(REPO, 106) == {}
+    assert storage.get_pr_head_observations(REPO.upper(), 106) == {}
+
+    assert storage.observe_pr_heads([(REPO, 106, "a2")], now=t2) == [(REPO, 106)]
+    assert storage.get_pr_head_observations(REPO, 106) == {"a2": t1}
+    rows = storage.list_pr_announcements_needing_refresh(10)
+    assert [(row["repo"], row["pr_number"]) for row in rows] == [(REPO, 106)]
 
 
 def test_preview_is_read_only(tmp_path) -> None:

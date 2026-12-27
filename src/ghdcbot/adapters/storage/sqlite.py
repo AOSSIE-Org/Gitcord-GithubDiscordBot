@@ -953,40 +953,44 @@ class SqliteStorage:
                 ),
             )
 
+    @staticmethod
+    def _find_pr_channel_announcement(
+        conn: sqlite3.Connection, repo: str, pr_number: int
+    ) -> sqlite3.Row | None:
+        """Resolve an exact match first, or a unique case-insensitive alias."""
+        select = "SELECT * FROM pr_channel_announcements"
+        params = (repo, int(pr_number))
+        row = conn.execute(select + " WHERE repo = ? AND pr_number = ?", params).fetchone()
+        if row is not None:
+            return row
+        rows = conn.execute(
+            select + " WHERE repo = ? COLLATE NOCASE AND pr_number = ? LIMIT 2",
+            params,
+        ).fetchall()
+        if len(rows) > 1:
+            # Existing case variants may refer to different Discord messages.
+            logger.warning(
+                "Ambiguous case-insensitive PR announcement for %s#%s", repo, pr_number
+            )
+            return None
+        return rows[0] if rows else None
+
     def get_pr_channel_announcement(self, repo: str, pr_number: int) -> dict | None:
         """Return an exact or unique case-insensitive tracked PR announcement."""
-        select = """
-            SELECT repo, pr_number, channel_id, message_id, status, pr_title, author_github,
-                   created_at, updated_at
-            FROM pr_channel_announcements
-        """
-        params = (repo, int(pr_number))
         with self._connect() as conn:
-            row = conn.execute(select + " WHERE repo = ? AND pr_number = ?", params).fetchone()
-            if row is None:
-                rows = conn.execute(
-                    select + " WHERE repo = ? COLLATE NOCASE AND pr_number = ? LIMIT 2",
-                    params,
-                ).fetchall()
-                if len(rows) > 1:
-                    # Existing case variants may refer to different Discord messages.
-                    logger.warning(
-                        "Ambiguous case-insensitive PR announcement for %s#%s", repo, pr_number
-                    )
-                    return None
-                row = rows[0] if rows else None
+            row = self._find_pr_channel_announcement(conn, repo, pr_number)
         if not row:
             return None
         return {
-            "repo": row[0],
-            "pr_number": row[1],
-            "channel_id": row[2],
-            "message_id": row[3],
-            "status": row[4],
-            "pr_title": row[5],
-            "author_github": row[6],
-            "created_at": row[7],
-            "updated_at": row[8],
+            "repo": row["repo"],
+            "pr_number": row["pr_number"],
+            "channel_id": row["channel_id"],
+            "message_id": row["message_id"],
+            "status": row["status"],
+            "pr_title": row["pr_title"],
+            "author_github": row["author_github"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }
 
     def mark_pr_channel_announcement_status(
@@ -1019,15 +1023,10 @@ class SqliteStorage:
             for repo, pr_number, head_sha in heads:
                 if not head_sha:
                     continue
-                row = conn.execute(
-                    """
-                    SELECT last_head_sha, head_checked_at FROM pr_channel_announcements
-                    WHERE repo = ? AND pr_number = ? AND status = 'open'
-                    """,
-                    (repo, int(pr_number)),
-                ).fetchone()
-                if row is None:
+                row = self._find_pr_channel_announcement(conn, repo, pr_number)
+                if row is None or row["status"] != "open":
                     continue
+                repo = row["repo"]
                 if row["last_head_sha"] and row["last_head_sha"] != head_sha:
                     conn.execute(
                         """
@@ -1071,13 +1070,17 @@ class SqliteStorage:
 
     def mark_pr_announcements_for_refresh(self, keys: Iterable[tuple[str, int]]) -> None:
         with self._connect() as conn:
-            conn.executemany(
-                """
-                UPDATE pr_channel_announcements SET needs_refresh = 1
-                WHERE repo = ? AND pr_number = ?
-                """,
-                [(repo, int(pr_number)) for repo, pr_number in keys],
-            )
+            for repo, pr_number in keys:
+                row = self._find_pr_channel_announcement(conn, repo, pr_number)
+                if row is None:
+                    continue
+                conn.execute(
+                    """
+                    UPDATE pr_channel_announcements SET needs_refresh = 1
+                    WHERE repo = ? AND pr_number = ?
+                    """,
+                    (row["repo"], int(pr_number)),
+                )
 
     def list_pr_announcements_needing_refresh(self, limit: int) -> list[dict]:
         with self._connect() as conn:
