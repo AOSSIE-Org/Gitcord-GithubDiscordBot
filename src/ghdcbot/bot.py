@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -1334,7 +1335,13 @@ def run_bot(config_path: str) -> None:
             # Prefer author-scoped Search API (one query) over scanning every configured repo.
             list_for_author = getattr(github_adapter, "list_open_pull_requests_for_author", None)
             if callable(list_for_author):
-                open_prs = await asyncio.to_thread(list_for_author, github_user, repo=repo_name)
+                # Custom adapters may still use the old signature without repo=.
+                params = inspect.signature(list_for_author).parameters
+                accepts_repo = "repo" in params or any(
+                    p.kind is p.VAR_KEYWORD for p in params.values()
+                )
+                kwargs = {"repo": repo_name} if accepts_repo else {}
+                open_prs = await asyncio.to_thread(list_for_author, github_user, **kwargs)
             else:
                 open_prs = await asyncio.to_thread(
                     lambda: list(github_adapter.list_open_pull_requests())

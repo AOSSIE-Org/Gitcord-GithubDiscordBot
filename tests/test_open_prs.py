@@ -697,3 +697,54 @@ def test_open_prs_command_forwards_repo_to_adapter() -> None:
         asyncio.run(run_with(interaction))
 
     assert calls == [("octocat", "my-repo")]
+
+
+def test_open_prs_command_supports_adapter_without_repo() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from ghdcbot.config.models import (
+        BotConfig,
+        DiscordConfig,
+        GitHubConfig,
+        RepoFilterConfig,
+        RuntimeConfig,
+    )
+
+    config = BotConfig(
+        runtime=RuntimeConfig(
+            data_dir="./data",
+            github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+            discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+            storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+        ),
+        github=GitHubConfig(
+            org="AOSSIE-Org",
+            repos=RepoFilterConfig(mode="allow", names=["my-repo"]),
+        ),
+        discord=DiscordConfig(guild_id="123", token="fake"),
+    )
+    calls: list[tuple[str, None]] = []
+
+    def legacy_list(github_user: str) -> list[dict]:
+        calls.append((github_user, None))
+        return []
+
+    adapter = MagicMock()
+    adapter.list_open_pull_requests_for_author = legacy_list
+    command = _build_open_prs_command(config, adapter)
+    callback = command.callback
+    target = SimpleNamespace(id=12345, mention="<@12345>")
+
+    async def run_with(interaction) -> None:
+        await callback(interaction, target, "my-repo")
+
+    with patch("ghdcbot.bot.resolve_discord_to_github", return_value="octocat"):
+        interaction = MagicMock()
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+        asyncio.run(run_with(interaction))
+
+    assert calls == [("octocat", None)]
+    assert "No open PRs found" in str(interaction.followup.send.call_args)
