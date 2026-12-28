@@ -813,3 +813,36 @@ def test_open_prs_report_warns_when_incomplete(prs: list[dict]) -> None:
     assert "incomplete search results" in report
     assert "No open PRs found" not in report
     assert ("**api**#7" in report) is bool(prs)
+
+
+@pytest.mark.parametrize("name", [".", ".."])
+def test_open_prs_command_rejects_dot_repo_names(name) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from ghdcbot.config.models import (
+        BotConfig, DiscordConfig, GitHubConfig, RepoFilterConfig, RuntimeConfig,
+    )
+
+    config = BotConfig(
+        runtime=RuntimeConfig(
+            data_dir="./data",
+            github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+            discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+            storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+        ),
+        github=GitHubConfig(
+            org="AOSSIE-Org", repos=RepoFilterConfig(mode="deny", names=["blocked"])
+        ),
+        discord=DiscordConfig(guild_id="123", token="fake"),
+    )
+    adapter = MagicMock()
+    command = _build_open_prs_command(config, adapter)
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+
+    asyncio.run(command.callback(interaction, None, name))
+
+    assert "invalid or not allowed" in interaction.followup.send.call_args.args[0]
+    adapter.list_open_pull_requests_for_author.assert_not_called()
