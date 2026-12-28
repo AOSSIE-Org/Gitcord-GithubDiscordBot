@@ -312,3 +312,15 @@ def test_open_prs_search_keeps_incomplete_flag(monkeypatch, incomplete: bool) ->
     prs = adapter.list_open_pull_requests_for_author("alice")
 
     assert prs.incomplete is incomplete
+
+
+@pytest.mark.parametrize(("total", "expected"), [(500, False), (501, True)])
+def test_open_prs_search_flags_page_cap(monkeypatch, total, expected) -> None:
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    item = {"number": 1, "repository_url": "https://api.github.com/repos/AOSSIE-Org/PictoPy"}
+    adapter._client = _SearchMockClient({"total_count": total, "items": [item] * 100})
+
+    prs = adapter.list_open_pull_requests_for_author("alice")
+
+    assert prs.incomplete is expected
