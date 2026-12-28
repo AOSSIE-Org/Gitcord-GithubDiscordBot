@@ -796,6 +796,11 @@ class GitHubRestAdapter:
                     if include_status:
                         row["status"] = _pr_status_from_search_issue(item)
                     results.append(row)
+                if (
+                    page == _GITHUB_SEARCH_MAX_PAGES
+                    and payload.get("total_count", 0) > page * 100
+                ):
+                    incomplete = True
                 if len(items) < 100:
                     break
                 page += 1
