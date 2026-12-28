@@ -824,6 +824,7 @@ class GitHubRestAdapter:
         incomplete = False
         for query in queries:
             page = 1
+            query_items_count = 0
             while page <= _GITHUB_SEARCH_MAX_PAGES:
                 params: dict[str, str | int] = {"q": query, "per_page": 100, "page": page}
                 if sort:
@@ -857,6 +858,15 @@ class GitHubRestAdapter:
                     raise GitHubPaginationError(
                         f"GitHub search returned unreadable JSON for {author}"
                     )
+                if bool(payload.get("incomplete_results", False)):
+                    incomplete = True
+                raw_total_count = payload.get("total_count")
+                total_count = (
+                    int(raw_total_count)
+                    if not isinstance(raw_total_count, bool)
+                    and isinstance(raw_total_count, (int, float))
+                    else 0
+                )
                 items = payload.get("items")
                 if not isinstance(items, list):
                     raise GitHubPaginationError(
@@ -864,6 +874,7 @@ class GitHubRestAdapter:
                     )
                 if not items:
                     break
+                query_items_count += len(items)
                 for item in items:
                     if not isinstance(item, dict):
                         continue
@@ -892,6 +903,12 @@ class GitHubRestAdapter:
                     if include_status:
                         row["status"] = _pr_status_from_search_issue(item)
                     results.append(row)
+                if page == _GITHUB_SEARCH_MAX_PAGES:
+                    if total_count > 0:
+                        if total_count > query_items_count:
+                            incomplete = True
+                    elif len(items) == 100:
+                        incomplete = True
                 if len(items) < 100:
                     break
                 page += 1

@@ -1330,6 +1330,12 @@ def run_bot(config_path: str) -> None:
             return
 
         if repo_name:
+            if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+                await interaction.followup.send(
+                    f"❌ Invalid repository name **{repo_name}**. Enter only the repository name without the owner prefix.",
+                    ephemeral=True,
+                )
+                return
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
             if not is_repo_allowed(repo_filter, repo_name):
                 await interaction.followup.send(

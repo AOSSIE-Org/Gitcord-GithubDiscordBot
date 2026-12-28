@@ -560,8 +560,10 @@ def test_open_prs_command_passes_repo_scope_and_falls_back_for_legacy_adapter(mo
     def _broken_scoped(github_user: str, *, repo: str | None = None):
         raise TypeError("internal adapter failure")
 
-    mock_gh.list_open_pull_requests_for_author = _broken_scoped
+    broken_mock = MagicMock(side_effect=_broken_scoped)
+    mock_gh.list_open_pull_requests_for_author = broken_mock
     asyncio.run(open_prs_cmd.callback(mock_interaction, repo="RepoA"))
+    broken_mock.assert_called_once_with("alice", repo="RepoA")
     assert sent_messages == ["❌ Error fetching open PRs. Please try again later."]
 
     # Incomplete search result (empty or partial) prompts user to retry
@@ -595,3 +597,12 @@ def test_open_prs_command_passes_repo_scope_and_falls_back_for_legacy_adapter(mo
     mock_gh.list_open_pull_requests_for_author = _incomplete_partial
     asyncio.run(open_prs_cmd.callback(mock_interaction, repo="RepoA"))
     assert sent_messages == ["⚠️ GitHub search did not complete; please try again in a moment."]
+
+    # Invalid repository name (e.g. owner/repo) is rejected before calling the adapter
+    sent_messages.clear()
+    invalid_guard = MagicMock()
+    mock_gh.list_open_pull_requests_for_author = invalid_guard
+    asyncio.run(open_prs_cmd.callback(mock_interaction, repo="AOSSIE-Org/RepoA"))
+    invalid_guard.assert_not_called()
+    assert len(sent_messages) == 1
+    assert "without the owner prefix" in sent_messages[0]

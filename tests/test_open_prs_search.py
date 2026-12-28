@@ -338,3 +338,67 @@ def test_list_open_pull_requests_for_author_marks_incomplete_on_search_failure(m
     assert prs == []
     assert prs.incomplete is True
 
+
+def test_list_open_pull_requests_for_author_marks_incomplete_on_incomplete_results_and_cap(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    client = _SearchMockClient(
+        {
+            "total_count": 1,
+            "incomplete_results": True,
+            "items": [
+                {
+                    "number": 15,
+                    "title": "Partial open PR",
+                    "state": "open",
+                    "html_url": "https://github.com/AOSSIE-Org/PictoPy/pull/15",
+                    "created_at": "2026-07-11T10:00:00Z",
+                    "updated_at": "2026-07-12T10:00:00Z",
+                    "repository_url": "https://api.github.com/repos/AOSSIE-Org/PictoPy",
+                    "user": {"login": "alice"},
+                    "pull_request": {},
+                },
+            ],
+        }
+    )
+    adapter._client = client  # type: ignore[assignment]
+    prs = adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
+    assert len(prs) == 1
+    assert prs.incomplete is True
+
+    # Also test hitting _GITHUB_SEARCH_MAX_PAGES (5 pages * 100 items) with total_count > 500
+    import httpx
+
+    def _make_item(n: int) -> dict:
+        return {
+            "number": n,
+            "title": f"PR {n}",
+            "state": "open",
+            "html_url": f"https://github.com/AOSSIE-Org/PictoPy/pull/{n}",
+            "created_at": "2026-07-11T10:00:00Z",
+            "updated_at": "2026-07-12T10:00:00Z",
+            "repository_url": "https://api.github.com/repos/AOSSIE-Org/PictoPy",
+            "user": {"login": "alice"},
+            "pull_request": {},
+        }
+
+    class _CappedClient:
+        def request(self, method: str, path: str, params: dict | None = None, **kwargs: object):
+            page = int((params or {}).get("page", 1))
+            start = (page - 1) * 100 + 1
+            return httpx.Response(
+                200,
+                json={
+                    "total_count": 550,
+                    "incomplete_results": False,
+                    "items": [_make_item(i) for i in range(start, start + 100)],
+                },
+            )
+
+    adapter._client = _CappedClient()  # type: ignore[assignment]
+    capped_prs = adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
+    assert len(capped_prs) == 500
+    assert capped_prs.incomplete is True
+
