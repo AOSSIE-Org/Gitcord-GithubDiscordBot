@@ -385,20 +385,29 @@ def test_list_open_pull_requests_for_author_marks_incomplete_on_incomplete_resul
         }
 
     class _CappedClient:
+        def __init__(self, total_count: int) -> None:
+            self._total_count = total_count
+
         def request(self, method: str, path: str, params: dict | None = None, **kwargs: object):
             page = int((params or {}).get("page", 1))
             start = (page - 1) * 100 + 1
             return httpx.Response(
                 200,
                 json={
-                    "total_count": 550,
+                    "total_count": self._total_count,
                     "incomplete_results": False,
                     "items": [_make_item(i) for i in range(start, start + 100)],
                 },
             )
 
-    adapter._client = _CappedClient()  # type: ignore[assignment]
+    adapter._client = _CappedClient(550)  # type: ignore[assignment]
     capped_prs = adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
     assert len(capped_prs) == 500
     assert capped_prs.incomplete is True
+
+    # Exact 5-page boundary (total_count == 500) is complete
+    adapter._client = _CappedClient(500)  # type: ignore[assignment]
+    exact_prs = adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
+    assert len(exact_prs) == 500
+    assert exact_prs.incomplete is False
 

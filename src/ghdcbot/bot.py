@@ -1380,10 +1380,12 @@ def run_bot(config_path: str) -> None:
 
         prs = list_open_prs_for_author(open_prs, github_user, repo=repo_name)
         if getattr(open_prs, "incomplete", False):
-            await interaction.followup.send(
-                "⚠️ GitHub search did not complete; please try again in a moment.",
-                ephemeral=True,
+            msg = (
+                "⚠️ GitHub search did not complete; please try again in a moment."
+                if repo_name
+                else "⚠️ GitHub search did not complete; try specifying a `repo` or retrying in a moment."
             )
+            await interaction.followup.send(msg, ephemeral=True)
             return
         messages = format_open_prs_messages(
             contributor_mention=target.mention,
@@ -1507,6 +1509,15 @@ def run_bot(config_path: str) -> None:
                 "❌ Error fetching PRs. Please try again later.",
                 ephemeral=True,
             )
+            return
+
+        if getattr(all_prs, "incomplete", False):
+            msg = (
+                "⚠️ GitHub search did not complete; please try again in a moment."
+                if repo_name
+                else "⚠️ GitHub search did not complete; try specifying a `repo` or retrying in a moment."
+            )
+            await interaction.followup.send(msg, ephemeral=True)
             return
 
         scoped = filter_prs_by_repo(all_prs, repo_name)
