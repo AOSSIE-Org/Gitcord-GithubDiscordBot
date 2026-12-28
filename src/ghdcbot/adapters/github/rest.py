@@ -734,6 +734,7 @@ class GitHubRestAdapter:
 
         results: list[dict] = []
         seen: set[tuple[str, object]] = set()
+        incomplete = False
         for query in queries:
             page = 1
             while page <= _GITHUB_SEARCH_MAX_PAGES:
@@ -762,6 +763,8 @@ class GitHubRestAdapter:
                         raise RuntimeError("GitHub search failed for author pull requests")
                     break
                 payload = response.json()
+                if isinstance(payload, dict) and payload.get("incomplete_results"):
+                    incomplete = True
                 items = payload.get("items") if isinstance(payload, dict) else None
                 if not isinstance(items, list) or not items:
                     break
@@ -796,7 +799,7 @@ class GitHubRestAdapter:
                 if len(items) < 100:
                     break
                 page += 1
-        return results
+        return ReviewRequestList(results, incomplete=incomplete)
 
     def get_author_prs_for_inactivity(
         self, github_user: str, *, repo: str

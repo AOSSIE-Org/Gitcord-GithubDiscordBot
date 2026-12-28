@@ -32,17 +32,23 @@ def format_open_prs_report(
     org: str,
     max_items: int = 20,
     repo: str | None = None,
+    incomplete: bool = False,
 ) -> str:
     """Build a Discord message listing open PRs for a contributor."""
     header = f"Open PRs for {contributor_mention} (GitHub: {github_user})"
     repo_name = (repo or "").strip()
     if repo_name:
         header = f"{header} in `{repo_name}`"
+    warning = "⚠️ GitHub returned incomplete search results, so some PRs may be missing."
     if not prs:
+        if incomplete:
+            return f"{header}\n\n{warning}"
         scope = f"`{repo_name}`" if repo_name else "configured repos"
         return f"{header}\n\nNo open PRs found in {scope}."
 
     lines = [header, ""]
+    if incomplete:
+        lines.extend([warning, ""])
     shown = list(prs[:max_items])
     for index, pr in enumerate(shown, start=1):
         repo = pr.get("repo", "?")
@@ -121,6 +127,7 @@ def format_open_prs_messages(
     org: str,
     max_items: int = 20,
     repo: str | None = None,
+    incomplete: bool = False,
     max_chars: int = _MAX_MESSAGE_CHARS,
 ) -> list[str]:
     """Build one or more Discord messages listing open PRs under the length limit."""
@@ -131,6 +138,7 @@ def format_open_prs_messages(
         org=org,
         max_items=max_items,
         repo=repo,
+        incomplete=incomplete,
     )
     return chunk_open_prs_report(report, max_chars=max_chars)
 

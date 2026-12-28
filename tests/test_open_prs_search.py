@@ -301,3 +301,14 @@ def test_open_prs_search_raises_when_github_search_fails(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError):
         adapter.list_open_pull_requests_for_author("alice", repo="PictoPy")
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_open_prs_search_keeps_incomplete_flag(monkeypatch, incomplete: bool) -> None:
+    adapter = GitHubRestAdapter(token="t", org="AOSSIE-Org", api_base="https://api.github.com")
+    adapter._client = _SearchMockClient({"items": [], "incomplete_results": incomplete})  # type: ignore[assignment]
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+
+    prs = adapter.list_open_pull_requests_for_author("alice")
+
+    assert prs.incomplete is incomplete

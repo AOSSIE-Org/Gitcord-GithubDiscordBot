@@ -1364,6 +1364,7 @@ def run_bot(config_path: str) -> None:
             prs=prs,
             org=config.github.org,
             repo=repo_name,
+            incomplete=getattr(open_prs, "incomplete", False),
         )
         for message in messages:
             await interaction.followup.send(
