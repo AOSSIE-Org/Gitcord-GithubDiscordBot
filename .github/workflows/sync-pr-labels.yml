@@ -77,14 +77,16 @@ jobs:
           script: |
             const issueNumber = process.env.ISSUE_NUMBER || '';
             const prNumber = context.payload.pull_request.number;
+            let issueResolved = false;
             
             try {
               // Fetch issue labels
               const issue = await github.rest.issues.get({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                issue_number: parseInt(issueNumber)
+                issue_number: parseInt(issueNumber, 10)
               });
+              issueResolved = true;
               
               const issueLabels = issue.data.labels.map(label => 
                 typeof label === 'string' ? label : label.name
@@ -103,6 +105,25 @@ jobs:
               }
             } catch (error) {
               console.log(`Error fetching issue #${issueNumber}: ${error.message}`);
+            }
+
+            if (issueResolved) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: prNumber,
+                  name: 'no-issue-linked'
+                });
+                console.log('Removed label: no-issue-linked');
+              } catch (e) {
+                const status = e.status ?? e.response?.status;
+                if (status === 404) {
+                  console.log('Label already absent, skipping remove: no-issue-linked');
+                } else {
+                  throw e;
+                }
+              }
             }
 
       - name: Mark no issue linked
