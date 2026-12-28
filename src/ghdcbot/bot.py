@@ -2958,8 +2958,11 @@ def run_bot(config_path: str) -> None:
 def _invalid_repo_name_error(repo_name: str) -> str | None:
     """Return an error message if repo_name is not a bare GitHub repository name."""
     if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+        safe_repo = discord.utils.escape_markdown(repo_name)
+        if len(safe_repo) > 100:
+            safe_repo = safe_repo[:97].rstrip("\\") + "..."
         return (
-            f"❌ Invalid repository name **{repo_name}**. "
+            f"❌ Invalid repository name **{safe_repo}**. "
             "Enter only the repository name without the owner prefix."
         )
     return None

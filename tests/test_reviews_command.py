@@ -1315,7 +1315,13 @@ def test_list_review_requests_drops_affirmatively_removed_assignment(
     assert list(rows) == []
 
 
-def test_reviews_and_pr_commands_reject_invalid_repo_name_before_adapter_call(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "bad_repo",
+    ["AOSSIE-Org/Gitcord", "repo name", "repo$name", ".", "..", "*" * 2000],
+)
+def test_reviews_and_pr_commands_reject_invalid_repo_name_before_adapter_call(
+    monkeypatch, bad_repo: str
+) -> None:
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -1398,13 +1404,15 @@ def test_reviews_and_pr_commands_reject_invalid_repo_name_before_adapter_call(mo
     mock_interaction.response.defer = MagicMock(side_effect=_defer)
     mock_interaction.followup.send = MagicMock(side_effect=_send)
 
-    asyncio.run(commands_by_name["reviews"].callback(mock_interaction, repo="AOSSIE-Org/Gitcord"))
+    asyncio.run(commands_by_name["reviews"].callback(mock_interaction, repo=bad_repo))
     mock_gh.list_review_requests_for_user.assert_not_called()
     assert len(sent_messages) == 1
+    assert len(sent_messages[0]) <= 2000
     assert "without the owner prefix" in sent_messages[0]
 
     sent_messages.clear()
-    asyncio.run(commands_by_name["pr"].callback(mock_interaction, repo="AOSSIE-Org/Gitcord"))
+    asyncio.run(commands_by_name["pr"].callback(mock_interaction, repo=bad_repo))
     mock_gh.list_pull_requests_for_author.assert_not_called()
     assert len(sent_messages) == 1
+    assert len(sent_messages[0]) <= 2000
     assert "without the owner prefix" in sent_messages[0]
