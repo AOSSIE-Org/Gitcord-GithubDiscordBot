@@ -99,16 +99,21 @@ def format_activity_signal(
 
 
 def _parse_created_at(value: Any) -> datetime | None:
-    """Parse created_at from request dict (ISO string or None)."""
+    """Parse created_at from request dict (ISO string, datetime, or None) as UTC."""
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value
-    try:
-        s = str(value).replace("Z", "+00:00")
-        return datetime.fromisoformat(s)
-    except (ValueError, TypeError):
-        return None
+        dt = value
+    else:
+        try:
+            s = str(value).replace("Z", "+00:00")
+            dt = datetime.fromisoformat(s)
+        except (ValueError, TypeError):
+            return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+    
 
 
 def group_pending_requests_by_repo(
