@@ -1312,7 +1312,8 @@ def run_bot(config_path: str) -> None:
         target = interaction.user if contributor is None else contributor
         repo_name = (repo or "").strip() or None
         if repo_name and not (
-            re.fullmatch(r"[A-Za-z0-9_.-]+", repo_name)
+            repo_name not in {".", ".."}
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", repo_name)
             and is_repo_allowed(config.github.repos, repo_name)
         ):
             await interaction.followup.send(
