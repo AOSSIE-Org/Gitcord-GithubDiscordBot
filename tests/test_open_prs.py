@@ -752,7 +752,7 @@ def test_open_prs_command_supports_adapter_without_repo() -> None:
     assert "No open PRs found" in str(interaction.followup.send.call_args)
 
 
-def test_open_prs_command_warns_on_incomeplete_search() -> None:
+def test_open_prs_command_warns_on_incomplete_search() -> None:
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock, patch
