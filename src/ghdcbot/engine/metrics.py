@@ -116,10 +116,15 @@ def get_contribution_metrics(
     period_start: datetime,
     period_end: datetime,
     weights: dict[str, int] | None = None,
+    *,
+    repo: str | None = None,
 ) -> list[UserMetrics]:
     """Compute read-only activity metrics per user for the given window."""
     _ = weights  # deprecated; scoring removed
     events = storage.list_contributions(period_start)
+    if repo:
+        target = repo.casefold()
+        events = [event for event in events if event.repo.casefold() == target]
     return aggregate_contribution_metrics(events, period_start, period_end)
 
 def rank_by_activity(metrics: list[UserMetrics]) -> list[UserMetrics]:
@@ -163,26 +168,30 @@ def build_contribution_summary_message(
     github_user: str,
     *,
     window_days: tuple[int, ...] = (7, 30),
+    repo: str | None = None,
     rank_subject: str = "you're",
     now: datetime | None = None,
 ) -> str:
-    """Build the multi-window /summary body for a GitHub user (rank among all activity)."""
+    """Build the multi-window /summary body for a GitHub user (rank within the selected scope)."""
     end = now or datetime.now(timezone.utc)
     parts: list[str] = []
+    if repo:
+        parts.append(f"**Repository:** `{repo}`")
     metrics_30: list[UserMetrics] | None = None
     for days in window_days:
         start = end - timedelta(days=days)
-        metrics_list = get_contribution_metrics(storage, start, end)
+        metrics_list = get_contribution_metrics(storage, start, end, repo=repo)
         if days == 30:
             metrics_30 = metrics_list
         user_metrics = next((m for m in metrics_list if same_github_user(m.github_user, github_user)), None)
         parts.append(f"**Last {days} days:**\n{format_metrics_summary(user_metrics)}")
     if metrics_30 is None:
-        metrics_30 = get_contribution_metrics(storage, end - timedelta(days=30), end)
+        metrics_30 = get_contribution_metrics(storage, end - timedelta(days=30), end, repo=repo)
     ranked_30 = rank_by_activity(metrics_30)
     rank = get_rank_for_user(ranked_30, github_user)
     if rank is not None:
-        parts.append(f"Top contributors by activity (last 30 days): {rank_subject} #{rank}.")
+        scope = " in this repository" if repo else ""
+        parts.append(f"Top contributors by activity{scope} (last 30 days): {rank_subject} #{rank}.")
     return "\n\n".join(parts)
 
 
