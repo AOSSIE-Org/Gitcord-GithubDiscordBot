@@ -13,12 +13,31 @@ RUNNER_SCRIPT = r"""
 const payload = JSON.parse(process.argv[1]);
 const outputs = {};
 const calls = [];
-const prLabels = new Set(payload.initialLabels);
 const issues = payload.issues || {};
+const labelsByNumber = {};
+
+labelsByNumber[String(payload.prNumber)] = new Set(payload.initialLabels);
+for (const [number, entry] of Object.entries(issues)) {
+  const names = (entry.labels || []).map((label) =>
+    typeof label === 'string' ? label : label.name
+  );
+  labelsByNumber[String(number)] = new Set(names);
+}
+
+const getLabelSet = (number) => {
+  const key = String(number);
+  if (!labelsByNumber[key]) {
+    labelsByNumber[key] = new Set();
+  }
+  return labelsByNumber[key];
+};
 
 const core = {
   setOutput(key, value) {
     outputs[key] = String(value);
+  },
+  error(message) {
+    console.error(message);
   },
 };
 
@@ -50,12 +69,19 @@ const github = {
           err.status = entry.status ?? 500;
           throw err;
         }
-        return { data: { labels: entry.labels || [] } };
+        const data = {
+          labels: Array.from(getLabelSet(issue_number)).map((name) => ({ name })),
+        };
+        if (entry.isPullRequest) {
+          data.pull_request = {};
+        }
+        return { data };
       },
       async addLabels({ issue_number, labels }) {
         calls.push({ method: 'issues.addLabels', issue_number, labels });
+        const target = getLabelSet(issue_number);
         for (const label of labels) {
-          prLabels.add(label);
+          target.add(label);
         }
       },
       async removeLabel({ issue_number, name }) {
@@ -65,12 +91,13 @@ const github = {
           err.status = payload.removeLabelError.status;
           throw err;
         }
-        if (!prLabels.has(name)) {
+        const target = getLabelSet(issue_number);
+        if (!target.has(name)) {
           const err = new Error('Label does not exist');
           err.status = 404;
           throw err;
         }
-        prLabels.delete(name);
+        target.delete(name);
       },
     },
   },
@@ -91,10 +118,21 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     await markFn(github, context, core, { env: {} });
   }
 
+  if (outputs.issue_resolved === 'true') {
+    const removeFn = new AsyncFunction('github', 'context', 'core', 'process', payload.removeScript);
+    await removeFn(github, context, core, { env: {} });
+  }
+
+  const allLabels = {};
+  for (const [key, set] of Object.entries(labelsByNumber)) {
+    allLabels[key] = Array.from(set).sort();
+  }
+
   console.log(JSON.stringify({
     outputs,
     calls,
-    labels: Array.from(prLabels).sort(),
+    labels: allLabels[String(payload.prNumber)],
+    allLabels,
   }));
 })().catch((err) => {
   console.error(err.message);
@@ -103,13 +141,14 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 """
 
 
-def _load_step_scripts() -> tuple[str, str, str]:
+def _load_step_scripts() -> tuple[str, str, str, str]:
     workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
     steps = {step["name"]: step for step in workflow["jobs"]["sync-labels"]["steps"]}
     return (
         steps["Extract linked issue number"]["with"]["script"],
         steps["Apply issue-based labels"]["with"]["script"],
         steps["Mark no issue linked"]["with"]["script"],
+        steps["Remove no-issue-linked label"]["with"]["script"],
     )
 
 
@@ -126,7 +165,7 @@ def _run_issue_label_steps(
     if not node:
         pytest.skip("node is required to execute workflow github-script steps")
 
-    extract_script, apply_script, mark_script = _load_step_scripts()
+    extract_script, apply_script, mark_script, remove_script = _load_step_scripts()
     payload = {
         "action": action,
         "prNumber": pr_number,
@@ -137,6 +176,7 @@ def _run_issue_label_steps(
         "extractScript": extract_script,
         "applyScript": apply_script,
         "markScript": mark_script,
+        "removeScript": remove_script,
     }
     return subprocess.run(
         [node, "-e", RUNNER_SCRIPT, json.dumps(payload)],
@@ -160,7 +200,14 @@ def test_workflow_yaml_and_conditions() -> None:
         "synchronize",
         "edited",
     ]
-    steps = {step["name"]: step for step in workflow["jobs"]["sync-labels"]["steps"]}
+    assert workflow["concurrency"] == {
+        "group": "sync-pr-labels-${{ github.event.pull_request.number }}",
+        "cancel-in-progress": True,
+    }
+    step_list = workflow["jobs"]["sync-labels"]["steps"]
+    step_names = [step["name"] for step in step_list]
+    steps = {step["name"]: step for step in step_list}
+
     assert (
         steps["Apply issue-based labels"]["if"] == "steps.extract-issue.outputs.issue_number != ''"
     )
@@ -169,6 +216,18 @@ def test_workflow_yaml_and_conditions() -> None:
         steps["Apply issue-based labels"]["env"]["ISSUE_NUMBER"]
         == "${{ steps.extract-issue.outputs.issue_number }}"
     )
+    assert (
+        steps["Remove no-issue-linked label"]["if"]
+        == "steps.apply-issue-labels.outputs.issue_resolved == 'true'"
+    )
+    assert step_names.index("Remove no-issue-linked label") > step_names.index("Label sync summary")
+    assert step_names.index("Label sync summary") > step_names.index(
+        "Apply contributor-based labels"
+    )
+    assert step_names.index("Apply contributor-based labels") > step_names.index(
+        "Apply PR size label"
+    )
+    assert step_names.index("Apply PR size label") > step_names.index("Apply file-based labels")
 
 
 def test_open_pr_without_issue_adds_no_issue_linked() -> None:
@@ -199,8 +258,14 @@ def test_edit_pr_with_valid_issue_removes_no_issue_linked() -> None:
     )
     data = _parse_output(edited)
     assert data["outputs"]["issue_number"] == "123"
+    assert data["outputs"]["issue_resolved"] == "true"
     assert data["labels"] == ["bug", "frontend"]
     assert "no-issue-linked" not in data["labels"]
+    assert data["allLabels"]["123"] == ["bug"]
+    remove_calls = [c for c in data["calls"] if c["method"] == "issues.removeLabel"]
+    assert remove_calls == [
+        {"method": "issues.removeLabel", "issue_number": 42, "name": "no-issue-linked"}
+    ]
 
 
 def test_open_pr_with_valid_issue_does_not_add_no_issue_linked() -> None:
@@ -225,7 +290,10 @@ def test_remove_absent_no_issue_linked_does_not_fail() -> None:
     )
     data = _parse_output(result)
     assert data["labels"] == ["tests"]
-    assert any(c["method"] == "issues.removeLabel" for c in data["calls"])
+    remove_calls = [c for c in data["calls"] if c["method"] == "issues.removeLabel"]
+    assert remove_calls == [
+        {"method": "issues.removeLabel", "issue_number": 42, "name": "no-issue-linked"}
+    ]
 
 
 def test_unrelated_labels_preserved_when_removing_no_issue_linked() -> None:
@@ -248,7 +316,39 @@ def test_unresolved_issue_does_not_remove_no_issue_linked() -> None:
     )
     data = _parse_output(result)
     assert data["labels"] == ["documentation", "no-issue-linked"]
+    assert "issue_resolved" not in data["outputs"]
     assert not any(c["method"] == "issues.removeLabel" for c in data["calls"])
+
+
+def test_pr_reference_does_not_copy_labels_or_remove_no_issue_linked() -> None:
+    result = _run_issue_label_steps(
+        action="edited",
+        body="Fixes #123",
+        initial_labels=["no-issue-linked", "documentation"],
+        issues={"123": {"isPullRequest": True, "labels": [{"name": "bug"}]}},
+    )
+    data = _parse_output(result)
+    assert data["outputs"]["issue_number"] == "123"
+    assert "issue_resolved" not in data["outputs"]
+    assert data["labels"] == ["documentation", "no-issue-linked"]
+    assert not any(c["method"] == "issues.addLabels" for c in data["calls"])
+    assert not any(c["method"] == "issues.removeLabel" for c in data["calls"])
+
+
+def test_linked_issue_with_no_issue_linked_does_not_affect_pr_remove_target() -> None:
+    result = _run_issue_label_steps(
+        action="edited",
+        body="Fixes #321",
+        initial_labels=["frontend"],
+        issues={"321": {"labels": [{"name": "no-issue-linked"}]}},
+    )
+    data = _parse_output(result)
+    assert data["allLabels"]["321"] == ["no-issue-linked"]
+    assert data["labels"] == ["frontend"]
+    remove_calls = [c for c in data["calls"] if c["method"] == "issues.removeLabel"]
+    assert remove_calls == [
+        {"method": "issues.removeLabel", "issue_number": 42, "name": "no-issue-linked"}
+    ]
 
 
 def test_non_404_remove_error_fails_step() -> None:
