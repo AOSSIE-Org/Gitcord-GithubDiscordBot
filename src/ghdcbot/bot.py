@@ -1511,15 +1511,6 @@ def run_bot(config_path: str) -> None:
             )
             return
 
-        if getattr(all_prs, "incomplete", False):
-            msg = (
-                "⚠️ GitHub search did not complete; please try again in a moment."
-                if repo_name
-                else "⚠️ GitHub search did not complete; try specifying a `repo` or retrying in a moment."
-            )
-            await interaction.followup.send(msg, ephemeral=True)
-            return
-
         scoped = filter_prs_by_repo(all_prs, repo_name)
         selected = select_recent_prs(scoped, count=n, skip=m)
         messages = format_pr_list_messages(

@@ -302,15 +302,3 @@ def test_pr_list_command_defaults_to_invoking_user() -> None:
     assert "<@88888>" in mock_interaction.followup.send.call_args.args[0]
     assert "has not verified their GitHub identity" in mock_interaction.followup.send.call_args.args[0]
 
-    # 4. When search results are incomplete, sends retry warning instead of formatting partial results
-    from ghdcbot.adapters.github.rest import ReviewRequestList
-
-    mock_gh.list_pull_requests_for_author.return_value = ReviewRequestList([], incomplete=True)
-    mock_interaction.followup.send.reset_mock()
-    with patch("ghdcbot.bot.resolve_discord_to_github", return_value="alice"):
-        asyncio.run(cmd.callback(mock_interaction, None, repo="Gitcord"))
-    mock_interaction.followup.send.assert_called_once_with(
-        "⚠️ GitHub search did not complete; please try again in a moment.",
-        ephemeral=True,
-    )
-
