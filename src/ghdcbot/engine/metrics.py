@@ -132,7 +132,7 @@ def rank_by_activity(metrics: list[UserMetrics]) -> list[UserMetrics]:
             -m.issue_engagement,
             -m.comments,
             -m.issues_opened,
-            m.github_user,
+            (m.github_user or "").strip().lower(),
         ),
     )
 

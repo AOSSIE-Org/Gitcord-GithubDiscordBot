@@ -207,3 +207,22 @@ def test_metrics_merge_casing_variants_of_one_login(tmp_path) -> None:
     assert metrics[0].github_user == "Octo-Cat"
     assert metrics[0].prs_merged == 3
     assert "merged: 3" in build_contribution_summary_message(storage, "octo-cat", now=now)
+
+
+def test_rank_by_activity_breaks_ties_case_insensitively(tmp_path) -> None:
+    """Logins are case-insensitive, so capitalization must not change a rank (#464)."""
+    period_end = datetime(2024, 1, 31, tzinfo=timezone.utc)
+    period_start = period_end - timedelta(days=30)
+
+    def ranks(other_login: str) -> list[str]:
+        storage = SqliteStorage(str(tmp_path / other_login))
+        storage.init_schema()
+        storage.record_contributions([
+            ContributionEvent("alice", "comment", "r", period_end - timedelta(days=1), {}),
+            ContributionEvent(other_login, "comment", "r", period_end - timedelta(days=1), {}),
+        ])
+        metrics = get_contribution_metrics(storage, period_start, period_end, {})
+        return [m.github_user for m in rank_by_activity(metrics)]
+
+    assert ranks("bob") == ["alice", "bob"]
+    assert ranks("Bob") == ["alice", "Bob"]
