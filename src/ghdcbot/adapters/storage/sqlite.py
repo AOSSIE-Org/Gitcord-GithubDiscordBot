@@ -16,6 +16,18 @@ from ghdcbot.core.models import ContributionEvent, ContributionSummary, Score
 logger = logging.getLogger(__name__)
 
 
+# SQLite needs the partial index predicate in the lookup as well. Exclude
+# malformed legacy payloads so they cannot prevent schema initialization.
+_PR_INDEX_PREDICATE = "event_type IN ('pr_opened', 'pr_merged') AND json_valid(payload_json)"
+_PR_EXISTS_SQL = f"""
+    SELECT 1 FROM contributions
+    WHERE event_type = ? AND repo = ?
+      AND {_PR_INDEX_PREDICATE}
+      AND json_extract(payload_json, '$.pr_number') = ?
+    LIMIT 1
+"""
+
+
 class SqliteStorage:
     def __init__(self, data_dir: str, *, read_only: bool = False) -> None:
         self._db_path = Path(data_dir) / "state.db"
@@ -2418,15 +2430,7 @@ def _contribution_event_already_stored(
         pr_number = event.payload.get("pr_number")
         if pr_number is None:
             return False
-        row = conn.execute(
-            """
-            SELECT 1 FROM contributions
-            WHERE event_type = ? AND repo = ?
-              AND json_extract(payload_json, '$.pr_number') = ?
-            LIMIT 1
-            """,
-            (event_type, event.repo, pr_number),
-        ).fetchone()
+        row = conn.execute(_PR_EXISTS_SQL, (event_type, event.repo, pr_number)).fetchone()
         return row is not None
 
     if event_type == "issue_opened":
@@ -2545,6 +2549,11 @@ def _dedupe_contributions(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_contributions_event_repo "
         "ON contributions (event_type, repo)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_contributions_pr_number "
+        "ON contributions (event_type, repo, json_extract(payload_json, '$.pr_number')) "
+        f"WHERE {_PR_INDEX_PREDICATE}"
     )
 
 
