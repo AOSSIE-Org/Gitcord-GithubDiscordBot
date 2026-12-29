@@ -86,6 +86,7 @@ from ghdcbot.engine.pr_status import (
     is_repo_allowed,
     resolve_repo_for_pr,
     sanitize_discord_title,
+    validate_repo_access,
 )
 from ghdcbot.engine.repo_health import (
     compute_repo_health,
@@ -1402,11 +1403,9 @@ def run_bot(config_path: str) -> None:
 
         if repo_name:
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
-            if not is_repo_allowed(repo_filter, repo_name):
-                await interaction.followup.send(
-                    f"❌ Repository **{repo_name}** is not allowed by Gitcord configuration.",
-                    ephemeral=True,
-                )
+            repo_error = validate_repo_access(repo_filter, repo_name)
+            if repo_error:
+                await interaction.followup.send(repo_error, ephemeral=True)
                 return
 
         try:
@@ -1526,11 +1525,9 @@ def run_bot(config_path: str) -> None:
         repo_name = (repo or "").strip() or None
         if repo_name:
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
-            if not is_repo_allowed(repo_filter, repo_name):
-                await interaction.followup.send(
-                    f"❌ Repository **{repo_name}** is not allowed by Gitcord configuration.",
-                    ephemeral=True,
-                )
+            repo_error = validate_repo_access(repo_filter, repo_name)
+            if repo_error:
+                await interaction.followup.send(repo_error, ephemeral=True)
                 return
         page_num = int(page) if page is not None else 1
         logger.info(
@@ -2062,11 +2059,9 @@ def run_bot(config_path: str) -> None:
         cleaned_repo = repo.strip() if repo and repo.strip() else None
         if cleaned_repo is not None:
             repo_filter = cfg_get(cfg_get(config, "github"), "repos")
-            if not is_repo_allowed(repo_filter, cleaned_repo):
-                await interaction.response.send_message(
-                    f"❌ Repository **{cleaned_repo}** is not allowed by Gitcord configuration.",
-                    ephemeral=True,
-                )
+            repo_error = validate_repo_access(repo_filter, cleaned_repo)
+            if repo_error:
+                await interaction.response.send_message(repo_error, ephemeral=True)
                 return
 
         if pr_number is not None:
@@ -2138,12 +2133,11 @@ def run_bot(config_path: str) -> None:
         days: app_commands.Range[int, 7, 180] = 30,
     ) -> None:
         clean_repo = repo.strip() if isinstance(repo, str) and repo.strip() else None
-        if clean_repo and not is_repo_allowed(getattr(config.github, "repos", None), clean_repo):
-            await interaction.response.send_message(
-                f"❌ Repository `{clean_repo}` is not allowed by Gitcord configuration.",
-                ephemeral=True,
-            )
-            return
+        if clean_repo:
+            repo_error = validate_repo_access(getattr(config.github, "repos", None), clean_repo)
+            if repo_error:
+                await interaction.response.send_message(repo_error, ephemeral=True)
+                return
         await interaction.response.defer(ephemeral=True)
         report = await asyncio.to_thread(
             compute_repo_health,
@@ -2876,12 +2870,11 @@ def run_bot(config_path: str) -> None:
             await interaction.followup.send("❌ GitHub organization not configured.", ephemeral=True)
             return
 
+        repo = repo.strip()
         repo_filter = getattr(getattr(config, "github", None), "repos", None)
-        if not is_repo_allowed(repo_filter, repo):
-            await interaction.followup.send(
-                f"❌ Repository **{repo}** is not allowed by Gitcord configuration.",
-                ephemeral=True,
-            )
+        repo_error = validate_repo_access(repo_filter, repo)
+        if repo_error:
+            await interaction.followup.send(repo_error, ephemeral=True)
             return
 
         from ghdcbot.engine.issue_assignment import fetch_issue_context, build_assignment_confirmation_embed

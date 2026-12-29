@@ -10,6 +10,7 @@ from ghdcbot.engine.issue_assignment import resolve_github_to_discord
 from ghdcbot.engine.pr_status import (
     get_configured_repo_names,
     is_repo_allowed,
+    validate_repo_access,
 )
 
 _MAX_MESSAGE_CHARS = 1900
@@ -300,8 +301,9 @@ def resolve_repo_for_issue(
     # 1. Explicit repo argument
     if repo and repo.strip():
         cleaned = repo.strip()
-        if not is_repo_allowed(repo_filter, cleaned):
-            return None, f"❌ Repository **{cleaned}** is not allowed by Gitcord configuration."
+        err = validate_repo_access(repo_filter, cleaned)
+        if err:
+            return None, err
         return cleaned, None
 
     # Available configured repos

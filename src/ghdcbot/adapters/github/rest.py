@@ -16,6 +16,7 @@ from ghdcbot.adapters.github.app_auth import build_github_httpx_client, token_mi
 from ghdcbot.config.loader import get_active_config
 from ghdcbot.config.models import RepoFilterConfig
 from ghdcbot.core.models import ContributionEvent
+from ghdcbot.core.validation import normalize_github_path_segment
 
 
 @dataclass(frozen=True)
@@ -248,6 +249,20 @@ class GitHubRestAdapter:
                 yield
         finally:
             local.deadline = prev
+
+    def _validated_owner_repo(
+        self, owner: str | None, repo: str | None
+    ) -> tuple[str, str] | None:
+        """Return normalized ``(owner, repo)`` or None when either is an invalid segment."""
+        owner_clean = normalize_github_path_segment(self._org if owner is None else owner)
+        repo_clean = normalize_github_path_segment(repo)
+        if owner_clean is None or repo_clean is None:
+            self._logger.warning(
+                "Rejected invalid GitHub repository target",
+                extra={"owner": owner, "repo": repo},
+            )
+            return None
+        return owner_clean, repo_clean
 
     def _remaining_deadline_seconds(self) -> float | None:
         local = getattr(self, "_deadline_local", None)
@@ -520,13 +535,14 @@ class GitHubRestAdapter:
 
         repo_name = (repo or "").strip()
         if repo_name:
-            if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+            validated_repo = normalize_github_path_segment(repo_name)
+            if validated_repo is None:
                 return ReviewRequestList([])
-            if allowed_lower is not None and repo_name.lower() not in allowed_lower:
+            if allowed_lower is not None and validated_repo.lower() not in allowed_lower:
                 return ReviewRequestList([])
-            if repo_name.lower() in denied_lower:
+            if validated_repo.lower() in denied_lower:
                 return ReviewRequestList([])
-            scope = f"repo:{self._org}/{repo_name}"
+            scope = f"repo:{self._org}/{validated_repo}"
         else:
             scope = f"org:{self._org}"
 
@@ -631,7 +647,7 @@ class GitHubRestAdapter:
             seen.clear()
             search_capped = False
             for target_repo in sorted(allowed_names):
-                target_clean = target_repo.strip()
+                target_clean = normalize_github_path_segment(target_repo)
                 if not target_clean or target_clean.lower() in denied_lower:
                     continue
                 repo_query = f"is:pr is:open review-requested:{user} repo:{self._org}/{target_clean}"
@@ -794,11 +810,14 @@ class GitHubRestAdapter:
 
         repo_name = (repo or "").strip()
         if repo_name:
-            if allowed_lower is not None and repo_name.lower() not in allowed_lower:
+            validated_repo = normalize_github_path_segment(repo_name)
+            if validated_repo is None:
                 return []
-            if repo_name.lower() in denied_lower:
+            if allowed_lower is not None and validated_repo.lower() not in allowed_lower:
                 return []
-            scope = f"repo:{self._org}/{repo_name}"
+            if validated_repo.lower() in denied_lower:
+                return []
+            scope = f"repo:{self._org}/{validated_repo}"
         else:
             scope = f"org:{self._org}"
 
@@ -882,7 +901,7 @@ class GitHubRestAdapter:
         or None if GitHub search fails (to prevent false-positive inactivity flags).
         """
         author = (github_user or "").strip()
-        repo_name = (repo or "").strip()
+        repo_name = normalize_github_path_segment(repo)
         if not author or not repo_name:
             return []
 
@@ -944,11 +963,11 @@ class GitHubRestAdapter:
 
         Returns 'admin', 'maintain', 'write', 'triage', 'read', 'none', or None on error.
         """
-        user = (username or "").strip()
-        repo_name = (repo or "").strip()
-        if not user or not repo_name:
+        user = normalize_github_path_segment(username)
+        validated = self._validated_owner_repo(owner, repo)
+        if not user or validated is None:
             return None
-        org = owner or self._org
+        org, repo_name = validated
         response = self._request(
             "GET",
             f"/repos/{org}/{repo_name}/collaborators/{user}/permission",
@@ -1012,6 +1031,10 @@ class GitHubRestAdapter:
 
         Returns the created issue dict (with number, html_url, etc.) on success, None on failure.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
         path = f"/repos/{owner}/{repo}/issues"
         payload = {"title": title, "body": body}
         if labels:
@@ -1085,6 +1108,10 @@ class GitHubRestAdapter:
         Returns:
             True if assignment succeeded, False otherwise.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return False
+        owner, repo = validated
         # Log exact assignee being sent to GitHub
         self._logger.info(
             "Assigning issue to GitHub user",
@@ -1197,6 +1224,10 @@ class GitHubRestAdapter:
         Returns:
             True if unassignment succeeded, False otherwise.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return False
+        owner, repo = validated
         try:
             response = self._client.request(
                 "DELETE",
@@ -1322,7 +1353,10 @@ class GitHubRestAdapter:
 
     def request_review(self, repo: str, pr_number: int, reviewer: str) -> None:
         """Request a review on a pull request from the given reviewer (GitHub login)."""
-        owner = self._org
+        validated = self._validated_owner_repo(self._org, repo)
+        if validated is None:
+            return
+        owner, repo = validated
         self._logger.info(
             "Requesting PR review",
             extra={"owner": owner, "repo": repo, "pr_number": pr_number, "reviewer": reviewer},
@@ -1368,6 +1402,10 @@ class GitHubRestAdapter:
         callers keep their SQLite dedupe claim for uncertain outcomes, except
         ConnectTimeout which indicates the request was not sent.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return False
+        owner, repo = validated
         path = f"/repos/{owner}/{repo}/issues/{issue_number}/comments"
         try:
             self._increment_sync_request_count()
@@ -1442,6 +1480,10 @@ class GitHubRestAdapter:
         """
         if limit <= 0:
             return []
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
 
         issues: list[dict] = []
         page_size = max(1, min(per_page, 100))
@@ -1477,6 +1519,10 @@ class GitHubRestAdapter:
 
         Returns PR dict or None if not found/accessible.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
         response = self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}", params={})
         if response and response.status_code == 200:
             return response.json()
@@ -1489,6 +1535,10 @@ class GitHubRestAdapter:
 
         Returns list of review dicts, or None if the request failed or was incomplete.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
         try:
             reviews = ReviewList()
             for page in self._paginate(
@@ -1517,7 +1567,10 @@ class GitHubRestAdapter:
         Returns None when any part cannot be read completely, so callers never render a
         partial history.
         """
-        owner = self._org
+        validated = self._validated_owner_repo(self._org, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
         pr = self.get_pull_request(owner, repo, pr_number)
         if not pr:
             return None
@@ -1556,6 +1609,10 @@ class GitHubRestAdapter:
         Returns list of comment dicts (each has user.login, created_at, id, body, etc.).
         Returns None on error.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
         try:
             comments: list[dict] = []
             for page in self._paginate(
@@ -1580,6 +1637,10 @@ class GitHubRestAdapter:
         Returns list of comment dicts (each has user.login, created_at, id, body, etc.).
         Returns None on error.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
         try:
             comments: list[dict] = []
             for page in self._paginate(
@@ -1883,8 +1944,13 @@ class GitHubRestAdapter:
         can preserve known failures without treating the result as complete.
         Note: Requires 'checks:read' permission for private repos.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        sha_clean = normalize_github_path_segment(head_sha)
+        if validated is None or sha_clean is None:
+            return None
+        owner, repo = validated
         check_runs: list[dict] = []
-        path = f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs"
+        path = f"/repos/{owner}/{repo}/commits/{sha_clean}/check-runs"
         page = 1
 
         def _incomplete_result() -> list[dict] | None:
@@ -1931,6 +1997,10 @@ class GitHubRestAdapter:
         Returns issue dict or None if not found/accessible.
         Note: GitHub API uses /issues/{number} for both issues and PRs.
         """
+        validated = self._validated_owner_repo(owner, repo)
+        if validated is None:
+            return None
+        owner, repo = validated
         response = self._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}", params={})
         if response and response.status_code == 200:
             return response.json()
@@ -3448,21 +3518,26 @@ def _issue_payload(issue: dict) -> dict:
 
 
 def _repo_name_from_search_issue(item: dict, org: str) -> str | None:
-    """Extract short repo name from a Search API issue/PR item."""
+    """Extract short repo name from a Search API issue/PR item scoped to ``org``."""
+    org_clean = (org or "").strip().lower()
     repository_url = item.get("repository_url")
     if isinstance(repository_url, str) and repository_url:
         # https://api.github.com/repos/{org}/{repo}
         parts = repository_url.rstrip("/").split("/")
         if len(parts) >= 2:
-            return parts[-1]
+            owner_part, repo_part = parts[-2], parts[-1]
+            if not org_clean or owner_part.lower() == org_clean:
+                return normalize_github_path_segment(repo_part)
+            return None
     html_url = item.get("html_url")
-    if isinstance(html_url, str) and html_url:
+    if isinstance(html_url, str) and html_url and org_clean:
         # https://github.com/{org}/{repo}/pull/{n}
-        marker = f"github.com/{org}/"
-        idx = html_url.find(marker)
+        lower_url = html_url.lower()
+        marker = f"github.com/{org_clean}/"
+        idx = lower_url.find(marker)
         if idx >= 0:
             rest = html_url[idx + len(marker) :]
-            return rest.split("/", 1)[0] or None
+            return normalize_github_path_segment(rest.split("/", 1)[0])
     return None
 
 

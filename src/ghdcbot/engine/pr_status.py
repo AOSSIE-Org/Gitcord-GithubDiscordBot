@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
+from ghdcbot.core.validation import is_valid_github_repo_name
 from ghdcbot.engine.notifications import _sanitize_discord_title, is_completed_checklist_only
 from ghdcbot.engine.pr_context import current_review_states
 
@@ -36,7 +37,9 @@ RESOLVE_REPO_MAX_CONCURRENCY = 5
 
 
 def is_repo_allowed(repo_filter: Any, repo_name: str) -> bool:
-    """Check whether a repository is permitted by the configured RepoFilterConfig."""
+    """Check whether a repository is valid and permitted by the configured RepoFilterConfig."""
+    if not is_valid_github_repo_name(repo_name):
+        return False
     if not repo_filter:
         return True
     if isinstance(repo_filter, dict):
@@ -52,6 +55,16 @@ def is_repo_allowed(repo_filter: Any, repo_name: str) -> bool:
     if mode == "deny":
         return candidate not in filter_names
     return True
+
+
+def validate_repo_access(repo_filter: Any, repo_name: str) -> str | None:
+    """Return a user-facing error message if ``repo_name`` is invalid or disallowed."""
+    cleaned = repo_name.strip() if isinstance(repo_name, str) else ""
+    if not is_valid_github_repo_name(cleaned):
+        return "❌ Invalid repository name format."
+    if not is_repo_allowed(repo_filter, cleaned):
+        return f"❌ Repository **{cleaned}** is not allowed by Gitcord configuration."
+    return None
 
 
 def get_configured_repo_names(config: Any) -> list[str]:
@@ -175,8 +188,9 @@ async def resolve_repo_for_pr(
     # Case 1: User explicitly provided repo
     if repo and repo.strip():
         cleaned = repo.strip()
-        if not is_repo_allowed(repo_filter, cleaned):
-            return None, f"❌ Repository **{cleaned}** is not allowed by Gitcord configuration."
+        err = validate_repo_access(repo_filter, cleaned)
+        if err:
+            return None, err
         return cleaned, None
 
     # Case 2: Auto-detect from Gitcord config

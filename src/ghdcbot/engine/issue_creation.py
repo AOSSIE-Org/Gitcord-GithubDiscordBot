@@ -6,8 +6,8 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-_ORG_NAME_RE = re.compile(r"^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
-_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+from ghdcbot.core.validation import GITHUB_ORG_NAME_RE as _ORG_NAME_RE
+from ghdcbot.core.validation import GITHUB_REPO_NAME_RE as _REPO_NAME_RE
 
 
 def _escape_discord_link_text(text: str) -> str:
