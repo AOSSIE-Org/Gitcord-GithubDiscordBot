@@ -380,6 +380,47 @@ class TestRepoHealthAnalytics:
         suggestions = asyncio.run(get_repo_suggestions(cfg, adapter, "git"))
         assert suggestions == ["Gitcord"]
 
+    def test_compute_repo_health_excludes_pr_review_requested_from_retention_and_active_repos(
+        self, tmp_path
+    ) -> None:
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        now = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+
+        events = [
+            # Prior pr_review_requested must not make alice a returning contributor
+            ContributionEvent(
+                "alice",
+                "pr_review_requested",
+                "Gitcord",
+                now - timedelta(days=45),
+                {"pr_number": 1, "requested_by": "mentor"},
+            ),
+            ContributionEvent(
+                "alice",
+                "pr_opened",
+                "Gitcord",
+                now - timedelta(days=2),
+                {"pr_number": 2},
+            ),
+            # In-window pr_review_requested alone must not make bob active
+            # or mark QuietRepo as an active repo
+            ContributionEvent(
+                "bob",
+                "pr_review_requested",
+                "QuietRepo",
+                now - timedelta(days=1),
+                {"pr_number": 3, "requested_by": "mentor"},
+            ),
+        ]
+        storage.record_contributions(events)
+
+        report = compute_repo_health(storage, org="AOSSIE-Org", days=30, now=now)
+        assert report.new_contributors == 1
+        assert report.returning_contributors == 0
+        assert report.retention_rate == pytest.approx(0.0)
+        assert report.active_repos == 1
+
     def test_list_org_repo_names_recovers_cache_after_earlier_incomplete_listing(
         self, monkeypatch
     ) -> None:

@@ -18,7 +18,9 @@ if TYPE_CHECKING:
 
 _MAX_PAIRING_LOOKBACK_DAYS = 90
 _MAX_TOTAL_LOOKBACK_DAYS = 365
-_RECIPIENT_ONLY_EVENT_TYPES = frozenset({"issue_assigned", "issue_unassigned"})
+_RECIPIENT_ONLY_EVENT_TYPES = frozenset(
+    {"issue_assigned", "issue_unassigned", "pr_review_requested"}
+)
 _SYNTHETIC_AUTHOR_LOGINS = frozenset({"<deleted>", "unknown"})
 _MIN_LATENCY_SAMPLES_FOR_CONFIDENCE = 3
 
@@ -231,7 +233,7 @@ def compute_repo_health(
 
         # In-window counters
         repo_norm = (event.repo or "").strip().lower()
-        if repo_norm:
+        if repo_norm and event.event_type not in _RECIPIENT_ONLY_EVENT_TYPES:
             repos_seen.add(repo_norm)
         if is_contributing_human:
             window_human_users.add(actor_lower)
