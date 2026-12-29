@@ -167,7 +167,11 @@ def build_contribution_summary_message(
     now: datetime | None = None,
 ) -> str:
     """Build the multi-window /summary body for a GitHub user (rank among all activity)."""
-    end = now or datetime.now(timezone.utc)
+    end = now if now is not None else datetime.now(timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    else:
+        end = end.astimezone(timezone.utc)
     parts: list[str] = []
     metrics_30: list[UserMetrics] | None = None
     for days in window_days:
