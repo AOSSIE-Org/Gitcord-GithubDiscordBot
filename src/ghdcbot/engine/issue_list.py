@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
+from ghdcbot.engine.discord_text import sanitize_discord_text
 from ghdcbot.engine.issue_assignment import resolve_github_to_discord
 from ghdcbot.engine.pr_status import (
     get_configured_repo_names,
@@ -103,13 +104,13 @@ def format_single_issue_entry(
     - Labels (if any)
     """
     number = issue.get("number", "?")
-    title = (issue.get("title") or "No title").strip()
+    title = sanitize_discord_text((issue.get("title") or "No title").strip() or "No title")
     url = issue.get("html_url") or f"https://github.com/{org}/{repo}/issues/{number}"
     suppressed_url = _suppress_discord_embed(str(url))
 
     # Author resolution
     author = (issue.get("user") or {}).get("login") or "unknown"
-    author_display = author
+    author_display = sanitize_discord_text(author)
     if github_to_discord is not None:
         discord_id = github_to_discord.get(author.strip().removeprefix("@").strip().lower())
         if discord_id:
@@ -126,7 +127,7 @@ def format_single_issue_entry(
     # Labels
     raw_labels = issue.get("labels") or []
     label_names = [
-        lbl.get("name")
+        sanitize_discord_text(lbl.get("name"))
         for lbl in raw_labels
         if isinstance(lbl, dict) and lbl.get("name")
     ]
@@ -244,7 +245,7 @@ def format_issue_list_messages(
             shown_label = label
             if len(shown_label) > _MAX_LABEL_DISPLAY_CHARS:
                 shown_label = shown_label[: _MAX_LABEL_DISPLAY_CHARS - 1] + "…"
-            filters.append(f"label **{shown_label}**")
+            filters.append(f"label **{sanitize_discord_text(shown_label)}**")
         if unassigned:
             filters.append("no assignee")
         if filters:

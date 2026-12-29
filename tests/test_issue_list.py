@@ -1083,3 +1083,46 @@ def test_resolve_repo_for_issue_falls_back_to_parent_channel_in_thread(monkeypat
     assert err_conflict is None
     assert resolved_conflict == "repo-b"
 
+
+def test_format_issue_list_sanitizes_markdown_bleed_and_mentions() -> None:
+    """Unclosed backticks/bold/links/mentions in one issue must not bleed into later issues."""
+    from ghdcbot.engine.issue_list import format_issue_list_messages
+
+    issues = [
+        {
+            "number": 4,
+            "title": "@everyone @here <@&123456> **unclosed bold `unclosed code [link](https://example.com)",
+            "html_url": "https://github.com/org/repo/issues/4",
+            "user": {"login": "alice"},
+            "comments": 0,
+            "labels": [{"name": "[evil](https://evil.example)"}],
+        },
+        {
+            "number": 1,
+            "title": "Normal issue",
+            "html_url": "https://github.com/org/repo/issues/1",
+            "user": {"login": "bob"},
+            "comments": 1,
+            "labels": [{"name": "bug"}],
+        },
+    ]
+
+    messages = format_issue_list_messages(issues, org="org", repo="repo")
+    text = "\n".join(messages)
+
+    # Issue #4 title is escaped so unclosed ` and ** do not bleed into #1
+    assert "\\`unclosed code" in text
+    assert "\\*\\*unclosed bold" in text
+    assert "\\[link\\]\\(https://example.com\\)" in text
+    assert "\\[evil\\]\\(https://evil.example\\)" in text
+    # Mentions are neutralized
+    assert "@everyone" not in text
+    assert "@here" not in text
+    assert "<@&123456>" not in text
+    assert "@\u200beveryone" in text
+    assert "@\u200bhere" in text
+    assert "<\u200b@&123456\\>" in text
+    # Issue #1 remains intact as a clickable link and bold title
+    assert "• [#1](<https://github.com/org/repo/issues/1>) — **Normal issue**" in text
+
+
