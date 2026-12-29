@@ -43,14 +43,22 @@ class SyncSession(AbstractContextManager["SyncSession"]):
     """Lifecycle logging for a single run-once or /sync execution."""
 
     _EVENT_SUMMARY_TYPES = (
-        "issue_opened",
-        "issue_assigned",
-        "issue_unassigned",
-        "issue_closed",
-        "pr_opened",
-        "pr_merged",
-        "pr_reviewed",
-    )
+         "issue_opened",
+         "issue_assigned",
+         "issue_unassigned",
+         "issue_closed",
+         "issue_reopened",
+         "pr_opened",
+         "pr_merged",
+         "pr_reviewed",
+         "pr_closed",
+         "pr_reopened",
+         "pr_reverted",
+         "pr_merged_with_failed_ci",
+         "comment",
+         "helpful_comment",
+     )
+
 
     def __init__(self) -> None:
         self.sync_id = generate_sync_id()

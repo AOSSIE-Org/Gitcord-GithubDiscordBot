@@ -162,6 +162,37 @@ def test_log_event_summary_handles_missing_event_type(caplog) -> None:
     assert summary[0].issue_opened == 1
     assert summary[0].unknown == 1
 
+def test_log_event_summary_tracks_all_valid_event_types(caplog) -> None:
+    event_types = (
+        "pr_closed",
+        "pr_reopened",
+        "issue_reopened",
+        "comment",
+        "helpful_comment",
+        "pr_reverted",
+        "pr_merged_with_failed_ci",
+    )
+    events = [
+        ContributionEvent(
+            event_type=event_type,
+            user="alice",
+            repo="repo",
+            created_at=datetime(2026, 6, 1, tzinfo=timezone.utc),
+            payload={},
+        )
+        for event_type in event_types
+    ]
+    caplog.set_level(logging.INFO, logger="Orchestrator")
+
+    with SyncSession() as sync:
+        sync.log_event_summary(events)
+
+    summary = [r for r in caplog.records if getattr(r, "event", None) == "github_event_summary"]
+    assert len(summary) == 1
+    for event_type in event_types:
+        assert getattr(summary[0], event_type) == 1
+    assert not hasattr(summary[0], "unknown")
+
 
 def test_sync_session_logs_failed(caplog) -> None:
     caplog.set_level(logging.ERROR, logger="Orchestrator")
