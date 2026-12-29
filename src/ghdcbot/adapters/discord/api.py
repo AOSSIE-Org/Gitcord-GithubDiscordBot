@@ -65,7 +65,11 @@ class DiscordApiAdapter:
             )
             return None
 
-        role_lookup = {role["id"]: role["name"] for role in roles}
+        role_lookup = {
+            role["id"]: role.get("name", "")
+            for role in roles
+            if isinstance(role, dict) and isinstance(role.get("id"), str)
+        }
         member_roles: dict[str, list[str]] = {}
         missing_role_ids: set[str] = set()
         for member in members:
@@ -102,7 +106,11 @@ class DiscordApiAdapter:
         roles, roles_ok = self._list_roles()
         if not roles_ok:
             return []
-        role_lookup = {role["id"]: role["name"] for role in roles}
+        role_lookup = {
+            role["id"]: role.get("name", "")
+            for role in roles
+            if isinstance(role, dict) and isinstance(role.get("id"), str)
+        }
         response = self._request(
             "GET", f"/guilds/{self._guild_id}/members/{discord_user_id}"
         )
@@ -112,8 +120,28 @@ class DiscordApiAdapter:
                 extra={"guild_id": self._guild_id, "user_id": discord_user_id},
             )
             return []
-        member = response.json()
-        role_names = [role_lookup.get(role_id, "") for role_id in member.get("roles", [])]
+        member = self._parse_json_dict(
+            response,
+            context="Discord member roles lookup",
+            extra={"guild_id": self._guild_id, "user_id": discord_user_id},
+        )
+        if member is None:
+            return []
+        member_roles = member.get("roles", [])
+        if not isinstance(member_roles, list) or any(
+            not isinstance(role_id, str) or not role_id.strip()
+            for role_id in member_roles
+        ):
+            self._logger.warning(
+                "Discord member roles lookup returned invalid roles field",
+                extra={
+                    "guild_id": self._guild_id,
+                    "user_id": discord_user_id,
+                    "roles_type": type(member_roles).__name__,
+                },
+            )
+            return []
+        role_names = [role_lookup.get(role_id, "") for role_id in member_roles]
         return sorted([name for name in role_names if name])
 
     def list_members(self) -> list[dict]:
@@ -255,14 +283,42 @@ class DiscordApiAdapter:
                 extra={"channel_id": channel_id, "status_code": response.status_code},
             )
             return None
-        try:
-            data = response.json()
-        except ValueError:
+        data = self._parse_json_dict(
+            response,
+            context="Discord send_message",
+            extra={"channel_id": channel_id},
+        )
+        if data is None:
             return None
         message_id = data.get("id")
-        if not message_id:
+        if not isinstance(message_id, str) or not message_id.strip():
             return None
-        return str(message_id)
+        return message_id.strip()
+
+    def _parse_json_dict(
+        self,
+        response: httpx.Response,
+        *,
+        context: str,
+        extra: dict | None = None,
+    ) -> dict | None:
+        """Decode response JSON and ensure it is a dict, logging a warning otherwise."""
+        log_extra = dict(extra or {})
+        try:
+            payload = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                f"{context} returned invalid JSON",
+                extra={**log_extra, "error": str(exc)},
+            )
+            return None
+        if not isinstance(payload, dict):
+            self._logger.warning(
+                f"{context} returned non-dict payload",
+                extra={**log_extra, "payload_type": type(payload).__name__},
+            )
+            return None
+        return payload
 
     def edit_message(
         self,
@@ -394,7 +450,25 @@ class DiscordApiAdapter:
                 extra={"guild_id": self._guild_id},
             )
             return [], False
-        roles = response.json()
+        try:
+            roles = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                "Discord roles lookup returned invalid JSON",
+                extra={"guild_id": self._guild_id, "error": str(exc)},
+            )
+            return [], False
+        if not isinstance(roles, list) or any(
+            not isinstance(role, dict)
+            or not isinstance(role.get("id"), str)
+            or not role["id"].strip()
+            for role in roles
+        ):
+            self._logger.warning(
+                "Discord roles lookup returned malformed payload",
+                extra={"guild_id": self._guild_id, "payload_type": type(roles).__name__},
+            )
+            return [], False
         roles_sorted = sorted(roles, key=lambda role: (role.get("position", 0), role["id"]))
         self._logger.info(
             "Loaded Discord roles",
