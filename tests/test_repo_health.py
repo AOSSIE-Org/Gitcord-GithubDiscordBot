@@ -380,23 +380,27 @@ class TestRepoHealthAnalytics:
         suggestions = asyncio.run(get_repo_suggestions(cfg, adapter, "git"))
         assert suggestions == ["Gitcord"]
 
-    def test_list_org_repo_names_recovers_cache_after_earlier_incomplete_listing(self) -> None:
+    def test_list_org_repo_names_recovers_cache_after_earlier_incomplete_listing(
+        self, monkeypatch
+    ) -> None:
         from unittest.mock import MagicMock
 
         from ghdcbot.adapters.github.rest import GitHubRestAdapter
 
+        monkeypatch.setattr("ghdcbot.config.loader._ACTIVE_CONFIG", None)
         adapter = GitHubRestAdapter(org="AOSSIE-Org", token="t", api_base="https://api.github.com")
         calls = 0
 
-        def _fake_list_repos():
+        def _fake_list_repos_from_path(path: str):
             nonlocal calls
             calls += 1
             if calls == 1:
-                adapter._repo_listing_incomplete = True
-                return []
-            return [{"name": "Gitcord"}]
+                return [], 500, True
+            return [{"name": "Gitcord"}], 200, False
 
-        adapter._list_repos = MagicMock(side_effect=_fake_list_repos)  # type: ignore[method-assign]
+        adapter._list_repos_from_path_with_status = MagicMock(  # type: ignore[method-assign]
+            side_effect=_fake_list_repos_from_path
+        )
 
         # First call fails -> not cached, sticky flag becomes True
         assert adapter.list_org_repo_names() == []
@@ -404,7 +408,7 @@ class TestRepoHealthAnalytics:
         # Second call succeeds -> cached despite sticky sync_repo_listing_incomplete
         assert adapter.list_org_repo_names() == ["Gitcord"]
         assert adapter.sync_repo_listing_incomplete is True
-        # Third call hits 60s cache without calling _list_repos again
+        # Third call hits 60s cache without calling _list_repos_from_path_with_status again
         assert adapter.list_org_repo_names() == ["Gitcord"]
         assert calls == 2
 
