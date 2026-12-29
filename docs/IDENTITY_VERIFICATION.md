@@ -624,6 +624,9 @@ List verified contributors:
 ghdcbot --config config/config.yaml identity list
 ```
 
+The CLI uses the ASCII separator `<->` between Discord IDs and GitHub usernames so that
+redirecting output also works on Windows with CP1252.
+
 ## Audit Events
 
 Identity verification writes append-only audit events to:

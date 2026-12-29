@@ -105,7 +105,7 @@ def main() -> None:
     identity_sub = identity_p.add_subparsers(dest="identity_command", required=True)
     identity_status_p = identity_sub.add_parser("status", help="Show linked GitHub account and verification status")
     identity_status_p.add_argument("--discord-user-id", required=True, help="Discord user ID (numeric)")
-    identity_sub.add_parser("list", help="List all verified contributors (Discord ID ↔ GitHub username)")
+    identity_sub.add_parser("list", help="List all verified contributors (Discord ID <-> GitHub username)")
     sub.add_parser("bot", help="Run Discord bot with /link and /verify-link slash commands")
     preview_p = sub.add_parser(
         "preview-pr-timeline",
@@ -468,7 +468,7 @@ def main() -> None:
                 else:
                     print(f"Verified contributors ({len(mappings)}):")
                     for m in mappings:
-                        print(f"  Discord: {m.discord_user_id}  ↔  GitHub: {m.github_user}")
+                        print(f"  Discord: {m.discord_user_id}  <->  GitHub: {m.github_user}")
             elif args.identity_command == "status":
                 get_status = getattr(storage_adapter, "get_identity_status", None)
                 if not callable(get_status):
@@ -544,7 +544,7 @@ def main() -> None:
                     print(f"Verification failed: {exc}")
                     raise SystemExit(1) from exc
                 if ok:
-                    print(f"Verified: {args.github_user} ↔ {args.discord_user_id} (found in {location})")
+                    print(f"Verified: {args.github_user} <-> {args.discord_user_id} (found in {location})")
                 elif location == "expired":
                     print("Verification code expired. Run link again to generate a new code.")
                 elif location == "user-not-found":
