@@ -792,6 +792,7 @@ def _send_notifications_for_new_events(
             "issue_unassigned",
             "issue_closed",
             "pr_reviewed",
+            "pr_review_requested",
             "pr_merged",
             "pr_closed",
             "issue_reopened",
