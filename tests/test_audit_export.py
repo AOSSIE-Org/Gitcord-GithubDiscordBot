@@ -832,3 +832,122 @@ def test_export_audit_cli_to_bound(tmp_path, monkeypatch, capsys, to_value, expe
     main()
 
     assert len(json.loads(capsys.readouterr().out)) == expected
+
+
+def _export_audit_fixture(tmp_path: Path) -> Path:
+    """Write a config and an audit log holding two events, and return the config path."""
+    import json
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"""
+runtime:
+  mode: dry-run
+  log_level: INFO
+  data_dir: "{tmp_path.as_posix()}"
+  github_adapter: ghdcbot.adapters.github.rest:GitHubRestAdapter
+  discord_adapter: ghdcbot.adapters.discord.api:DiscordApiAdapter
+  storage_adapter: ghdcbot.adapters.storage.sqlite:SqliteStorage
+github:
+  org: x
+  token: t
+  api_base: https://api.github.com
+  user_fallback: false
+discord:
+  guild_id: "1"
+  token: t
+scoring:
+  period_days: 30
+  weights: {{}}
+role_mappings:
+  - discord_role: Contributor
+    min_score: 1
+assignments:
+  issue_assignees: []
+  review_roles: []
+"""
+    )
+    audit_path = Path(tmp_path) / "audit_events.jsonl"
+    events = [
+        {
+            "actor_type": "discord_user",
+            "actor_id": "100",
+            "event_type": "identity_verified",
+            "timestamp": "2026-12-28T12:00:00+00:00",
+            "context": {"github_user": "alice"},
+        },
+        {
+            "actor_type": "system",
+            "event_type": "github_notification_sent",
+            "timestamp": "2026-12-28T12:05:00+00:00",
+            "context": {"github_user": "bob", "repo": "demo", "target": "PR, 1"},
+        },
+    ]
+    with audit_path.open("w", encoding="utf-8") as f:
+        for e in events:
+            f.write(json.dumps(e) + "\n")
+    return config_path
+
+
+def _csv_row_lengths(text: str) -> list[int]:
+    import csv as csv_module
+    import io as io_module
+
+    return [len(row) for row in csv_module.reader(io_module.StringIO(text, newline=""))]
+
+
+def test_cli_export_audit_csv_has_no_blank_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+
+    from ghdcbot.cli import main
+
+    config_path = _export_audit_fixture(tmp_path)
+    original_argv = sys.argv
+    try:
+        output_path = Path(tmp_path) / "audit.csv"
+        sys.argv = [
+            "ghdcbot", "--config", str(config_path), "export-audit",
+            "--format", "csv", "--output", str(output_path),
+        ]
+        main()
+        capsys.readouterr()
+
+        sys.argv = ["ghdcbot", "--config", str(config_path), "export-audit", "--format", "csv"]
+        main()
+        printed, _ = capsys.readouterr()
+    finally:
+        sys.argv = original_argv
+
+    written = output_path.read_text(encoding="utf-8")
+    assert _csv_row_lengths(written) == [7, 7, 7]
+    assert _csv_row_lengths(printed) == [7, 7, 7]
+    assert "\r\r\n" not in written
+
+
+def test_cli_export_audit_csv_stdout_keeps_rows_under_windows_newline_translation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text-mode stdout translates \n to \r\n on Windows, which doubled the
+    CSV writer's own \r\n into a blank row after every record."""
+    import io as io_module
+    import sys
+
+    from ghdcbot.cli import main
+
+    config_path = _export_audit_fixture(tmp_path)
+    raw = io_module.BytesIO()
+    windows_stdout = io_module.TextIOWrapper(raw, encoding="utf-8", newline="\r\n")
+    monkeypatch.setattr(sys, "stdout", windows_stdout)
+    original_argv = sys.argv
+    try:
+        sys.argv = ["ghdcbot", "--config", str(config_path), "export-audit", "--format", "csv"]
+        main()
+        windows_stdout.flush()
+    finally:
+        sys.argv = original_argv
+
+    written = raw.getvalue().decode("utf-8")
+    assert _csv_row_lengths(written) == [7, 7, 7]
+    assert "\r\r\n" not in written

@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import sys
 from pathlib import Path
 
 from ghdcbot.config.loader import load_config
@@ -265,8 +266,21 @@ def main() -> None:
                 out = format_audit_csv(filtered)
             else:  # md
                 out = format_audit_markdown(filtered)
-            if args.output:
+            if args.output and args.format == "csv":
+                # The CSV writer already ends every row with \r\n. Opening in text
+                # mode would translate that to \r\r\n on Windows, which reads back
+                # as a blank row after every record.
+                with open(args.output, "w", encoding="utf-8", newline="") as fd:
+                    fd.write(out)
+            elif args.output:
                 Path(args.output).write_text(out, encoding="utf-8")
+            elif args.format == "csv":
+                # print() adds a newline after the last row, and a text-mode stdout
+                # turns the writer's \r\n into \r\r\n on Windows. Neither is wanted:
+                # write the rows through with no newline translation.
+                if hasattr(sys.stdout, "reconfigure"):
+                    sys.stdout.reconfigure(newline="")
+                sys.stdout.write(out)
             else:
                 print(out)
         elif args.command == "doctor":
