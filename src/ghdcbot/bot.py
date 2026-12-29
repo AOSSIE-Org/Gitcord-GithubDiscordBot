@@ -2295,6 +2295,10 @@ def run_bot(config_path: str) -> None:
     ) -> list[app_commands.Choice[str]]:
         if not getattr(config.discord, "enable_pr_sequence", False):
             return []
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_PR_SEQUENCE, allow_all_by_default=False
+        ):
+            return []
         suggestions = await get_repo_suggestions(config, github_adapter, current)
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 

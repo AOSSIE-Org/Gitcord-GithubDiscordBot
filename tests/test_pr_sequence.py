@@ -1322,11 +1322,11 @@ def test_rest_strict_retains_debit_on_unknown_outcome_and_ignores_older_reset_wi
     assert adapter._strict_rate_limit_reset_epoch == 2000
     assert adapter._strict_last_rate_limit_remaining == 202
 
-    # Step 3 fails with unknown outcome -> conservative debit reduces 202 -> 201
+    # Step 3 fails with unknown outcome -> conservative debits reduce 202 -> 201 -> 200 before retry stops at reserve
     with pytest.raises(GitHubReadError):
         adapter._request_strict_json("/s3", min_remaining_reserve=200)
     assert adapter._strict_in_flight == 0
-    assert adapter._strict_last_rate_limit_remaining == 201
+    assert adapter._strict_last_rate_limit_remaining == 200
 
 
 def test_service_late_rate_limit_triggers_stale_fallback_or_quota_error() -> None:
@@ -1362,3 +1362,102 @@ def test_service_late_rate_limit_triggers_stale_fallback_or_quota_error() -> Non
     adapter.head_sha = "sha2"
     with pytest.raises(PRSequenceQuotaError, match="try again later"):
         service.get_sequence(adapter, "org", "repo")
+
+
+def test_pr_sequence_autocomplete_denies_unauthorized_member() -> None:
+    """Unauthorized users must get [] from /pr-sequence autocomplete with zero GitHub calls."""
+    import asyncio
+    from unittest.mock import MagicMock, patch
+    import discord
+    from ghdcbot.bot import run_bot
+    from ghdcbot.config.models import BotConfig, DiscordConfig, GitHubConfig, RuntimeConfig
+
+    cfg = BotConfig(
+        runtime=RuntimeConfig(
+            data_dir="./data",
+            github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+            discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+            storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+        ),
+        github=GitHubConfig(org="test-org"),
+        discord=DiscordConfig(guild_id="123", token="fake", enable_pr_sequence=True),
+    )
+
+    captured = []
+    orig_tree_init = discord.app_commands.CommandTree.__init__
+
+    def mock_tree_init(tree_self, client):
+        captured.append(tree_self)
+        orig_tree_init(tree_self, client)
+
+    mock_gh = MagicMock()
+    with (
+        patch("ghdcbot.bot.load_config", return_value=cfg),
+        patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+        patch("ghdcbot.bot.build_adapter", return_value=mock_gh),
+        patch("ghdcbot.bot.GitHubIdentityReader"),
+        patch("ghdcbot.bot.IdentityLinkService"),
+        patch("ghdcbot.bot.SocialProfileService"),
+        patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+        patch("discord.Client.run", side_effect=SystemExit(0)),
+    ):
+        try:
+            run_bot("dummy.yaml")
+        except SystemExit:
+            pass
+
+    tree = captured[0]
+    cmd = next(c for c in tree.get_commands(guild=discord.Object(id=123)) if c.name == "pr-sequence")
+    ac = cmd._params["repo"].autocomplete
+
+    interaction = MagicMock()
+    interaction.user = MagicMock(roles=[], guild_permissions=MagicMock(administrator=False))
+    with patch("ghdcbot.bot.get_repo_suggestions") as mock_suggest:
+        choices = asyncio.run(ac(interaction, "repo"))
+        assert choices == []
+        mock_suggest.assert_not_called()
+
+
+def test_strict_request_checks_reserve_before_retry_attempt() -> None:
+    """A retry attempt must be blocked if the prior attempt's response reached the reserve."""
+    import httpx
+    from unittest.mock import MagicMock
+    from ghdcbot.adapters.github.rest import GitHubReadError, GitHubRestAdapter
+
+    adapter = GitHubRestAdapter.__new__(GitHubRestAdapter)
+    adapter._logger = MagicMock()
+    adapter._deadline_local = MagicMock(deadline=None)
+    adapter._sync_request_count = 0
+
+    calls = 0
+
+    def fake_request(method, path, **kwargs):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            502,
+            headers={"X-RateLimit-Remaining": "200", "X-RateLimit-Reset": "999999"},
+            request=httpx.Request(method, f"https://api.github.com{path}"),
+        )
+
+    adapter._client = MagicMock(request=fake_request)
+    with pytest.raises(GitHubReadError, match="reserve"):
+        adapter._request_strict_json("/retry-test", min_remaining_reserve=200)
+    assert calls == 1
+
+
+@pytest.mark.parametrize("bad_total", [None, "0", -1, True])
+def test_commit_status_invalid_total_count_marks_incomplete(bad_total) -> None:
+    """Missing or invalid total_count in commit status must return incomplete=True."""
+    from unittest.mock import MagicMock
+    from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+    adapter = GitHubRestAdapter.__new__(GitHubRestAdapter)
+    adapter._request_strict_json = MagicMock(
+        return_value=({"state": "pending", "total_count": bad_total, "statuses": []}, {})
+    )
+    state, total, incomplete = adapter.get_commit_status_paginated("org", "repo", "sha1")
+    assert state == "pending"
+    assert total == 0
+    assert incomplete is True
+
