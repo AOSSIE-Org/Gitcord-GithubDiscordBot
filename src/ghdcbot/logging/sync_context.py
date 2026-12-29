@@ -47,9 +47,16 @@ class SyncSession(AbstractContextManager["SyncSession"]):
         "issue_assigned",
         "issue_unassigned",
         "issue_closed",
+        "issue_reopened",
         "pr_opened",
         "pr_merged",
+        "pr_merged_with_failed_ci",
         "pr_reviewed",
+        "pr_closed",
+        "pr_reopened",
+        "pr_reverted",
+        "comment",
+        "helpful_comment",
     )
 
     def __init__(self) -> None:
