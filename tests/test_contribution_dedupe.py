@@ -272,6 +272,37 @@ def test_mutable_lifecycle_event_with_edited_payload_is_deduped(
     assert stored[0].payload["title"] == "Original"
 
 
+@pytest.mark.parametrize("event_type", ["issue_assigned", "issue_unassigned"])
+def test_same_second_assignment_events_are_deduped_by_event_id(tmp_path, event_type):
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+
+    first = _event(kind=event_type, issue_number=12, assignment_event_id="1", title="Original")
+    second = _event(kind=event_type, issue_number=12, assignment_event_id="3", title="Original")
+    edited = _event(kind=event_type, issue_number=12, assignment_event_id=3, title="Edited")
+
+    assert storage.record_contributions([first, second]) == 2
+    assert storage.record_contributions([first, second, edited]) == 0
+    stored = list(storage.list_contributions(EPOCH))
+    assert [event.payload["assignment_event_id"] for event in stored] == ["1", "3"]
+    assert all(event.payload["title"] == "Original" for event in stored)
+
+
+@pytest.mark.parametrize("event_type", ["issue_assigned", "issue_unassigned"])
+def test_assignment_without_event_id_still_dedupes_edited_replays(tmp_path, event_type):
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+
+    legacy = _event(kind=event_type, issue_number=12, title="Original")
+    edited = _event(kind=event_type, issue_number=12, assignment_event_id=None, title="Edited")
+    assert storage.record_contributions([legacy]) == 1
+    assert storage.record_contributions([edited]) == 0
+    # An unknown ID must not suppress a distinct, positively identified event.
+    identified = _event(kind=event_type, issue_number=12, assignment_event_id="3")
+    assert storage.record_contributions([identified]) == 1
+    assert storage.record_contributions([legacy, edited, identified]) == 0
+
+
 def test_review_stored_without_commit_id_is_not_stored_again(tmp_path) -> None:
     storage = SqliteStorage(str(tmp_path))
     storage.init_schema()

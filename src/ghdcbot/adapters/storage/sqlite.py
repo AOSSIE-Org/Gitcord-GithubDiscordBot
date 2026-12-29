@@ -2431,6 +2431,8 @@ def _contribution_event_already_stored(
       ``(event_type, repo, github_user, created_at, item_number)`` so distinct
       re-closes, re-opens, or multi-assignee events are kept while re-reads after
       edits are skipped.
+      Assignment events also include ``assignment_event_id`` when available,
+      since different assignments can have identical timestamps.
     - Reviews (``pr_reviewed``) are keyed by ``(event_type, repo, review_id, state)``.
     - All other event types fall through to the payload-based ``dedupe_key``.
 
@@ -2467,7 +2469,25 @@ def _contribution_event_already_stored(
         ).fetchone()
         return row is not None
 
-    if event_type in {"issue_closed", "issue_assigned", "issue_unassigned", "issue_reopened"}:
+    if event_type in {"issue_assigned", "issue_unassigned"}:
+        issue_number = event.payload.get("issue_number")
+        if issue_number is None:
+            return False
+        event_id = event.payload.get("assignment_event_id")
+        row = conn.execute(
+            """
+            SELECT 1 FROM contributions
+            WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
+              AND json_extract(payload_json, '$.issue_number') = ?
+              AND CAST(json_extract(payload_json, '$.assignment_event_id') AS TEXT) IS ?
+            LIMIT 1
+            """,
+            (event_type, event.repo, event.github_user, created_at, issue_number,
+             str(event_id) if event_id is not None else None),
+        ).fetchone()
+        return row is not None
+
+    if event_type in {"issue_closed", "issue_reopened"}:
         issue_number = event.payload.get("issue_number")
         if issue_number is None:
             return False

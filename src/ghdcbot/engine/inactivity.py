@@ -329,6 +329,14 @@ def _assignment_event_id(event: ContributionEvent | None) -> str | None:
     return str(value) if value is not None else None
 
 
+def _log_assignment_history_deferral(repo: str, issue_number: int, assignee: str, reason: str) -> None:
+    logger.warning(
+        "Skipping inactivity action: inconsistent assignment history (%s)",
+        reason,
+        extra={"repo": repo, "issue": issue_number, "assignee": assignee, "reason": reason},
+    )
+
+
 def _new_assignment(
     record: dict, event: ContributionEvent | None, now: datetime
 ) -> bool:
@@ -786,11 +794,17 @@ def run_issue_inactivity_lifecycle(
                     latest is None or latest.created_at < stored_events[-1].created_at
                 ):
                     # A fresh read older than persisted evidence is not safe to act on.
+                    _log_assignment_history_deferral(
+                        repo, issue_number, assignee, "history_older_than_persisted"
+                    )
                     continue
                 if latest is not None and (
                     latest.event_type != "issue_assigned" or latest.created_at > current_time
                 ):
                     # The assignment changed after the open-issue snapshot, or is inconsistent.
+                    _log_assignment_history_deferral(
+                        repo, issue_number, assignee, "latest_event_not_active_assignment"
+                    )
                     continue
 
                 tracked_at = _parse_utc_datetime(record.get("assigned_at"))
@@ -812,6 +826,9 @@ def run_issue_inactivity_lifecycle(
                             ))
                         )
                         if same_second_reassignment and latest_id is None:
+                            _log_assignment_history_deferral(
+                                repo, issue_number, assignee, "event_id_missing"
+                            )
                             continue  # Cannot safely distinguish or consume the event.
                 if _new_assignment(record, latest, current_time) or same_second_reassignment:
                     reset_fn = getattr(storage, "reset_issue_inactivity_tracking", None)
@@ -836,6 +853,9 @@ def run_issue_inactivity_lifecycle(
                     _assignment_event_id(event) == marker for event in events
                 ):
                     # A known assignment is missing from the supposedly complete history.
+                    _log_assignment_history_deferral(
+                        repo, issue_number, assignee, "known_event_missing"
+                    )
                     continue
 
                 if is_recheck_due:

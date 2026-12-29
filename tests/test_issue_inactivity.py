@@ -3398,6 +3398,70 @@ class TestEventAwareInactivity:
         self.run(lab, now + timedelta(days=1))
         assert storage.get_issue_inactivity_record("Gitcord", 42, "alex") == record
 
+    def test_stored_same_second_reassignment_does_not_reset_at_first_reminder(self, lab):
+        storage, reader, writer, discord, _, _ = lab
+        event_time = datetime(2026, 12, 1, 12, tzinfo=UTC)
+        observed = event_time + timedelta(milliseconds=500)
+        events = [
+            self.event(event_time, event_id="1"),
+            self.event(event_time, "issue_unassigned", event_id="2"),
+            self.event(event_time, event_id="3"),
+        ]
+        storage.record_contributions(events)
+        persisted = storage.list_contributions(event_time)
+
+        self.run(lab, observed, persisted)
+        record = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+        assert record["assignment_event_id"] == "3"
+        assert record["assigned_at"] == observed.isoformat()
+        assert storage.record_contributions(events) == 0
+
+        reader.get_issue_assignment_events.return_value = events
+        self.run(lab, observed + timedelta(days=7), persisted)
+        discord.send_dm.assert_called_once()
+        writer.unassign_issue.assert_not_called()
+        reminded = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+        assert reminded["status"] == "reminded"
+        assert reminded["assigned_at"] == observed.isoformat()
+        assert reminded["assignment_event_id"] == "3"
+
+        self.run(lab, observed + timedelta(days=14), persisted)
+        writer.unassign_issue.assert_called_once_with("AOSSIE-Org", "Gitcord", 42, "alex")
+
+    @pytest.mark.parametrize("reason", [
+        "history_older_than_persisted",
+        "latest_event_not_active_assignment",
+        "event_id_missing",
+        "known_event_missing",
+    ])
+    def test_inconsistent_assignment_history_deferral_logs_reason(self, lab, caplog, reason):
+        storage, reader, writer, discord, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16) + timedelta(milliseconds=500)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old, assignment_event_id="1")
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=8))
+        before = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+        persisted = []
+        if reason == "history_older_than_persisted":
+            persisted = [self.event(old - timedelta(seconds=1), event_id="1")]
+            fresh = [self.event(old - timedelta(seconds=2), event_id="1")]
+        elif reason == "latest_event_not_active_assignment":
+            fresh = [self.event(old - timedelta(seconds=1), "issue_unassigned", event_id="2")]
+        elif reason == "event_id_missing":
+            fresh = [self.event(old.replace(microsecond=0), event_id=None)]
+        else:
+            fresh = [self.event(old - timedelta(seconds=1), event_id="2")]
+
+        reader.get_issue_assignment_events.return_value = fresh
+        self.run(lab, now, persisted)
+
+        writer.unassign_issue.assert_not_called()
+        discord.send_dm.assert_not_called()
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex") == before
+        records = [record for record in caplog.records if getattr(record, "reason", None) == reason]
+        assert len(records) == 1
+        assert (records[0].repo, records[0].issue, records[0].assignee) == ("Gitcord", 42, "alex")
+
     def test_latest_event_unassigned_does_not_reopen_tracker(self, lab):
         storage, reader, writer, _, _, _ = lab
         now = datetime(2026, 12, 29, 12, tzinfo=UTC)
