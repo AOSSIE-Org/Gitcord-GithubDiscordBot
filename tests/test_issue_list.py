@@ -939,6 +939,24 @@ def test_issue_cmd_passes_label_and_unassigned_filters() -> None:
         "No open issues found in **Devr.AI** with label **good first issue,bug** and no assignee."
     )
 
+    mock_gh.linked_open_prs.assert_not_called()
+    mock_gh.list_repo_open_issues.return_value = [
+        {"number": 2, "node_id": "closed", "state": "closed"},
+        {"number": 3, "node_id": "selected", "state": "open"},
+        {"number": 4, "node_id": "extra", "state": "open"},
+    ]
+    mock_gh.linked_open_prs.return_value = {
+        3: [{"number": 9, "url": "https://github.com/test-org/Devr.AI/pull/9"}]
+    }
+    asyncio.run(issue_cmd.callback(mock_interaction, repo="Devr.AI", limit=1))
+    mock_gh.linked_open_prs.assert_called_once_with("test-org", "Devr.AI", ["selected"])
+    assert "Open PRs for #3: [#9]" in mock_interaction.followup.send.call_args.args[0]
+
+    mock_gh.linked_open_prs.side_effect = RuntimeError("lookup unavailable")
+    asyncio.run(issue_cmd.callback(mock_interaction, repo="Devr.AI", limit=1))
+    reply = mock_interaction.followup.send.call_args.args[0]
+    assert "[#3]" in reply and "Open PRs" not in reply
+
 
 def test_resolve_repo_for_issue_falls_back_to_parent_channel_in_thread(monkeypatch):
     import asyncio

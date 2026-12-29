@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -143,7 +144,28 @@ def format_single_issue_entry(
     title_line = f"• [#{number}]({suppressed_url}) — **{title}**"
     meta_line = "  " + " • ".join(meta_parts)
 
-    return [title_line, meta_line]
+    lines = [title_line, meta_line]
+    links = []
+    for pr in (issue.get("linked_prs") or [])[:3]:
+        pr_number = pr.get("number")
+        pr_url = pr.get("url")
+        if not isinstance(pr_number, int) or not isinstance(pr_url, str):
+            continue
+        if not re.fullmatch(
+            rf"https://[\w.:-]+/{re.escape(org)}/{re.escape(repo)}/pull/{pr_number}",
+            pr_url,
+            re.IGNORECASE,
+        ):
+            continue
+        link = f"[#{pr_number}](<{pr_url}>)"
+        user = pr.get("author")
+        login = user.get("login") if isinstance(user, dict) else None
+        if isinstance(login, str) and re.fullmatch(r"[\w-]+(?:\[bot\])?", login):
+            link += f" by {login}"
+        links.append(link)
+    if links:
+        lines.append(f"  Open PRs for #{number}: " + ", ".join(links))
+    return lines
 
 
 def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_CHARS) -> list[str]:
