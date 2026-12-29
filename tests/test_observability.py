@@ -175,7 +175,7 @@ def test_log_event_summary_tracks_all_valid_event_types(caplog) -> None:
     events = [
         ContributionEvent(
             event_type=event_type,
-            user="alice",
+            github_user="alice",
             repo="repo",
             created_at=datetime(2026, 6, 1, tzinfo=timezone.utc),
             payload={},
