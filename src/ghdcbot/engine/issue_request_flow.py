@@ -113,7 +113,6 @@ def _parse_created_at(value: Any) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
-    
 
 
 def group_pending_requests_by_repo(
