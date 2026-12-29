@@ -175,6 +175,11 @@ def send_notification_for_event(
     if not message:
         return False
 
+    # Dry-run/observer mode must not touch the dedupe table: return before
+    # claiming, mirroring the PR-opened/issue-opened channel paths.
+    if not policy.allow_discord_mutations:
+        return False
+
     # Storages without reversible claim/release support keep the legacy
     # was -> send -> mark flow so a failed send stays retryable.
     atomic_claim = _supports_atomic_claim(storage)
@@ -2191,6 +2196,10 @@ def run_coderabbit_reminders(
     No-op if coderabbit_reminders is disabled or GitHub adapter does not support review comments.
     """
     if not getattr(config, "coderabbit_reminders", False):
+        return
+    # Dry-run/observer mode must not touch the dedupe table: return before
+    # claiming, mirroring the PR-opened/issue-opened channel paths.
+    if not policy.allow_discord_mutations:
         return
     after_hours = getattr(config, "coderabbit_reminder_after_hours", 48) or 48
     bot_logins: list[str] = getattr(config, "coderabbit_bot_logins", None) or [

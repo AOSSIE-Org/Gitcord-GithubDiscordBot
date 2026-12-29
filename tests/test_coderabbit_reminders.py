@@ -138,6 +138,62 @@ def test_coderabbit_reminder_sent_for_active_stale_comment() -> None:
     assert "coderabbit_reminder:test-repo:10:12345" in storage.sent_keys
 
 
+class AtomicDummyStorage(DummyStorage):
+    """DummyStorage with atomic claim/release support, like SqliteStorage."""
+
+    def claim_notification_sent(self, dedupe_key: str, *args: Any, **kwargs: Any) -> bool:
+        if dedupe_key in self.sent_keys:
+            return False
+        self.sent_keys.add(dedupe_key)
+        return True
+
+    def release_notification_claim(self, dedupe_key: str) -> None:
+        self.sent_keys.discard(dedupe_key)
+
+
+def test_coderabbit_reminder_dry_run_does_not_claim_dedupe_key() -> None:
+    """Dry-run returns before claiming, so the dedupe key stays absent from notifications_sent."""
+    now = datetime.now(timezone.utc)
+    stale_time = (now - timedelta(hours=50)).isoformat()
+
+    pr = {
+        "repo": "test-repo",
+        "number": 10,
+        "author": "alice",
+        "draft": False,
+        "head": {"sha": "head123"},
+    }
+    comment = {
+        "user": {"login": "coderabbitai"},
+        "created_at": stale_time,
+        "commit_id": "head123",
+        "position": 5,
+        "original_position": 5,
+        "body": "Consider refactoring this loop.",
+    }
+
+    reader = DummyGitHubReader(prs=[pr], comments=[comment])
+    storage = AtomicDummyStorage()
+    writer = DummyDiscordWriter()
+    policy = MutationPolicy(
+        mode=RunMode.DRY_RUN, github_write_allowed=True, discord_write_allowed=False
+    )
+    config = _make_config()
+
+    run_coderabbit_reminders(
+        github_reader=reader,
+        storage=storage,
+        discord_writer=writer,
+        policy=policy,
+        config=config,
+        github_org="test-org",
+    )
+
+    assert len(writer.dms) == 0
+    assert "coderabbit_reminder:test-repo:10:12345" not in storage.sent_keys
+    assert storage.sent_keys == set()
+
+
 def test_coderabbit_reminder_skips_draft_pr() -> None:
     now = datetime.now(timezone.utc)
     stale_time = (now - timedelta(hours=50)).isoformat()

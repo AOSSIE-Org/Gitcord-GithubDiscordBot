@@ -702,6 +702,34 @@ def test_send_notification_dry_run() -> None:
     assert len(discord_writer.dms_sent) == 0
 
 
+def test_send_notification_dry_run_does_not_claim_dedupe_key() -> None:
+    """Dry-run returns before claiming, so the dedupe key stays absent from notifications_sent."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.DRY_RUN, github_write_allowed=True, discord_write_allowed=False)
+
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123, "title": "Test"},
+    )
+
+    result = send_notification_for_event(
+        event, storage, discord_writer, policy, config, "test-org"
+    )
+
+    assert result is False
+    assert len(discord_writer.dms_sent) == 0
+    assert _build_dedupe_key(event, "alice") not in storage.notifications_sent
+    assert storage.notifications_sent == set()
+
+
 def test_send_notification_pr_reviewed_approved() -> None:
     """Test notification for PR approved review."""
     storage = MockStorage()
