@@ -1042,14 +1042,14 @@ discord:
 
         class _Reader1:
             def list_contributions(self, _since: datetime, **_kw: Any):
+                for key in list(storage1_ref[0].list_cursors("github:inflight:")):
+                    storage1_ref[0].delete_cursor(key)
                 return [event]
 
             def list_open_issues(self):
                 return []
 
             def list_open_pull_requests(self):
-                for key in list(storage1_ref[0].list_cursors("github:inflight:")):
-                    storage1_ref[0].delete_cursor(key)
                 return []
 
         writer1 = _Writer()
