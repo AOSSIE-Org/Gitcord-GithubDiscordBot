@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -1189,17 +1190,29 @@ def run_bot(config_path: str) -> None:
 
     @tree.command(
         name="summary",
-        description="Show contribution metrics (last 7 and 30 days; optional Discord member)",
+        description="Show contribution metrics (last 7 and 30 days; optional member and repository)",
         guild=discord.Object(id=guild_id),
     )
     @app_commands.describe(
         contributor="Discord member to summarize (omit for yourself; must be verified on Gitcord)",
+        repo="Limit metrics and ranking to this repository",
     )
     async def summary_cmd(
         interaction: discord.Interaction,
         contributor: discord.Member | None = None,
+        repo: str | None = None,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
+        repo_name = (repo or "").strip() or None
+        if repo_name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repo_name):
+            await interaction.followup.send("Enter a repository name without the owner.", ephemeral=True)
+            return
+        if repo_name and not is_repo_allowed(cfg_get(config.github, "repos"), repo_name):
+            await interaction.followup.send(
+                "Repository is not allowed by Gitcord configuration.", ephemeral=True
+            )
+            return
+
         viewing_self = contributor is None or contributor.id == interaction.user.id
         stale_warning = ""
         header = ""
@@ -1268,8 +1281,15 @@ def run_bot(config_path: str) -> None:
             storage,
             github_user,
             rank_subject=rank_subject,
+            repo=repo_name,
         )
         await interaction.followup.send(header + body + stale_warning, ephemeral=True)
+
+    @summary_cmd.autocomplete("repo")
+    async def summary_repo_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return get_issue_repo_choices(config, current)
 
     @tree.command(
         name="unlink",

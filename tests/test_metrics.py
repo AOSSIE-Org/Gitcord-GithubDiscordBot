@@ -1,6 +1,6 @@
 """Tests for read-only contribution metrics (engine/metrics.py)."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.core.models import ContributionEvent
@@ -172,6 +172,42 @@ def test_get_rank_for_user_ignores_case(tmp_path) -> None:
     ranked = rank_by_activity(get_contribution_metrics(storage, period_start, period_end))
     assert get_rank_for_user(ranked, "octo-cat") == 1
     assert get_rank_for_user(ranked, "octo-dog") is None
+
+
+def test_summary_scopes_both_windows_and_rank_to_repository(tmp_path) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    now = datetime(2024, 1, 31, tzinfo=UTC)
+    recent = now - timedelta(days=1)
+    storage.record_contributions([
+        ContributionEvent("alice", "pr_opened", "Gitcord", recent, {}),
+        ContributionEvent("alice", "pr_opened", "Gitcord", now - timedelta(days=10), {}),
+        ContributionEvent("alice", "pr_opened", "Other", recent, {}),
+        ContributionEvent("bob", "pr_merged", "Other", recent, {}),
+    ])
+
+    overall = build_contribution_summary_message(storage, "alice", now=now)
+    assert "PRs opened: 3" in overall
+    assert "you're #2" in overall
+    assert "Repository:" not in overall
+
+    scoped = build_contribution_summary_message(storage, "Alice", repo="gitcord", now=now)
+    assert "**Repository:** `gitcord`" in scoped
+    assert "**Last 7 days:**\nPRs opened: 1" in scoped
+    assert "**Last 30 days:**\nPRs opened: 2" in scoped
+    assert "in this repository (last 30 days): you're #1" in scoped
+
+
+def test_summary_no_activity_in_selected_repository(tmp_path) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    now = datetime(2024, 1, 31, tzinfo=UTC)
+    storage.record_contributions([
+        ContributionEvent("alice", "pr_opened", "Other", now - timedelta(days=1), {})
+    ])
+    result = build_contribution_summary_message(storage, "alice", repo="Gitcord", now=now)
+    assert result.count("No activity in this period.") == 2
+    assert "Top contributors" not in result
 
 
 def test_summary_finds_activity_when_linked_casing_differs(tmp_path) -> None:

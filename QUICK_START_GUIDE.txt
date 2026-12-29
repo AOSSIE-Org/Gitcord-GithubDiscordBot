@@ -31,7 +31,7 @@ Tips:
 /help-link @member    Help someone link: Start linking → username box → verify
 /profile              Your (or another member’s) Gitcord profile
 /who-is               Look up a GitHub username → Discord + link freshness
-/summary              Contribution metrics (7d / 30d); optional member
+/summary              Contribution metrics (7d / 30d); optional member and repo (also scopes rank)
 /create-issue         Create a GitHub issue directly from Discord (requires verified link & github.permissions.write: true)
 /open-prs             List currently open PRs for a contributor
 /pr                   Recent PRs by closed / merged / open (count, skip)
