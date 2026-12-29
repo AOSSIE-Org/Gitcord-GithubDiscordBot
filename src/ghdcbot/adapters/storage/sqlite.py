@@ -224,6 +224,7 @@ class SqliteStorage:
                     reminder_sent_at TEXT,
                     escalated_at TEXT,
                     status TEXT NOT NULL DEFAULT 'assigned',
+                    assignment_event_id TEXT,
                     PRIMARY KEY (repo, issue_number, github_user)
                 );
                 CREATE INDEX IF NOT EXISTS idx_issue_inactivity_status
@@ -253,6 +254,14 @@ class SqliteStorage:
                 """
             )
             _add_pr_timeline_columns(conn)
+            # Existing trackers predate assignment event identities.
+            try:
+                conn.execute(
+                    "ALTER TABLE issue_inactivity_tracking ADD COLUMN assignment_event_id TEXT"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
     def record_contributions(self, events: Iterable[ContributionEvent]) -> int:
         """Store new events; events already stored (e.g. re-fetched at the sync cursor) are skipped.
@@ -1737,7 +1746,7 @@ class SqliteStorage:
         return conn.execute(
             """
             SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                   last_checked_at, reminder_sent_at, escalated_at, status
+                   last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id
             FROM issue_inactivity_tracking
             WHERE repo = ? AND issue_number = ? AND LOWER(github_user) = ?
             ORDER BY assigned_at DESC,
@@ -1757,6 +1766,7 @@ class SqliteStorage:
         github_user: str,
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
+        assignment_event_id: str | None = None,
     ) -> None:
         """Upsert an issue assignment for inactivity tracking (case-insensitive on github_user)."""
         clean_user = (github_user or "").strip().lower()
@@ -1779,10 +1789,11 @@ class SqliteStorage:
                             last_checked_at = ?,
                             reminder_sent_at = NULL,
                             escalated_at = NULL,
-                            status = 'assigned'
+                            status = 'assigned',
+                            assignment_event_id = ?
                         WHERE repo = ? AND issue_number = ? AND github_user = ?
                         """,
-                        (assigned_str, act_str, now_str, repo, issue_number, stored_user),
+                        (assigned_str, act_str, now_str, assignment_event_id, repo, issue_number, stored_user),
                     )
                 else:
                     conn.execute(
@@ -1798,10 +1809,10 @@ class SqliteStorage:
             conn.execute(
                 """
                 INSERT INTO issue_inactivity_tracking
-                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, 'assigned')
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status, assignment_event_id)
+                VALUES (?, ?, ?, ?, ?, ?, 'assigned', ?)
                 """,
-                (repo, issue_number, clean_user, assigned_str, act_str, now_str),
+                (repo, issue_number, clean_user, assigned_str, act_str, now_str, assignment_event_id),
             )
 
     def reset_issue_inactivity_tracking(
@@ -1811,8 +1822,14 @@ class SqliteStorage:
         github_user: str,
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
-    ) -> None:
-        """Reset tracking for a re-assigned contributor (case-insensitive on github_user)."""
+        assignment_event_id: str | None = None,
+        expected_assigned_at: str | None = None,
+    ) -> bool:
+        """Reset tracking for a reassigned contributor.
+
+        With expected_assigned_at, reject a reset if another run has already
+        changed the lifecycle. Return whether the reset was applied.
+        """
         clean_user = (github_user or "").strip().lower()
         assigned_str = _ensure_utc(assigned_at).isoformat()
         act_str = _ensure_utc(last_activity_at or assigned_at).isoformat()
@@ -1822,6 +1839,10 @@ class SqliteStorage:
             existing = self._select_canonical_inactivity_row(
                 conn, repo, issue_number, clean_user
             )
+            if expected_assigned_at is not None and (
+                existing is None or existing["assigned_at"] != expected_assigned_at
+            ):
+                return False
             if existing is not None:
                 conn.execute(
                     """
@@ -1831,20 +1852,22 @@ class SqliteStorage:
                         last_checked_at = ?,
                         reminder_sent_at = NULL,
                         escalated_at = NULL,
-                        status = 'assigned'
+                        status = 'assigned',
+                        assignment_event_id = ?
                     WHERE repo = ? AND issue_number = ? AND github_user = ?
                     """,
-                    (assigned_str, act_str, now_str, repo, issue_number, existing["github_user"]),
+                    (assigned_str, act_str, now_str, assignment_event_id, repo, issue_number, existing["github_user"]),
                 )
             else:
                 conn.execute(
                     """
                     INSERT INTO issue_inactivity_tracking
-                        (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status)
-                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned')
+                        (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned', ?)
                     """,
-                    (repo, issue_number, clean_user, assigned_str, act_str, now_str),
+                    (repo, issue_number, clean_user, assigned_str, act_str, now_str, assignment_event_id),
                 )
+        return True
 
     def update_issue_inactivity_activity(
         self,
@@ -1959,7 +1982,7 @@ class SqliteStorage:
                 rows = conn.execute(
                     """
                     SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                           last_checked_at, reminder_sent_at, escalated_at, status
+                           last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id
                     FROM issue_inactivity_tracking
                     WHERE repo = ? AND status IN ('assigned', 'reminded')
                     ORDER BY assigned_at ASC
@@ -1970,7 +1993,7 @@ class SqliteStorage:
                 rows = conn.execute(
                     """
                     SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                           last_checked_at, reminder_sent_at, escalated_at, status
+                           last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id
                     FROM issue_inactivity_tracking
                     WHERE status IN ('assigned', 'reminded')
                     ORDER BY assigned_at ASC

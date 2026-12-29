@@ -7,6 +7,7 @@ import pytest
 
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.config.models import IdentityMapping, NotificationConfig
+from ghdcbot.core.models import ContributionEvent
 from ghdcbot.core.modes import MutationPolicy, RunMode
 from ghdcbot.engine.audit_export import filter_audit_events, format_audit_csv
 from ghdcbot.engine.inactivity import (
@@ -55,6 +56,7 @@ class MockStorage:
         github_user: str,
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
+        assignment_event_id: str | None = None,
     ) -> None:
         key = (repo, issue_number, github_user)
         existing = self.tracking.get(key)
@@ -65,6 +67,7 @@ class MockStorage:
                 github_user=github_user,
                 assigned_at=assigned_at,
                 last_activity_at=last_activity_at,
+                assignment_event_id=assignment_event_id,
             )
             return
 
@@ -78,6 +81,7 @@ class MockStorage:
                 "status": "assigned",
                 "reminder_sent_at": None,
                 "escalated_at": None,
+                "assignment_event_id": assignment_event_id,
             }
 
     def reset_issue_inactivity_tracking(
@@ -87,8 +91,14 @@ class MockStorage:
         github_user: str,
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
-    ) -> None:
+        assignment_event_id: str | None = None,
+        expected_assigned_at: str | None = None,
+    ) -> bool:
         key = (repo, issue_number, github_user)
+        if expected_assigned_at is not None and (
+            key not in self.tracking or self.tracking[key]["assigned_at"] != expected_assigned_at
+        ):
+            return False
         self.tracking[key] = {
             "repo": repo,
             "issue_number": issue_number,
@@ -98,7 +108,9 @@ class MockStorage:
             "status": "assigned",
             "reminder_sent_at": None,
             "escalated_at": None,
+            "assignment_event_id": assignment_event_id,
         }
+        return True
 
     def update_issue_inactivity_activity(
         self,
@@ -469,6 +481,7 @@ class TestInactivityLifecycleExecution:
     @pytest.fixture
     def setup_env(self) -> tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]:
         github_reader = MagicMock()
+        github_reader.get_issue_assignment_events.return_value = []
         github_reader.has_write_access.return_value = False
         github_reader.check_user_permission.return_value = "none"
         github_reader.get_author_prs_for_inactivity = github_reader.list_pull_requests_for_author
@@ -2535,6 +2548,7 @@ class TestSqliteStorageInactivityMethods:
         storage.create_identity_claim("11223344", "alex", "A" * 10, datetime.now(UTC) + timedelta(minutes=10))
         storage.mark_identity_verified("11223344", "alex")
         github_reader = MagicMock()
+        github_reader.get_issue_assignment_events.return_value = []
         github_reader.has_write_access.return_value = False
         github_reader.check_user_permission.return_value = "none"
         github_reader.get_author_prs_for_inactivity = github_reader.list_pull_requests_for_author
@@ -2995,6 +3009,7 @@ class TestGitHubRestAdapterInactivityHelpers:
 
     def test_inactivity_lifecycle_logs_warning_on_permission_exception(self, caplog) -> None:
         github_reader = MagicMock()
+        github_reader.get_issue_assignment_events.return_value = []
         github_reader.has_write_access.side_effect = TypeError("missing params")
         github_reader.check_user_permission.side_effect = TypeError("missing params")
 
@@ -3249,3 +3264,240 @@ class TestSqliteInactivityCaseInsensitivity:
         assert rec_after["github_user"] == "alicedev"
         assert rec_after["status"] == "reminded"
         assert rec_after["last_activity_at"] == jan15.isoformat()
+
+
+class TestEventAwareInactivity:
+    """Reconcile real stored trackers and assignment history before acting."""
+
+    @pytest.fixture
+    def lab(self, tmp_path):
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        reader = MagicMock()
+        reader.has_write_access.return_value = False
+        reader.get_issue_comments.return_value = []
+        reader.get_author_prs_for_inactivity.return_value = []
+        reader.get_issue_assignment_events.return_value = []
+        writer = MagicMock()
+        writer.unassign_issue.return_value = True
+        discord = MagicMock()
+        discord.send_dm.return_value = True
+        storage.create_identity_claim(
+            "11223344", "alex", "A" * 10, datetime.now(UTC) + timedelta(minutes=10)
+        )
+        storage.mark_identity_verified("11223344", "alex")
+        config = NotificationConfig(
+            issue_inactivity_reminders=True,
+            issue_inactivity_auto_unassign=True,
+        )
+        policy = MutationPolicy(
+            mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True
+        )
+        return storage, reader, writer, discord, config, policy
+
+    @staticmethod
+    def event(at, event_type="issue_assigned", user="alex", repo="Gitcord", number=42, event_id="2"):
+        return ContributionEvent(
+            user, event_type, repo, at,
+            {"issue_number": number, "assignment_event_id": event_id},
+        )
+
+    @staticmethod
+    def run(lab, now, events=(), users=("alex",), policy=None):
+        storage, reader, writer, discord, config, default_policy = lab
+        run_issue_inactivity_lifecycle(
+            github_reader=reader,
+            github_writer=writer,
+            discord_writer=discord,
+            storage=storage,
+            policy=policy or default_policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=now,
+            open_issues=[{"repo": "Gitcord", "number": 42, "assignees": list(users)}],
+            assignment_events=events,
+        )
+
+    def test_reset_is_scoped_and_replays_preserve_normal_deadlines(self, lab):
+        storage, reader, writer, discord, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old)
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=8))
+        storage.track_issue_assignment("Gitcord", 42, "bob", now - timedelta(days=1))
+        bob_before = storage.get_issue_inactivity_record("Gitcord", 42, "bob")
+        event = self.event(now - timedelta(minutes=1), user="ALEx")
+        # Other issue, repo and assignee events must not affect Alex or Bob.
+        events = [event, self.event(now, number=43), self.event(now, repo="Other"),
+                  self.event(now, user="charlie")]
+        self.run(lab, now, events, users=("alex", "bob"))
+        writer.unassign_issue.assert_not_called()
+        discord.send_dm.assert_not_called()
+        reader.get_issue_assignment_events.assert_not_called()
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "bob") == bob_before
+        record = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+        assert record["assigned_at"] == now.isoformat()
+        assert record["assignment_event_id"] == "2"
+
+        self.run(lab, now + timedelta(days=6), [event])
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex") == record
+        reader.get_issue_assignment_events.return_value = [event]
+        self.run(lab, now + timedelta(days=7), [event])
+        discord.send_dm.assert_called_once()
+        writer.unassign_issue.assert_not_called()
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex")["status"] == "reminded"
+
+        self.run(lab, now + timedelta(days=14), [event])
+        writer.unassign_issue.assert_called_once_with("AOSSIE-Org", "Gitcord", 42, "alex")
+
+    @pytest.mark.parametrize("failure", [None, RuntimeError("temporary failure")])
+    def test_incomplete_history_defers_escalation_then_recovers(self, lab, failure):
+        storage, reader, writer, _, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old)
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=8))
+        tracker = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+        if isinstance(failure, Exception):
+            reader.get_issue_assignment_events.side_effect = failure
+        else:
+            reader.get_issue_assignment_events.return_value = failure
+        self.run(lab, now)
+        writer.unassign_issue.assert_not_called()
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex") == tracker
+
+        # The event was outside the persisted activity window, but the complete
+        # timeline proves the contributor was recently reassigned.
+        reader.get_issue_assignment_events.side_effect = None
+        reader.get_issue_assignment_events.return_value = [
+            self.event(now - timedelta(minutes=2), "issue_unassigned", event_id="1"),
+            self.event(now - timedelta(minutes=1)),
+        ]
+        self.run(lab, now + timedelta(minutes=1))
+        writer.unassign_issue.assert_not_called()
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex")["status"] == "assigned"
+
+    @pytest.mark.parametrize("marker", ["1", None])
+    def test_identical_timestamps_use_event_identity(self, lab, marker):
+        storage, reader, writer, _, _, _ = lab
+        event_time = datetime(2026, 12, 1, 12, tzinfo=UTC)
+        observed = event_time + timedelta(milliseconds=500)
+        storage.track_issue_assignment("Gitcord", 42, "alex", observed, assignment_event_id=marker)
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", observed + timedelta(days=7))
+        reader.get_issue_assignment_events.return_value = [
+            self.event(event_time, event_id="1"),
+            self.event(event_time, "issue_unassigned", event_id="2"),
+            self.event(event_time, event_id="3"),
+        ]
+        now = observed + timedelta(days=14)
+        self.run(lab, now)
+        writer.unassign_issue.assert_not_called()
+        record = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+        assert record["assignment_event_id"] == "3"
+        assert record["assigned_at"] == now.isoformat()
+        self.run(lab, now + timedelta(days=1))
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex") == record
+
+    def test_latest_event_unassigned_does_not_reopen_tracker(self, lab):
+        storage, reader, writer, _, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old)
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=8))
+        removed = self.event(now - timedelta(minutes=1), "issue_unassigned")
+        reader.get_issue_assignment_events.return_value = [removed]
+        self.run(lab, now, [removed])
+        writer.unassign_issue.assert_not_called()
+
+        self.run(lab, now + timedelta(minutes=1), [removed], users=())
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex")["status"] == "unassigned"
+
+    def test_stale_conditional_reset_cannot_overwrite_new_tracker(self, lab):
+        storage, *_ = lab
+        old = datetime(2026, 12, 1, tzinfo=UTC)
+        now = old + timedelta(days=16)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old)
+        assert storage.reset_issue_inactivity_tracking(
+            "Gitcord", 42, "alex", now, expected_assigned_at=old.isoformat(),
+            assignment_event_id="2",
+        )
+        assert not storage.reset_issue_inactivity_tracking(
+            "Gitcord", 42, "alex", now + timedelta(days=1), expected_assigned_at=old.isoformat(),
+            assignment_event_id="2",
+        )
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex")["assigned_at"] == now.isoformat()
+
+    def test_read_only_policy_never_unassigns_and_reassignment_clears_old_reminder(self, lab):
+        storage, reader, writer, discord, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old)
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=8))
+        event = self.event(now - timedelta(minutes=1))
+        policy = MutationPolicy(
+            mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=False
+        )
+        self.run(lab, now, [event], policy=policy)
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex")["status"] == "assigned"
+        writer.unassign_issue.assert_not_called()
+        discord.send_dm.assert_not_called()
+        reader.get_issue_assignment_events.assert_not_called()
+
+    def test_schema_upgrade_preserves_existing_trackers(self, tmp_path):
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        old = datetime(2026, 12, 1, tzinfo=UTC)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old)
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=7))
+        before = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+        # Simulate the pre-fix schema, then reopen and initialize twice.
+        with storage._connect() as conn:
+            conn.execute("ALTER TABLE issue_inactivity_tracking DROP COLUMN assignment_event_id")
+        storage = SqliteStorage(str(tmp_path))
+        storage.init_schema()
+        storage.init_schema()
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex") == before
+
+    def test_unrelated_or_historical_events_do_not_reset_continuous_assignment(self, lab):
+        storage, reader, writer, _, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old, assignment_event_id="1")
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=8))
+        original = self.event(old - timedelta(seconds=1), event_id="1")
+        events = [
+            original,
+            self.event(now - timedelta(minutes=1), number=43),
+            self.event(now - timedelta(minutes=1), repo="Other"),
+            self.event(now - timedelta(minutes=1), user="bob"),
+        ]
+        reader.get_issue_assignment_events.return_value = [original]
+        self.run(lab, now, events)
+        writer.unassign_issue.assert_called_once_with("AOSSIE-Org", "Gitcord", 42, "alex")
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex")["assigned_at"] == old.isoformat()
+
+    def test_assignment_timeline_cached_for_multiple_due_assignees(self, lab):
+        storage, reader, writer, _, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16)
+        for user in ("alex", "bob"):
+            storage.track_issue_assignment("Gitcord", 42, user, old)
+            storage.record_issue_inactivity_reminder("Gitcord", 42, user, old + timedelta(days=8))
+        reader.get_issue_assignment_events.return_value = [
+            self.event(old - timedelta(seconds=1), user="alex"),
+            self.event(old - timedelta(seconds=1), user="bob"),
+        ]
+        self.run(lab, now, users=("alex", "bob"))
+        reader.get_issue_assignment_events.assert_called_once_with("AOSSIE-Org", "Gitcord", 42)
+        assert writer.unassign_issue.call_count == 2
+
+    def test_missing_known_event_defers_instead_of_escalating(self, lab):
+        storage, reader, writer, _, _, _ = lab
+        now = datetime(2026, 12, 29, 12, tzinfo=UTC)
+        old = now - timedelta(days=16)
+        storage.track_issue_assignment("Gitcord", 42, "alex", old, assignment_event_id="1")
+        storage.record_issue_inactivity_reminder("Gitcord", 42, "alex", old + timedelta(days=8))
+        reader.get_issue_assignment_events.return_value = []
+        self.run(lab, now)
+        writer.unassign_issue.assert_not_called()
+        assert storage.get_issue_inactivity_record("Gitcord", 42, "alex")["status"] == "reminded"

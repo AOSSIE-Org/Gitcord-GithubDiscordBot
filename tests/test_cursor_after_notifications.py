@@ -335,3 +335,53 @@ def test_repeated_dry_run_does_not_duplicate_edited_issue_event(tmp_path, mode: 
     assert len(stored) == 1
     assert stored[0].payload["title"] == "Old title"
     assert stored[0].payload["labels"] == ["bug"]
+
+
+@pytest.mark.parametrize("persisted_only", [False, True])
+def test_reassignment_between_syncs_resets_stale_tracker(tmp_path, persisted_only) -> None:
+    """An assignment that disappears and returns between syncs starts a new lifecycle."""
+    now = datetime.now(UTC)
+    old = now - timedelta(days=16)
+    events = [
+        ContributionEvent("alice", "issue_unassigned", "test-repo",
+                          now - timedelta(minutes=2), {"issue_number": 42}),
+        ContributionEvent("alice", "issue_assigned", "test-repo",
+                          now - timedelta(minutes=1), {"issue_number": 42}),
+    ]
+    orch, storage = _make_orchestrator(tmp_path, [] if persisted_only else events)
+    if persisted_only:
+        # Previous sync stored the events but the lifecycle did not run successfully.
+        storage.record_contributions(events)
+        storage.set_cursor("github", events[-1].created_at + timedelta(seconds=1))
+    orch.config.github.permissions.write = True
+    config = orch.config.discord.notifications
+    config.issue_assignment = False
+    config.issue_inactivity_reminders = True
+    config.issue_inactivity_auto_unassign = True
+    orch.github_reader.list_open_issues = lambda: [
+        {"repo": "test-repo", "number": 42, "assignees": [{"login": "alice"}],
+         "created_at": old.isoformat()}
+    ]
+    orch.github_reader.has_write_access = lambda *_: False
+    orch.github_reader.get_issue_comments = lambda *_: []
+    orch.github_reader.get_author_prs_for_inactivity = lambda *_, **__: []
+    orch.github_writer.unassign_issue = MagicMock(return_value=True)
+
+    storage.track_issue_assignment("test-repo", 42, "alice", old)
+    storage.record_issue_inactivity_reminder("test-repo", 42, "alice", now - timedelta(days=8))
+    assert storage.get_issue_inactivity_record("test-repo", 42, "alice")["status"] == "reminded"
+
+    orch.run_once()
+
+    orch.github_writer.unassign_issue.assert_not_called()
+    record = storage.get_issue_inactivity_record("test-repo", 42, "alice")
+    assert record["status"] == "assigned"
+    assert record["reminder_sent_at"] is None
+    assert datetime.fromisoformat(record["assigned_at"]) >= now
+    assert record["last_activity_at"] == record["assigned_at"]
+    assert record["escalated_at"] is None
+
+    # Simulate another sync with the same persisted events.
+    orch.run_once()
+    orch.github_writer.unassign_issue.assert_not_called()
+    assert storage.get_issue_inactivity_record("test-repo", 42, "alice") == record

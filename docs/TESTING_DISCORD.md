@@ -35,3 +35,18 @@ This guide explains how to safely validate Gitcord role automation in a Discord 
 - Mentor actions (with configured role): `/sync`
 
 If slash commands do not appear immediately, wait for command sync and ensure the configured `discord.guild_id` is correct.
+
+## Issue inactivity reassignment
+
+When inactivity reminders are enabled, a contributor's new assignment starts a fresh
+reminder/escalation window, even if they were unassigned and reassigned between syncs.
+Replaying an already observed assignment does not extend the window. The bot verifies
+the assignment timeline before acting on a due inactivity tracker; a failed or
+inconsistent timeline read defers the action until a later sync.
+
+For a lab reproduction, use an isolated repository and data directory, disable both
+GitHub and Discord writes, and enable inactivity reminders and auto-unassign. Seed an
+old reminded tracker for a regular contributor, unassign and reassign them between
+syncs, then confirm that the tracker is reset instead of producing a would-unassign
+audit. Run another sync without changing the assignment and verify the reset timestamp
+does not change.
