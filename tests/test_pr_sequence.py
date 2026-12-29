@@ -1461,3 +1461,60 @@ def test_commit_status_invalid_total_count_marks_incomplete(bad_total) -> None:
     assert total == 0
     assert incomplete is True
 
+
+def test_search_quota_headers_do_not_overwrite_core_reserve() -> None:
+    """Search API quota headers (X-RateLimit-Resource: search) must not overwrite core reserve."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search/issues":
+            return httpx.Response(
+                200,
+                json={"total_count": 0, "incomplete_results": False, "items": []},
+                headers={
+                    "X-RateLimit-Resource": "search",
+                    "X-RateLimit-Remaining": "29",
+                    "X-RateLimit-Reset": "9999999",
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"ok": True},
+            headers={
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Remaining": "1000",
+                "X-RateLimit-Reset": "1000",
+            },
+        )
+
+    adapter = _make_rest_adapter_with_fake_client(handler)
+    adapter._request_strict_json("/core1", min_remaining_reserve=200)
+    assert adapter._strict_last_rate_limit_remaining == 1000
+
+    # Simulate unguarded search request
+    adapter._execute_request_with_retries("GET", "/search/issues", sleep_on_rate_limit=False)
+    assert adapter._strict_last_rate_limit_remaining == 1000
+    assert adapter._strict_rate_limit_reset_epoch == 1000
+
+    # Guarded core read must still succeed
+    data, _ = adapter._request_strict_json("/core2", min_remaining_reserve=200)
+    assert data == {"ok": True}
+
+
+def test_pr_sequence_total_timeout_bounds_workers() -> None:
+    """total_timeout_seconds bounds slow worker reads in PRSequenceService.get_sequence."""
+    import time
+    from ghdcbot.adapters.github.rest import GitHubReadError
+    from ghdcbot.engine.pr_sequence import PRSequenceCache, PRSequenceService
+
+    class _SlowAdapter(_FakePhase3Adapter):
+        def get_pull_request_strict(self, owner, repo, pr_number):
+            time.sleep(0.15)
+            return super().get_pull_request_strict(owner, repo, pr_number)
+
+    service = PRSequenceService(cache=PRSequenceCache())
+    adapter = _SlowAdapter(open_pr_count=2)
+    with pytest.raises(GitHubReadError, match="timed out"):
+        service.get_sequence(adapter, "org", "repo", total_timeout_seconds=0.05)
+
+

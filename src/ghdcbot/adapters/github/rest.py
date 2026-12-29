@@ -3404,6 +3404,14 @@ class GitHubRestAdapter:
             return True
 
     def _strict_release_reserve(self, reserved: bool, response: httpx.Response | None) -> None:
+        if response is not None:
+            resource = (
+                response.headers.get("X-RateLimit-Resource")
+                or response.headers.get("x-ratelimit-resource")
+                or ""
+            ).strip().lower()
+            if (resource and resource != "core") or (not reserved and resource != "core"):
+                return
         lock = self._strict_rate_limit_lock()
         with lock:
             if reserved:

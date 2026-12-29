@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -416,6 +417,7 @@ def fetch_repo_pr_sequence_inputs(
     max_workers: int = MAX_CONCURRENT_REQUESTS,
     min_remaining_reserve: int = RATE_LIMIT_RESERVE,
     request_semaphore: threading.Semaphore | None = None,
+    total_timeout_seconds: float | None = None,
 ) -> tuple[list[PRSequenceInput], dict[int, str], bool, str]:
     """Fetch PR inputs and external dependency states for ``owner/repo``.
 
@@ -423,6 +425,20 @@ def fetch_repo_pr_sequence_inputs(
     Raises ``GitHubReadError`` if any repo-level or critical read fails.
     """
     sem = request_semaphore or _GLOBAL_GITHUB_SEMAPHORE
+    deadline_mono = (
+        time.monotonic() + max(0.0, total_timeout_seconds)
+        if total_timeout_seconds is not None
+        else None
+    )
+
+    def _worker_deadline_ctx() -> Any:
+        if deadline_mono is None:
+            return nullcontext()
+        rem = deadline_mono - time.monotonic()
+        if rem <= 0:
+            raise GitHubReadError("PR sequence fetch timed out")
+        req_deadline = getattr(github_adapter, "request_deadline", None)
+        return req_deadline(rem) if callable(req_deadline) else nullcontext()
     resolved_branch = default_branch
     if not resolved_branch:
         repo_meta = _call_with_semaphore(sem, github_adapter.get_repository_info, owner, repo)
@@ -440,10 +456,11 @@ def fetch_repo_pr_sequence_inputs(
         return [], {}, prs_truncated, resolved_branch
 
     def _fetch_one(summary: dict[str, Any]) -> PRSequenceInput:
-        pr_number = int(summary["number"])
-        pr_detail = _call_with_semaphore(
-            sem, github_adapter.get_pull_request_strict, owner, repo, pr_number
-        )
+        with _worker_deadline_ctx():
+            pr_number = int(summary["number"])
+            pr_detail = _call_with_semaphore(
+                sem, github_adapter.get_pull_request_strict, owner, repo, pr_number
+            )
         head_sha = str(((pr_detail.get("head") or {}).get("sha")) or "")
         base_ref = str(((pr_detail.get("base") or {}).get("ref")) or "")
 
@@ -548,8 +565,18 @@ def fetch_repo_pr_sequence_inputs(
     pr_inputs: list[PRSequenceInput] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(_fetch_one, item) for item in open_prs]
-        for fut in as_completed(futures):
-            pr_inputs.append(fut.result())
+        wait_timeout = (
+            max(0.001, deadline_mono - time.monotonic())
+            if deadline_mono is not None
+            else None
+        )
+        try:
+            for fut in as_completed(futures, timeout=wait_timeout):
+                pr_inputs.append(fut.result())
+        except TimeoutError as exc:
+            for fut in futures:
+                fut.cancel()
+            raise GitHubReadError("PR sequence fetch timed out") from exc
 
     open_nums = {pr.number for pr in pr_inputs}
     external_deps: list[int] = []
@@ -567,28 +594,39 @@ def fetch_repo_pr_sequence_inputs(
 
     if deps_to_fetch:
         def _fetch_dep(dep_num: int) -> tuple[int, str]:
-            try:
-                dep_pr = _call_with_semaphore(
-                    sem, github_adapter.get_pull_request_strict, owner, repo, dep_num
-                )
-            except GitHubReadError as exc:
-                if exc.status_code == 404:
-                    return dep_num, "unknown"
-                raise
-            if dep_pr.get("merged_at") or dep_pr.get("merged") is True:
-                return dep_num, "merged"
-            state = str(dep_pr.get("state") or "").strip().lower()
-            if state == "closed":
-                return dep_num, "closed_unmerged"
-            if state == "open":
-                return dep_num, "open"
-            return dep_num, "unknown"
+            with _worker_deadline_ctx():
+                try:
+                    dep_pr = _call_with_semaphore(
+                        sem, github_adapter.get_pull_request_strict, owner, repo, dep_num
+                    )
+                except GitHubReadError as exc:
+                    if exc.status_code == 404:
+                        return dep_num, "unknown"
+                    raise
+                if dep_pr.get("merged_at") or dep_pr.get("merged") is True:
+                    return dep_num, "merged"
+                state = str(dep_pr.get("state") or "").strip().lower()
+                if state == "closed":
+                    return dep_num, "closed_unmerged"
+                if state == "open":
+                    return dep_num, "open"
+                return dep_num, "unknown"
 
         with ThreadPoolExecutor(max_workers=min(workers, len(deps_to_fetch))) as pool:
             dep_futures = [pool.submit(_fetch_dep, d) for d in deps_to_fetch]
-            for fut in as_completed(dep_futures):
-                d_num, d_state = fut.result()
-                dependency_states[d_num] = d_state
+            dep_timeout = (
+                max(0.001, deadline_mono - time.monotonic())
+                if deadline_mono is not None
+                else None
+            )
+            try:
+                for fut in as_completed(dep_futures, timeout=dep_timeout):
+                    d_num, d_state = fut.result()
+                    dependency_states[d_num] = d_state
+            except TimeoutError as exc:
+                for fut in dep_futures:
+                    fut.cancel()
+                raise GitHubReadError("PR sequence fetch timed out") from exc
 
     return pr_inputs, dependency_states, prs_truncated, resolved_branch
 
@@ -698,7 +736,14 @@ class PRSequenceService:
         self._lock = threading.Lock()
         self._in_flight: dict[tuple[str, str], Future[PRSequenceResult]] = {}
 
-    def get_sequence(self, github_adapter: Any, owner: str, repo: str) -> PRSequenceResult:
+    def get_sequence(
+        self,
+        github_adapter: Any,
+        owner: str,
+        repo: str,
+        *,
+        total_timeout_seconds: float | None = None,
+    ) -> PRSequenceResult:
         """Return PR merge sequence for ``owner/repo``, sharing concurrent fetches."""
         key = (owner.lower(), repo.lower())
         is_leader = False
@@ -713,7 +758,12 @@ class PRSequenceService:
             return fut.result()
 
         try:
-            result = self._execute_fetch(github_adapter, owner, repo)
+            result = self._execute_fetch(
+                github_adapter,
+                owner,
+                repo,
+                total_timeout_seconds=total_timeout_seconds,
+            )
         except BaseException as exc:
             fut.set_exception(exc)
             raise
@@ -724,81 +774,106 @@ class PRSequenceService:
             with self._lock:
                 self._in_flight.pop(key, None)
 
-    def _execute_fetch(self, github_adapter: Any, owner: str, repo: str) -> PRSequenceResult:
-        repo_meta = _call_with_semaphore(
-            self._semaphore, github_adapter.get_repository_info, owner, repo
+    def _execute_fetch(
+        self,
+        github_adapter: Any,
+        owner: str,
+        repo: str,
+        *,
+        total_timeout_seconds: float | None = None,
+    ) -> PRSequenceResult:
+        deadline_mono = (
+            time.monotonic() + max(0.0, total_timeout_seconds)
+            if total_timeout_seconds is not None
+            else None
         )
-        default_branch = str(repo_meta.get("default_branch") or "").strip()
-        if not default_branch:
-            raise GitHubReadError(f"Missing default_branch for {owner}/{repo}")
-
-        head_sha = _call_with_semaphore(
-            self._semaphore, github_adapter.get_branch_head_sha, owner, repo, default_branch
+        req_deadline = getattr(github_adapter, "request_deadline", None)
+        outer_ctx = (
+            req_deadline(total_timeout_seconds)
+            if total_timeout_seconds is not None and callable(req_deadline)
+            else nullcontext()
         )
-
-        fresh = self._cache.get_fresh(owner, repo, default_branch_sha=head_sha)
-        if fresh is not None:
-            return fresh
-
-        open_prs, prs_truncated = _call_with_semaphore(
-            self._semaphore,
-            github_adapter.list_repo_open_pull_requests,
-            owner,
-            repo,
-            limit=self._max_prs,
-        )
-
-        if not open_prs:
-            checked_at = self._utc_clock()
-            empty_result = PRSequenceResult(
-                ready=(),
-                not_ready=(),
-                prs_truncated=prs_truncated,
-                files_truncated=False,
-                incomplete=False,
-                cached=False,
-                stale=False,
-                checked_at=checked_at,
-                default_branch=default_branch,
-                default_branch_sha=head_sha,
+        with outer_ctx:
+            repo_meta = _call_with_semaphore(
+                self._semaphore, github_adapter.get_repository_info, owner, repo
             )
-            self._cache.set(owner, repo, default_branch_sha=head_sha, result=empty_result)
-            return empty_result
+            default_branch = str(repo_meta.get("default_branch") or "").strip()
+            if not default_branch:
+                raise GitHubReadError(f"Missing default_branch for {owner}/{repo}")
 
-        # Worst-case single-page cost (7/PR + external deps) plus per-request reserve guard.
-        estimated_run_cost = 7 * len(open_prs) + self._max_external_deps
-        rate_info = _call_with_semaphore(self._semaphore, github_adapter.get_rate_limit_info)
-        remaining = rate_info.get("remaining")
-        if remaining is not None and remaining < (estimated_run_cost + self._rate_limit_reserve):
-            stale = self._cache.get_matching_sha(owner, repo, default_branch_sha=head_sha)
-            if stale is not None:
-                return stale
-            raise PRSequenceQuotaError(
-                "GitHub API quota is low — please try again later."
+            head_sha = _call_with_semaphore(
+                self._semaphore, github_adapter.get_branch_head_sha, owner, repo, default_branch
             )
 
-        try:
-            pr_inputs, dep_states, prs_truncated, _ = fetch_repo_pr_sequence_inputs(
-                github_adapter,
+            fresh = self._cache.get_fresh(owner, repo, default_branch_sha=head_sha)
+            if fresh is not None:
+                return fresh
+
+            open_prs, prs_truncated = _call_with_semaphore(
+                self._semaphore,
+                github_adapter.list_repo_open_pull_requests,
                 owner,
                 repo,
-                default_branch=default_branch,
-                pre_listed_open_prs=(open_prs, prs_truncated),
-                max_prs=self._max_prs,
-                max_files=self._max_files,
-                max_external_deps=self._max_external_deps,
-                min_remaining_reserve=self._rate_limit_reserve,
-                request_semaphore=self._semaphore,
+                limit=self._max_prs,
             )
-        except GitHubReadError as exc:
-            if exc.rate_limited:
+
+            if not open_prs:
+                checked_at = self._utc_clock()
+                empty_result = PRSequenceResult(
+                    ready=(),
+                    not_ready=(),
+                    prs_truncated=prs_truncated,
+                    files_truncated=False,
+                    incomplete=False,
+                    cached=False,
+                    stale=False,
+                    checked_at=checked_at,
+                    default_branch=default_branch,
+                    default_branch_sha=head_sha,
+                )
+                self._cache.set(owner, repo, default_branch_sha=head_sha, result=empty_result)
+                return empty_result
+
+            # Worst-case single-page cost (7/PR + external deps) plus per-request reserve guard.
+            estimated_run_cost = 7 * len(open_prs) + self._max_external_deps
+            rate_info = _call_with_semaphore(self._semaphore, github_adapter.get_rate_limit_info)
+            remaining = rate_info.get("remaining")
+            if remaining is not None and remaining < (estimated_run_cost + self._rate_limit_reserve):
                 stale = self._cache.get_matching_sha(owner, repo, default_branch_sha=head_sha)
                 if stale is not None:
                     return stale
                 raise PRSequenceQuotaError(
                     "GitHub API quota is low — please try again later."
-                ) from exc
-            raise
+                )
+
+            remaining_budget = (
+                max(0.0, deadline_mono - time.monotonic())
+                if deadline_mono is not None
+                else None
+            )
+            try:
+                pr_inputs, dep_states, prs_truncated, _ = fetch_repo_pr_sequence_inputs(
+                    github_adapter,
+                    owner,
+                    repo,
+                    default_branch=default_branch,
+                    pre_listed_open_prs=(open_prs, prs_truncated),
+                    max_prs=self._max_prs,
+                    max_files=self._max_files,
+                    max_external_deps=self._max_external_deps,
+                    min_remaining_reserve=self._rate_limit_reserve,
+                    request_semaphore=self._semaphore,
+                    total_timeout_seconds=remaining_budget,
+                )
+            except GitHubReadError as exc:
+                if exc.rate_limited:
+                    stale = self._cache.get_matching_sha(owner, repo, default_branch_sha=head_sha)
+                    if stale is not None:
+                        return stale
+                    raise PRSequenceQuotaError(
+                        "GitHub API quota is low — please try again later."
+                    ) from exc
+                raise
         planned = plan_pr_sequence(
             pr_inputs,
             dependency_states=dep_states,

@@ -2233,6 +2233,7 @@ def run_bot(config_path: str) -> None:
                 github_adapter,
                 config.github.org,
                 cleaned_repo,
+                total_timeout_seconds=120.0,
             )
         except PRSequenceQuotaError:
             await interaction.followup.send(
