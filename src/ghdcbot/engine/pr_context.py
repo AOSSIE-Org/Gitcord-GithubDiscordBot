@@ -9,6 +9,8 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
+from ghdcbot.engine.notifications import _sanitize_discord_title
+
 logger = logging.getLogger(__name__)
 
 MAX_PR_PREVIEW_URLS = 3
@@ -364,7 +366,7 @@ def build_pr_embed(
             },
             {
                 "name": "Title",
-                "value": pr.get("title", "Untitled")[:256],  # Discord limit
+                "value": _sanitize_discord_title(pr.get("title", "Untitled"), max_len=256),
                 "inline": False,
             },
             {

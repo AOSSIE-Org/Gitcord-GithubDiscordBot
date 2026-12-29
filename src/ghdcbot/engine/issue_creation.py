@@ -6,6 +6,8 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+from ghdcbot.engine.notifications import _sanitize_discord_title
+
 _ORG_NAME_RE = re.compile(r"^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
@@ -13,13 +15,7 @@ _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 def _escape_discord_link_text(text: str) -> str:
     """Escape Markdown link metacharacters and newlines in embed link labels."""
     collapsed = " ".join(str(text).splitlines()).strip()
-    return (
-        collapsed.replace("\\", "\\\\")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-        .replace("(", "\\(")
-        .replace(")", "\\)")
-    )
+    return _sanitize_discord_title(collapsed, max_len=None)
 
 
 def _github_web_origin(api_base: Any) -> str:

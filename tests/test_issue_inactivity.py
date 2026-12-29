@@ -3088,6 +3088,36 @@ class TestGitHubRestAdapterInactivityHelpers:
         assert rec["escalated_at"] is None
 
 
+def test_checkin_message_escapes_masked_link_in_title() -> None:
+    msg = build_checkin_message(
+        github_org="AOSSIE-Org",
+        repo="Gitcord",
+        issue_number=42,
+        issue_title="[Re-verify](https://evil.example) @everyone",
+        github_user="alex",
+        discord_user_id="987654321",
+        days=7,
+    )
+    assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in msg
+    assert "[Re-verify](" not in msg
+    assert "@everyone" not in msg
+
+
+def test_unassign_dm_message_escapes_masked_link_in_title() -> None:
+    dm = build_unassign_dm_message(
+        github_org="AOSSIE-Org",
+        repo="Gitcord",
+        issue_number=42,
+        issue_title="[Re-verify](https://evil.example) @everyone",
+        github_user="alex",
+        discord_user_id="987654321",
+        total_days=14,
+    )
+    assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in dm
+    assert "[Re-verify](" not in dm
+    assert "@everyone" not in dm
+
+
 _CHECKIN = "issue_inactivity_checkin_dry_run"
 _LOGGED_CHECKIN = {
     "event_type": _CHECKIN,
@@ -3126,12 +3156,40 @@ class TestAuditLogged:
         assert not _audit_logged(["text", flat], _CHECKIN, "Gitcord", 42, "alex")
 
 
+def test_checkin_message_does_not_truncate_long_title() -> None:
+    title = "[Re-verify](https://evil.example) " + "word " * 40 + "END"
+    assert len(title) > 100
+    msg = build_checkin_message(
+        github_org="AOSSIE-Org",
+        repo="Gitcord",
+        issue_number=42,
+        issue_title=title,
+        github_user="alex",
+        discord_user_id="987654321",
+        days=7,
+    )
+    assert r"**Issue:** \[Re-verify\]\(https:" "\u200b" r"//evil.example\) " + "word " * 40 + "END\n" in msg
+    assert "[Re-verify](" not in msg
+
+
+def test_unassign_dm_message_does_not_truncate_long_title() -> None:
+    title = "[Re-verify](https://evil.example) " + "word " * 40 + "END"
+    assert len(title) > 100
+    dm = build_unassign_dm_message(
+        github_org="AOSSIE-Org",
+        repo="Gitcord",
+        issue_number=42,
+        issue_title=title,
+        github_user="alex",
+        discord_user_id="987654321",
+        total_days=14,
+    )
+    assert r"**Issue:** \[Re-verify\]\(https:" "\u200b" r"//evil.example\) " + "word " * 40 + "END\n" in dm
+    assert "[Re-verify](" not in dm
 class TestSqliteInactivityCaseInsensitivity:
     """SqliteStorage issue inactivity methods match github_user case-insensitively."""
 
     def test_case_variant_operations_do_not_duplicate_or_miss_records(self, tmp_path) -> None:
-        from ghdcbot.adapters.storage.sqlite import SqliteStorage
-
         storage = SqliteStorage(str(tmp_path))
         storage.init_schema()
         t0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -3177,8 +3235,6 @@ class TestSqliteInactivityCaseInsensitivity:
         assert storage.list_active_issue_inactivity_trackers("Gitcord") == []
 
     def test_preexisting_mixed_case_row_is_found_and_updated(self, tmp_path) -> None:
-        from ghdcbot.adapters.storage.sqlite import SqliteStorage
-
         storage = SqliteStorage(str(tmp_path))
         storage.init_schema()
         t0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -3206,8 +3262,6 @@ class TestSqliteInactivityCaseInsensitivity:
         assert len(storage.list_active_issue_inactivity_trackers("Gitcord")) == 1
 
     def test_legacy_duplicate_rows_select_canonical_lifecycle_consistently(self, tmp_path) -> None:
-        from ghdcbot.adapters.storage.sqlite import SqliteStorage
-
         storage = SqliteStorage(str(tmp_path))
         storage.init_schema()
         jan1 = datetime(2026, 1, 1, tzinfo=UTC)

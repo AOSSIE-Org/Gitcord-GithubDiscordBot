@@ -152,6 +152,37 @@ def test_create_issue_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     assert issue is None
 
 
+def test_build_issue_created_embed_escapes_masked_link_in_title() -> None:
+    issue_data = {
+        "number": 42,
+        "title": "[Re-verify](https://evil.example) @everyone",
+        "html_url": "https://github.com/org/repo/issues/42",
+        "state": "open",
+    }
+    embed = build_issue_created_embed(issue_data, "org", "repo", "testuser", "123")
+
+    fields = {f["name"]: f["value"] for f in embed["fields"]}
+    assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in fields["Issue"]
+    assert "[Re-verify](" not in fields["Issue"]
+    assert "@everyone" not in fields["Issue"]
+    assert fields["Issue"].startswith("[#42: ")
+    assert fields["Issue"].endswith("](https://github.com/org/repo/issues/42)")
+
+
+def test_build_issue_created_embed_label_stays_inside_code_span() -> None:
+    issue_data = {
+        "number": 42,
+        "title": "Bug found",
+        "html_url": "https://github.com/org/repo/issues/42",
+        "state": "open",
+        "labels": [{"name": "[x](https://evil.example)"}],
+    }
+    embed = build_issue_created_embed(issue_data, "org", "repo", "testuser", "123")
+
+    fields = {f["name"]: f["value"] for f in embed["fields"]}
+    assert fields["Labels"] == "`[x](https://evil.example)`"
+
+
 @pytest.mark.parametrize("bad_repo", [".", "..", "repo/sub", "my repo", "   "])
 def test_validate_issue_params_rejects_dot_and_unsafe_repos(bad_repo: str) -> None:
     ok, err = validate_issue_params("Valid Title", bad_repo, "AOSSIE-Org")
@@ -185,7 +216,7 @@ def test_build_issue_created_embed_escapes_markdown_and_rejects_unsafe_url() -> 
     assert embed["url"] == "https://github.com/AOSSIE-Org/Gitcord/issues/7"
     fields = {f["name"]: f["value"] for f in embed["fields"]}
     assert fields["Issue"] == (
-        "[#7: Fix \\[click me\\]\\(https://evil.example\\) next line]"
+        "[#7: Fix \\[click me\\]\\(https:\u200b//evil.example\\) next line]"
         "(https://github.com/AOSSIE-Org/Gitcord/issues/7)"
     )
     assert fields["Labels"] == "`bug'inject`"

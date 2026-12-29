@@ -413,3 +413,62 @@ def test_group_pending_requests_by_repo_deterministic_ordering() -> None:
     assert [x["repo"] for x in r1] == [x["repo"] for x in r2]
     assert r1[0]["repo"] == "a" and r1[0]["count"] == 2
     assert r1[1]["repo"] == "b" and r1[1]["count"] == 1
+
+
+def _mentor_embed_fields(title: str, labels: list[dict] | None = None) -> dict[str, str]:
+    now = datetime.fromisoformat("2026-01-01T00:00:00+00:00")
+    request = {
+        "request_id": "req-1",
+        "discord_user_id": "123",
+        "github_user": "alice",
+        "owner": "org",
+        "repo": "repo",
+        "issue_number": 42,
+        "issue_url": "https://github.com/org/repo/issues/42",
+        "created_at": now.isoformat(),
+        "status": "pending",
+    }
+    issue = {
+        "title": title,
+        "state": "open",
+        "number": 42,
+        "labels": labels or [],
+        "assignees": [],
+        "created_at": now.isoformat(),
+        "html_url": request["issue_url"],
+    }
+    embed = build_mentor_request_embed(
+        request=request,
+        issue=issue,
+        contributor_discord_mention="<@123>",
+        contributor_roles=["Contributor"],
+        merged_count=2,
+        last_merged_at=now,
+        eligibility_verdict="eligible",
+        eligibility_reason="Meets role and activity criteria.",
+        eligible_roles_config=["Contributor"],
+        period_days=30,
+        now=now,
+    )
+    return {f["name"]: f["value"] for f in embed["fields"]}
+
+
+def test_build_mentor_request_embed_escapes_masked_link_in_title() -> None:
+    value = _mentor_embed_fields("[Re-verify](https://evil.example) @everyone")["Issue"]
+    assert r"\[Re-verify\]\(https:" in value
+    assert "[Re-verify](" not in value
+    assert "@everyone" not in value
+    assert value.startswith("#42: ")
+
+
+def test_build_mentor_request_embed_cuts_title_at_200_before_escaping() -> None:
+    value = _mentor_embed_fields("*" * 300)["Issue"]
+    assert value == "#42: " + "\\*" * 200
+
+
+def test_build_mentor_request_embed_escapes_masked_link_in_label() -> None:
+    labels = [{"name": "[x](https://evil.example)"}, {"name": "good_first_issue"}]
+    value = _mentor_embed_fields("Plain title", labels)["Labels"]
+    assert "[x](" not in value
+    assert "https://evil.example" not in value
+    assert "good\\_first\\_issue" in value

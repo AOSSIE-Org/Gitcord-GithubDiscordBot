@@ -2416,6 +2416,55 @@ class TestRepoRecommendationAndAutocomplete:
         rest_adapter._paginate = MagicMock(return_value=iter([]))  # type: ignore[method-assign]
         assert rest_adapter.get_pull_request_review_comments("org", "my-repo", 7) == []
 
+    @pytest.mark.asyncio
+    async def test_pr_status_cmd_escapes_and_keeps_full_issue_title(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from ghdcbot.bot import PRStatusModal
+        from ghdcbot.config.models import (
+            BotConfig,
+            DiscordConfig,
+            GitHubConfig,
+            RepoFilterConfig,
+            RuntimeConfig,
+        )
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                repos=RepoFilterConfig(mode="allow", names=["Knowledge-Agent"]),
+            ),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        mock_github = MagicMock()
+        mock_github.get_pull_request.return_value = None
+        mock_github.get_issue.return_value = {
+            "title": "[Re-verify](https://evil.example) @everyone " + "word " * 40 + "END",
+            "state": "open",
+        }
+
+        modal = PRStatusModal(repo=None, config=cfg, github_adapter=mock_github)
+        modal.pr_number._value = "1"
+
+        mock_interaction = MagicMock()
+        mock_interaction.response.defer = AsyncMock()
+        mock_interaction.followup.send = AsyncMock()
+
+        await modal.on_submit(mock_interaction)
+
+        msg = mock_interaction.followup.send.call_args[0][0]
+        assert r"\[Re-verify\]\(https:" in msg
+        assert "[Re-verify](" not in msg
+        assert "@everyone" not in msg
+        assert "word " * 40 + "END" in msg
+
 
 # ===================================================================
 # /pr-status view: per-user cooldown on button and modal fetches
@@ -2586,6 +2635,31 @@ async def test_repo_suggestions_without_discovery_support() -> None:
 
     config = {"github": {"repos": {"mode": "allow", "names": ["configured"]}}}
     assert await get_repo_suggestions(config, object(), "conf") == ["configured"]
+
+
+def test_format_single_pr_status_escapes_masked_link_in_title() -> None:
+    health = _make_health(title="[Re-verify](https://evil.example) @everyone")
+    message = format_single_pr_status(health, "org")
+    assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in message
+    assert "[Re-verify](" not in message
+    assert "@everyone" not in message
+
+
+def test_format_all_pr_status_escapes_masked_link_in_title() -> None:
+    health = _make_health(title="[Re-verify](https://evil.example) @everyone")
+    text = "\n".join(format_all_pr_status([health], "org", skip=0, total=1))
+    assert r"\[Re-verify\]\(https:" "\u200b" r"//evil.example\)" in text
+    assert "[Re-verify](" not in text
+    assert "@everyone" not in text
+
+
+def test_format_all_pr_status_truncates_before_escaping() -> None:
+    # The cut lands right after "[": truncating first keeps "\[", escaping first would drop it.
+    health = _make_health(title="a" * 66 + "[x](https://evil.example)")
+    text = "\n".join(format_all_pr_status([health], "org", skip=0, total=1))
+    assert "a" * 66 + r"\[..." in text
+    assert "[x]" not in text
+    assert "evil.example" not in text
 
 
 # ===================================================================

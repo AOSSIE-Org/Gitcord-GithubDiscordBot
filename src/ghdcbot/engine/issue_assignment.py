@@ -8,6 +8,8 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from ghdcbot.engine.notifications import _sanitize_discord_title
+
 logger = logging.getLogger(__name__)
 
 _ALLOWED_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
@@ -221,7 +223,7 @@ def build_assignment_confirmation_embed(
             },
             {
                 "name": "Issue",
-                "value": f"#{issue.get('number', '?')}: {issue.get('title', 'Untitled')[:100]}",
+                "value": f"#{issue.get('number', '?')}: {_sanitize_discord_title(issue.get('title') or 'Untitled')}",
                 "inline": False,
             },
             {

@@ -767,7 +767,7 @@ class PRStatusView(discord.ui.View):
         if dropdown_items:
             options = [
                 discord.SelectOption(
-                    label=f"#{s.number}: {truncate_text(sanitize_discord_title(s.title), 40)}",
+                    label=f"#{s.number}: {sanitize_discord_title(truncate_text(s.title, 40), max_len=None, escape_markdown=False)}",
                     value=f"{s.repo}:{s.number}",
                     description=truncate_text(
                         f"{s.repo} · {REVIEW_LABEL.get(s.review_state, s.review_state)}",

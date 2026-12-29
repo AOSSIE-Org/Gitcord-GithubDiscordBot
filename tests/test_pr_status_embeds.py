@@ -155,6 +155,25 @@ async def test_dropdown_options_aligned_with_displayed_entries() -> None:
 
 
 @pytest.mark.asyncio
+async def test_dropdown_label_has_no_markdown_escapes_and_breaks_urls() -> None:
+    title = "fix_snake_case *bold* [x](https://e.example)"
+    cfg = MagicMock()
+    cfg.github.org = "org"
+    view = PRStatusView("org", cfg, MagicMock())
+    view.statuses = [_make_health(repo="repo-a", number=7, title=title)]
+    view.total = 1
+    view._build_components()
+
+    dropdown = next(c for c in view.children if isinstance(c, PRSelectDropdown))
+    label = dropdown.options[0].label
+    assert label.startswith("#7: fix_snake_case *bold* ")
+    assert "\\" not in label
+    assert "https://e.example" not in label
+    assert "https:" + chr(0x200B) + "//" in label
+    assert len(label) <= 100
+
+
+@pytest.mark.asyncio
 async def test_dropdown_selects_correct_pr_when_numbers_duplicate_across_repos() -> None:
     """Two repos sharing PR #42 must resolve to distinct PR objects via dropdown callback."""
     pr_a = _make_health(repo="repo-alpha", number=42, title="Alpha PR", ci_status="failing")
