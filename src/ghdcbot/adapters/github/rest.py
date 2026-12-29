@@ -1482,6 +1482,240 @@ class GitHubRestAdapter:
             return response.json()
         return None
 
+    def _validate_repo_segment(self, repo: str) -> str:
+        """Validate a GitHub repository name before interpolating into API paths."""
+        clean = (repo or "").strip()
+        if not clean or clean in (".", "..") or not re.fullmatch(r"[A-Za-z0-9_.\-]+", clean):
+            raise ValueError(f"Invalid repository name: {repo!r}")
+        return clean
+
+    def _parse_iso_utc(self, value: object) -> datetime | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+    def get_latest_release_or_tag(self, repo: str) -> dict | None:
+        """Return {'tag': str, 'published_at': datetime | None, 'source': 'release'|'tag'} or None.
+
+        Returns None only when the repository has neither a GitHub release nor any tags.
+        Raises RuntimeError when GitHub fails, returns invalid JSON, or a tag's commit
+        timestamp cannot be resolved.
+        """
+        repo_name = self._validate_repo_segment(repo)
+        rel_resp = self._request(
+            "GET",
+            f"/repos/{self._org}/{repo_name}/releases/latest",
+            allow_404=True,
+        )
+        if rel_resp is None:
+            raise RuntimeError(
+                f"Could not fetch latest release for {self._org}/{repo_name}; pass an explicit since date."
+            )
+        if rel_resp.status_code == 200:
+            try:
+                payload = rel_resp.json()
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise RuntimeError(
+                    f"Latest release lookup returned invalid JSON for {self._org}/{repo_name}."
+                ) from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("tag_name"), str):
+                raise RuntimeError(
+                    f"Latest release lookup returned unexpected payload for {self._org}/{repo_name}."
+                )
+            tag = payload["tag_name"].strip()
+            if not tag:
+                raise RuntimeError(
+                    f"Latest release for {self._org}/{repo_name} has an empty tag_name."
+                )
+            ts = payload.get("published_at") or payload.get("created_at")
+            published_at = self._parse_iso_utc(ts)
+            if published_at is None:
+                raise RuntimeError(
+                    f"Latest release '{tag}' has no valid timestamp; pass an explicit since date."
+                )
+            return {"tag": tag, "published_at": published_at, "source": "release"}
+
+        if rel_resp.status_code != 404:
+            raise RuntimeError(
+                f"Could not fetch latest release for {self._org}/{repo_name} "
+                f"(status {rel_resp.status_code}); pass an explicit since date."
+            )
+
+        tag_resp = self._request(
+            "GET",
+            f"/repos/{self._org}/{repo_name}/tags",
+            params={"per_page": 1},
+            allow_404=True,
+        )
+        if tag_resp is None or tag_resp.status_code not in (200, 404):
+            status = getattr(tag_resp, "status_code", None)
+            raise RuntimeError(
+                f"Could not fetch tags for {self._org}/{repo_name} (status {status}); "
+                "pass an explicit since date."
+            )
+        if tag_resp.status_code == 404:
+            return None
+        try:
+            tags = tag_resp.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError(
+                f"Tag lookup returned invalid JSON for {self._org}/{repo_name}."
+            ) from exc
+        if not isinstance(tags, list):
+            raise RuntimeError(
+                f"Tag lookup returned non-list payload for {self._org}/{repo_name}."
+            )
+        if not tags:
+            return None
+        first_tag = tags[0]
+        tag_name = first_tag.get("name") if isinstance(first_tag, dict) else None
+        if not isinstance(tag_name, str) or not tag_name.strip():
+            raise RuntimeError(
+                f"Tag lookup returned invalid tag entry for {self._org}/{repo_name}."
+            )
+        clean_tag = tag_name.strip()
+        commit_obj = first_tag.get("commit") if isinstance(first_tag, dict) else None
+        sha = commit_obj.get("sha") if isinstance(commit_obj, dict) else None
+        if not isinstance(sha, str) or not sha.strip():
+            raise RuntimeError(
+                f"Could not resolve commit SHA for tag '{clean_tag}'; pass an explicit since date."
+            )
+        commit_resp = self._request(
+            "GET",
+            f"/repos/{self._org}/{repo_name}/commits/{sha.strip()}",
+        )
+        if commit_resp is None or commit_resp.status_code != 200:
+            raise RuntimeError(
+                f"Could not resolve commit timestamp for tag '{clean_tag}'; pass an explicit since date."
+            )
+        try:
+            commit_payload = commit_resp.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError(
+                f"Commit lookup for tag '{clean_tag}' returned invalid JSON; pass an explicit since date."
+            ) from exc
+        commit_meta = commit_payload.get("commit") if isinstance(commit_payload, dict) else None
+        committer = commit_meta.get("committer") if isinstance(commit_meta, dict) else None
+        author = commit_meta.get("author") if isinstance(commit_meta, dict) else None
+        ts = (
+            (committer.get("date") if isinstance(committer, dict) else None)
+            or (author.get("date") if isinstance(author, dict) else None)
+        )
+        published_at = self._parse_iso_utc(ts)
+        if published_at is None:
+            raise RuntimeError(
+                f"Could not resolve commit timestamp for tag '{clean_tag}'; pass an explicit since date."
+            )
+        return {"tag": clean_tag, "published_at": published_at, "source": "tag"}
+
+    def list_merged_pull_requests_since(
+        self,
+        repo: str,
+        *,
+        since: datetime | None = None,
+        base_branch: str | None = None,
+        max_pages: int = 10,
+    ) -> tuple[list[dict], bool]:
+        """List merged PRs for a repo after `since`, returning (prs, incomplete)."""
+        repo_name = self._validate_repo_segment(repo)
+        since_utc: datetime | None = None
+        if since is not None:
+            since_utc = since.replace(tzinfo=UTC) if since.tzinfo is None else since.astimezone(UTC)
+        clean_base = base_branch.strip() if isinstance(base_branch, str) and base_branch.strip() else None
+
+        collected: list[dict] = []
+        seen: set[int] = set()
+        incomplete = False
+        page = 1
+        while page <= max_pages:
+            response = self._request(
+                "GET",
+                f"/repos/{self._org}/{repo_name}/pulls",
+                params={
+                    "state": "closed",
+                    "sort": "updated",
+                    "direction": "desc",
+                    "per_page": 100,
+                    "page": page,
+                    **({"base": clean_base} if clean_base is not None else {}),
+                },
+            )
+            if response is None or response.status_code != 200:
+                return collected, True
+            try:
+                rows = response.json()
+            except (ValueError, TypeError, AttributeError):
+                return collected, True
+            if not isinstance(rows, list):
+                return collected, True
+            if not rows:
+                if _has_next_page(response.headers.get("Link")):
+                    page += 1
+                    continue
+                return collected, incomplete
+
+            stop_early = False
+            for pr in rows:
+                if not isinstance(pr, dict):
+                    incomplete = True
+                    continue
+                if since_utc is not None:
+                    upd_raw = pr.get("updated_at")
+                    if isinstance(upd_raw, str) and upd_raw.strip():
+                        upd_dt = self._parse_iso_utc(upd_raw)
+                        if upd_dt is not None and upd_dt < since_utc:
+                            stop_early = True
+                            break
+                merged_raw = pr.get("merged_at")
+                if merged_raw is None:
+                    continue
+                if not isinstance(merged_raw, str) or not merged_raw.strip():
+                    incomplete = True
+                    continue
+                merged_dt = self._parse_iso_utc(merged_raw)
+                if merged_dt is None:
+                    incomplete = True
+                    continue
+                if since_utc is not None and merged_dt <= since_utc:
+                    continue
+                if clean_base is not None:
+                    base_obj = pr.get("base")
+                    base_ref = base_obj.get("ref") if isinstance(base_obj, dict) else None
+                    if base_ref != clean_base:
+                        continue
+                num = pr.get("number")
+                if not isinstance(num, int) or isinstance(num, bool) or num <= 0:
+                    incomplete = True
+                    continue
+                if num in seen:
+                    continue
+                seen.add(num)
+                user_obj = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+                raw_labels = pr.get("labels")
+                label_names = [
+                    str(lbl.get("name"))
+                    for lbl in (raw_labels if isinstance(raw_labels, list) else ())
+                    if isinstance(lbl, dict) and lbl.get("name")
+                ]
+                collected.append(
+                    {
+                        "number": num,
+                        "title": pr.get("title") or "",
+                        "author": user_obj.get("login") or "unknown",
+                        "html_url": pr.get("html_url") or "",
+                        "merged_at": merged_raw,
+                        "labels": label_names,
+                    }
+                )
+            if stop_early or not _has_next_page(response.headers.get("Link")):
+                return collected, incomplete
+            page += 1
+        return collected, True
+
     def get_pull_request_reviews(
         self, owner: str, repo: str, pr_number: int
     ) -> ReviewList | None:

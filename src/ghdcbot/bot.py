@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -91,6 +92,12 @@ from ghdcbot.engine.repo_health import (
     compute_repo_health,
     format_repo_health_embed,
 )
+from ghdcbot.engine.release_notes import (
+    build_release_notes_draft,
+    format_release_notes_discord,
+    format_release_notes_markdown,
+    parse_since_date,
+)
 from ghdcbot.engine.availability import (
     format_ooo_status_message,
     parse_ooo_duration,
@@ -122,6 +129,7 @@ SLASH_CMD_PR_STATUS = "pr-status"
 SLASH_CMD_CREATE_ISSUE = "create-issue"
 SLASH_CMD_HELP_LINK = HELP_LINK_COMMAND_NAME
 SLASH_CMD_REPO_HEALTH = "repo-health"
+SLASH_CMD_RELEASE_NOTES = "release-notes"
 SLASH_CMD_OOO = "ooo"
 
 logger = logging.getLogger("ghdcbot.bot")
@@ -2158,6 +2166,116 @@ def run_bot(config_path: str) -> None:
 
     @repo_health_cmd.autocomplete("repo")
     async def repo_health_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        suggestions = await get_repo_suggestions(config, github_adapter, current)
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
+
+    @tree.command(
+        name=SLASH_CMD_RELEASE_NOTES,
+        description="Draft release notes from merged PRs since the latest release or a date (read-only)",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        repo="Repository name in the org",
+        since="Optional start date (YYYY-MM-DD or ISO-8601; defaults to latest release)",
+        base="Optional base branch filter (e.g. main)",
+        public="Post visibly in channel instead of ephemeral (default False)",
+    )
+    @app_commands.checks.cooldown(1, 15.0)
+    @app_commands.check(command_permission_check(SLASH_CMD_RELEASE_NOTES, allow_all_by_default=False))
+    async def release_notes_cmd(
+        interaction: discord.Interaction,
+        repo: str,
+        since: str | None = None,
+        base: str | None = None,
+        public: bool = False,
+    ) -> None:
+        clean_repo = (repo or "").strip()
+        if not clean_repo or not is_repo_allowed(getattr(config.github, "repos", None), clean_repo):
+            msg = f"❌ Repository `{clean_repo[:200]}` is not allowed by Gitcord configuration."
+            await interaction.response.send_message(
+                msg[:1900],
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        try:
+            since_dt = parse_since_date(since)
+        except ValueError as exc:
+            await interaction.response.send_message(
+                f"❌ {exc}"[:1900],
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        ephemeral = not bool(public)
+        await interaction.response.defer(ephemeral=ephemeral)
+
+        def _build_draft():
+            from contextlib import nullcontext
+
+            deadline_fn = getattr(github_adapter, "request_deadline", None)
+            ctx = deadline_fn(120.0) if callable(deadline_fn) else nullcontext()
+            with ctx:
+                resolved_since = since_dt
+                tag_name: str | None = None
+                if resolved_since is None:
+                    latest = github_adapter.get_latest_release_or_tag(clean_repo)
+                    if latest:
+                        tag_name = latest.get("tag")
+                        resolved_since = latest.get("published_at")
+                prs, incomplete = github_adapter.list_merged_pull_requests_since(
+                    clean_repo,
+                    since=resolved_since,
+                    base_branch=base,
+                )
+            return build_release_notes_draft(
+                prs,
+                org=config.github.org,
+                repo=clean_repo,
+                tag_name=tag_name,
+                since=resolved_since,
+                base_branch=base,
+                incomplete=incomplete,
+            )
+
+        try:
+            draft = await asyncio.to_thread(_build_draft)
+        except (RuntimeError, ValueError) as exc:
+            await interaction.followup.send(
+                f"❌ {exc}"[:1900],
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        summary_text = format_release_notes_discord(draft)
+        markdown_text = format_release_notes_markdown(draft)
+        needs_attachment = draft.total_prs > 0 and (
+            len(markdown_text) > 1900 or "see attached `.md` file" in summary_text
+        )
+        file_obj = (
+            discord.File(
+                fp=io.BytesIO(markdown_text.encode("utf-8")),
+                filename=f"release-notes-{clean_repo}.md",
+            )
+            if needs_attachment
+            else None
+        )
+        send_kwargs: dict = {
+            "content": summary_text,
+            "ephemeral": ephemeral,
+            "allowed_mentions": discord.AllowedMentions.none(),
+        }
+        if file_obj is not None:
+            send_kwargs["file"] = file_obj
+        await interaction.followup.send(**send_kwargs)
+
+    @release_notes_cmd.autocomplete("repo")
+    async def release_notes_repo_autocomplete(
         interaction: discord.Interaction,
         current: str,
     ) -> list[app_commands.Choice[str]]:
