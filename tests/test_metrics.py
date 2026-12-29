@@ -214,8 +214,9 @@ def test_rank_by_activity_breaks_ties_case_insensitively(tmp_path) -> None:
     period_end = datetime(2024, 1, 31, tzinfo=timezone.utc)
     period_start = period_end - timedelta(days=30)
 
-    def ranks(other_login: str) -> list[str]:
-        storage = SqliteStorage(str(tmp_path / other_login))
+    def ranks(other_login: str, directory: str) -> list[str]:
+        # Distinct directory names: "bob" and "Bob" collide on a case-insensitive filesystem.
+        storage = SqliteStorage(str(tmp_path / directory))
         storage.init_schema()
         storage.record_contributions([
             ContributionEvent("alice", "comment", "r", period_end - timedelta(days=1), {}),
@@ -224,5 +225,5 @@ def test_rank_by_activity_breaks_ties_case_insensitively(tmp_path) -> None:
         metrics = get_contribution_metrics(storage, period_start, period_end, {})
         return [m.github_user for m in rank_by_activity(metrics)]
 
-    assert ranks("bob") == ["alice", "bob"]
-    assert ranks("Bob") == ["alice", "Bob"]
+    assert ranks("bob", "lower") == ["alice", "bob"]
+    assert ranks("Bob", "upper") == ["alice", "Bob"]
