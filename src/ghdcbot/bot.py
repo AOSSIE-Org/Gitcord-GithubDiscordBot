@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -52,6 +53,7 @@ from ghdcbot.engine.issue_list import (
     normalize_issue_labels,
     resolve_repo_for_issue,
 )
+from ghdcbot.engine.issue_recommendations import CANDIDATE_LIMIT, parse_skills, rank_issues
 from ghdcbot.engine.metrics import (
     build_contribution_summary_message,
     get_contribution_metrics,
@@ -1751,6 +1753,84 @@ def run_bot(config_path: str) -> None:
             len(choices),
         )
         return choices
+
+    @tree.command(
+        name="recommend-issues",
+        description="Find recent unassigned issues matching your skills in one repository",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        skills="Up to 5 comma-separated skills, e.g. Python, SQLite",
+        repo="Repository name (defaults to the current project)",
+    )
+    @app_commands.checks.cooldown(1, 15.0)
+    async def recommend_issues_cmd(
+        interaction: discord.Interaction,
+        skills: app_commands.Range[str, 1, 100],
+        repo: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        async def reply(message: str) -> None:
+            await interaction.followup.send(
+                message,
+                ephemeral=True,
+                suppress_embeds=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        terms = parse_skills(skills)
+        if not 1 <= len(terms) <= 5:
+            await reply("Enter 1 to 5 comma-separated skills, e.g. Python, SQLite.")
+            return
+        channel = interaction.channel
+        project, error = resolve_repo_for_issue(
+            config=config,
+            channel_id=interaction.channel_id,
+            channel_name=getattr(channel, "name", None),
+            repo=repo,
+            parent_channel_id=getattr(channel, "parent_id", None),
+            parent_channel_name=getattr(getattr(channel, "parent", None), "name", None),
+        )
+        if error or not project:
+            await reply(error or "Please specify a repository.")
+            return
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", project) or project in {".", ".."}:
+            await reply("Please use a repository name without the owner or URL.")
+            return
+
+        list_issues = getattr(github_adapter, "list_repo_open_issues", None)
+        if not callable(list_issues):
+            await reply("This GitHub adapter cannot list repository issues.")
+            return
+        org = config.github.org
+        try:
+            items = await asyncio.to_thread(
+                list_issues, org, project, CANDIDATE_LIMIT, unassigned=True
+            )
+        except Exception:
+            logger.exception("Could not fetch issues for /recommend-issues")
+            items = None
+        if items is None:
+            await reply("Error fetching issues. Please try again later.")
+            return
+
+        results = await asyncio.to_thread(rank_issues, items, terms)
+        if not results:
+            await reply(f"No matching recent unassigned issues in **{project}**.")
+            return
+        lines = [f"**Skill matches in {project}** · Check comments and linked PRs before starting."]
+        for number, title, matches in results:
+            url = f"https://github.com/{org}/{project}/issues/{number}"
+            safe_title = discord.utils.escape_markdown(title[:90], ignore_links=False)
+            reason = discord.utils.escape_markdown(", ".join(matches), ignore_links=False)
+            entry = f"[#{number}]({url}) {safe_title}\nMatched {reason}"
+            if len("\n\n".join([*lines, entry])) > 1900:
+                break
+            lines.append(entry)
+        await reply("\n\n".join(lines))
+
+    recommend_issues_cmd.autocomplete("repo")(issue_repo_autocomplete)
 
     @tree.command(
         name="who-is",
