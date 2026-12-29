@@ -88,7 +88,9 @@ def plan_merge_based_roles(
     
     plans: list[DiscordRolePlan] = []
     for mapping in sorted(identity_mappings, key=lambda m: m.discord_user_id):
-        current_roles = set(member_roles.get(mapping.discord_user_id, []))
+        current_roles_lower = {
+            role.strip().lower() for role in member_roles.get(mapping.discord_user_id, [])
+        }
         merged_count = merged_pr_counts.get(mapping.github_user, 0)
         
         # Find highest eligible role (promotion-only)
@@ -98,8 +100,10 @@ def plan_merge_based_roles(
             if merged_count >= rule.min_merged_prs
         }
         
-        # Only add roles that user doesn't have yet (promotion-only)
-        roles_to_add = eligible_roles - current_roles
+        # Only add roles that user doesn't have yet (promotion-only, case-insensitive)
+        roles_to_add = {
+            role for role in eligible_roles if role.strip().lower() not in current_roles_lower
+        }
         if roles_to_add:
             # Build role -> threshold mapping for selection
             role_threshold_map = {rule.discord_role: rule.min_merged_prs for rule in sorted_rules}
@@ -160,7 +164,7 @@ def plan_discord_roles(
     """
     score_lookup = {score.github_user: score.points for score in scores}
     role_thresholds = sorted(role_mappings, key=lambda r: r.min_score)
-    managed_roles = {mapping.discord_role for mapping in role_thresholds}
+    managed_roles_lower = {mapping.discord_role.strip().lower() for mapping in role_thresholds}
 
     plans: list[DiscordRolePlan] = []
     
@@ -192,7 +196,8 @@ def plan_discord_roles(
     repo_based_roles: dict[str, set[str]] = {}
     
     for mapping in sorted(identity_list, key=lambda m: m.discord_user_id):
-        current_roles = set(member_roles.get(mapping.discord_user_id, []))
+        current_roles = list(member_roles.get(mapping.discord_user_id, []))
+        current_roles_lower = {role.strip().lower() for role in current_roles}
         points = score_lookup.get(mapping.github_user, 0)
         
         # Score-based roles
@@ -204,6 +209,7 @@ def plan_discord_roles(
         score_based_roles[mapping.discord_user_id] = score_desired
         
         # Merge-based roles (if enabled) - only highest eligible role
+        selected_merge_rule = None
         if (
             merge_role_rules
             and merge_role_rules.enabled
@@ -214,13 +220,14 @@ def plan_discord_roles(
                 merge_role_rules.rules, key=lambda rule: rule.min_merged_prs
             )
             # Find highest eligible role (deterministic: last in sorted rules)
-            eligible_merge_roles = [
-                rule.discord_role
+            eligible_merge_rules = [
+                rule
                 for rule in sorted_merge_rules
                 if merged_count >= rule.min_merged_prs
             ]
             # Highest eligible role is the last one (rules sorted by threshold ascending)
-            merge_desired = {eligible_merge_roles[-1]} if eligible_merge_roles else set()
+            selected_merge_rule = eligible_merge_rules[-1] if eligible_merge_rules else None
+            merge_desired = {selected_merge_rule.discord_role} if selected_merge_rule else set()
             merge_based_roles[mapping.discord_user_id] = merge_desired
         else:
             merge_based_roles[mapping.discord_user_id] = set()
@@ -233,18 +240,26 @@ def plan_discord_roles(
         repo_based_roles[mapping.discord_user_id] = repo_contributor_desired
         
         # Final desired roles = score | merge | repo-contributor
-        final_desired_roles = (
+        score_lower = {r.strip().lower() for r in score_based_roles[mapping.discord_user_id]}
+        merge_lower = {r.strip().lower() for r in merge_based_roles[mapping.discord_user_id]}
+        repo_lower = {r.strip().lower() for r in repo_based_roles[mapping.discord_user_id]}
+        desired_by_lower: dict[str, str] = {}
+        for role in sorted(
             score_based_roles[mapping.discord_user_id]
             | merge_based_roles[mapping.discord_user_id]
             | repo_based_roles[mapping.discord_user_id]
-        )
+        ):
+            desired_by_lower.setdefault(role.strip().lower(), role)
         
-        # Determine decision reason for each role
-        for role in sorted(final_desired_roles - current_roles):
+        # Determine decision reason for each role (case-insensitive against current roles)
+        for role_key, role in sorted(
+            ((k, v) for k, v in desired_by_lower.items() if k not in current_roles_lower),
+            key=lambda item: item[1],
+        ):
             # Determine which system granted this role
-            score_granted = role in score_based_roles[mapping.discord_user_id]
-            merge_granted = role in merge_based_roles[mapping.discord_user_id]
-            repo_granted = role in repo_based_roles[mapping.discord_user_id]
+            score_granted = role_key in score_lower
+            merge_granted = role_key in merge_lower
+            repo_granted = role_key in repo_lower
             
             if score_granted and merge_granted and repo_granted:
                 decision_reason = "score_role_rules,merge_role_rules,repo_contributor_roles"
@@ -272,21 +287,23 @@ def plan_discord_roles(
                 source["score_threshold"] = next(
                     mapping_cfg.min_score
                     for mapping_cfg in role_thresholds
-                    if mapping_cfg.discord_role == role
+                    if mapping_cfg.discord_role.strip().lower() == role_key
+                    and points >= mapping_cfg.min_score
                 )
             
-            if merge_granted:
+            if merge_granted and selected_merge_rule is not None:
                 merged_count = merged_pr_counts.get(mapping.github_user, 0)
                 source["merged_pr_count"] = merged_count
-                source["merge_threshold"] = next(
-                    rule.min_merged_prs
-                    for rule in merge_role_rules.rules
-                    if rule.discord_role == role
-                )
+                source["merge_threshold"] = selected_merge_rule.min_merged_prs
             
             if repo_granted and repo_contributor_roles:
                 # Which repo(s) granted this role (may be multiple repos mapping to same role)
-                granting_repos = granting_by_role.get(role, [])
+                granting_repos = [
+                    repo_name
+                    for r_name, repos in granting_by_role.items()
+                    if r_name.strip().lower() == role_key
+                    for repo_name in repos
+                ]
                 source["repo"] = granting_repos[0] if len(granting_repos) == 1 else granting_repos
             
             # Reason string for audit/report
@@ -310,10 +327,15 @@ def plan_discord_roles(
             )
         
         # Remove roles only if score-based says so; never remove merge-granted or repo-contributor roles
-        merge_granted_roles = merge_based_roles.get(mapping.discord_user_id, set())
-        repo_granted_roles = repo_based_roles.get(mapping.discord_user_id, set())
-        removal_candidates = (current_roles & managed_roles) - score_desired - merge_granted_roles - repo_granted_roles
-        for role in sorted(removal_candidates):
+        removal_candidates = sorted(
+            {
+                role
+                for role in current_roles
+                if role.strip().lower() in managed_roles_lower
+                and role.strip().lower() not in desired_by_lower
+            }
+        )
+        for role in removal_candidates:
             plans.append(
                 DiscordRolePlan(
                     discord_user_id=mapping.discord_user_id,
@@ -326,7 +348,7 @@ def plan_discord_roles(
                         "threshold": next(
                             mapping_cfg.min_score
                             for mapping_cfg in role_thresholds
-                            if mapping_cfg.discord_role == role
+                            if mapping_cfg.discord_role.strip().lower() == role.strip().lower()
                         ),
                         "decision_reason": "score_role_rules",
                     },

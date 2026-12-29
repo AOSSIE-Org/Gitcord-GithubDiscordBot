@@ -949,7 +949,7 @@ def apply_discord_roles(
 
     score_lookup = {score.github_user: score.points for score in scores}
     role_thresholds = sorted(role_mappings, key=lambda r: r.min_score)
-    managed_roles = {mapping.discord_role for mapping in role_thresholds}
+    managed_roles_lower = {mapping.discord_role.strip().lower() for mapping in role_thresholds}
 
     # Get merge-based role counts if enabled
     merged_pr_counts: dict[str, int] = {}
@@ -971,7 +971,8 @@ def apply_discord_roles(
         repos_per_user = repos_with_merged_pr_per_user(storage, identity_mappings)
 
     for mapping in identity_mappings:
-        current_roles = set(member_roles.get(mapping.discord_user_id, []))
+        current_roles = list(member_roles.get(mapping.discord_user_id, []))
+        current_roles_lower = {role.strip().lower() for role in current_roles}
         points = score_lookup.get(mapping.github_user, 0)
         
         # Score-based desired roles
@@ -1005,13 +1006,18 @@ def apply_discord_roles(
         )
         
         # Final desired roles = score | merge | repo-contributor
-        desired_roles = score_desired | merge_desired | repo_contributor_desired
+        desired_by_lower: dict[str, str] = {}
+        for role in sorted(score_desired | merge_desired | repo_contributor_desired):
+            desired_by_lower.setdefault(role.strip().lower(), role)
+        repo_contributor_lower = {role.strip().lower() for role in repo_contributor_desired}
         
-        # Track newly added roles for congratulatory messages
-        newly_added_roles = sorted(desired_roles - current_roles)
-        if newly_added_roles and repo_contributor_desired:
+        # Track newly added roles for congratulatory messages (case-insensitive check)
+        newly_added_roles = sorted(
+            role for key, role in desired_by_lower.items() if key not in current_roles_lower
+        )
+        if newly_added_roles and repo_contributor_lower:
             for r in newly_added_roles:
-                if r in repo_contributor_desired:
+                if r.strip().lower() in repo_contributor_lower:
                     logger.info(
                         "Repo-contributor role to add",
                         extra={
@@ -1033,8 +1039,15 @@ def apply_discord_roles(
                 policy=policy,
             )
         # Remove roles only when score-based says so; never remove merge-based or repo-contributor roles
-        roles_to_remove = (current_roles & managed_roles) - desired_roles
-        for role in sorted(roles_to_remove):
+        roles_to_remove = sorted(
+            {
+                role
+                for role in current_roles
+                if role.strip().lower() in managed_roles_lower
+                and role.strip().lower() not in desired_by_lower
+            }
+        )
+        for role in roles_to_remove:
             discord_writer.remove_role(mapping.discord_user_id, role)
 
 
