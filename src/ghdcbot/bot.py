@@ -53,7 +53,12 @@ from ghdcbot.engine.issue_list import (
     normalize_issue_labels,
     resolve_repo_for_issue,
 )
-from ghdcbot.engine.issue_recommendations import CANDIDATE_LIMIT, parse_skills, rank_issues
+from ghdcbot.engine.issue_recommendations import (
+    CANDIDATE_LIMIT,
+    ExperienceLevel,
+    parse_skills,
+    rank_issues,
+)
 from ghdcbot.engine.metrics import (
     build_contribution_summary_message,
     get_contribution_metrics,
@@ -1761,6 +1766,7 @@ def run_bot(config_path: str) -> None:
     )
     @app_commands.describe(
         skills="Up to 5 comma-separated skills, e.g. Python, SQLite",
+        level="Only include issues with a matching difficulty label",
         repo="Repository name (defaults to the current project)",
     )
     @app_commands.checks.cooldown(1, 15.0)
@@ -1768,6 +1774,7 @@ def run_bot(config_path: str) -> None:
         interaction: discord.Interaction,
         skills: app_commands.Range[str, 1, 100],
         repo: str | None = None,
+        level: ExperienceLevel | None = None,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
 
@@ -1815,12 +1822,45 @@ def run_bot(config_path: str) -> None:
             await reply("Error fetching issues. Please try again later.")
             return
 
-        results = await asyncio.to_thread(rank_issues, items, terms)
+        results = await asyncio.to_thread(
+            rank_issues, items, terms, level=level, limit=CANDIDATE_LIMIT
+        )
         if not results:
-            await reply(f"No matching recent unassigned issues in **{project}**.")
+            if level:
+                await reply(
+                    f"No recent unassigned issues in **{project}** matched your skills "
+                    f"and the {level} filter. Try omitting `level` to include unlabeled issues."
+                )
+            else:
+                await reply(f"No matching recent unassigned issues in **{project}**.")
             return
-        lines = [f"**Skill matches in {project}** · Check comments and linked PRs before starting."]
-        for number, title, matches in results:
+        scope = f"{project} ({level})" if level else project
+        # Check all matches before taking five so linked issues do not displace other hits.
+        candidates = {number for number, _, _ in results}
+        node_ids = [
+            item["node_id"]
+            for item in items
+            if item.get("number") in candidates and item.get("node_id")
+        ]
+        lookup = getattr(github_adapter, "linked_open_prs", None)
+        linked = {}
+        if node_ids and callable(lookup):
+            try:
+                response = await asyncio.to_thread(lookup, org, project, node_ids)
+            except Exception:  # Optional adapter failures should not hide skill matches.
+                logger.debug("Recommendation PR lookup unavailable", exc_info=True)
+            else:
+                if isinstance(response, dict):
+                    linked = response
+        results = [row for row in results if not linked.get(row[0])]
+        if not results:
+            await reply(f"All recent skill matches in **{scope}** have linked open PRs.")
+            return
+
+        lines = [f"**Skill matches in {scope}** · Check comments and linked PRs before starting."]
+        if any(number not in linked for number, _, _ in results[:5]):
+            lines.append("Some PR links could not be checked. Verify these issues on GitHub.")
+        for number, title, matches in results[:5]:
             url = f"https://github.com/{org}/{project}/issues/{number}"
             safe_title = discord.utils.escape_markdown(title[:90], ignore_links=False)
             reason = discord.utils.escape_markdown(", ".join(matches), ignore_links=False)

@@ -48,8 +48,33 @@ def test_skips_ineligible_items_and_limits_matches():
     assert [n for n, _, _ in rank_issues(rows, ["api"])] == [7, 6, 5, 4, 3]
 
 
+@pytest.mark.parametrize(
+    "level,label",
+    [
+        ("beginner", " Good First Issue "),
+        ("beginner", "easy"),
+        ("beginner", "beginner"),
+        ("intermediate", "Medium"),
+        ("intermediate", "intermediate"),
+        ("advanced", "hard"),
+        ("advanced", "ADVANCED"),
+    ],
+)
+def test_level_filters_before_result_limit_and_keeps_skill_ranking(level, label):
+    rows = [issue(n, "Python API", body=level) for n in range(10, 5, -1)]
+    rows += [
+        issue(5, "Python API", labels=[f"not {level}"]),
+        issue(4, "Python", labels=[label]),
+        issue(3, "Python API", labels=[{"name": label}]),
+        issue(2, "Other", labels=[label]),
+    ]
+    terms = ["python", "api"]
+    assert [n for n, _, _ in rank_issues(rows, terms)] == [10, 9, 8, 7, 6]
+    assert [n for n, _, _ in rank_issues(rows, terms, level=level)] == [3, 4]
+
+
 @pytest.fixture
-def command():
+def registered_command():
     cfg = BotConfig(
         runtime=dict(
             data_dir="./data", github_adapter="gh", discord_adapter="dc", storage_adapter="db"
@@ -72,7 +97,43 @@ def command():
     interaction = MagicMock(channel=None)
     interaction.response.defer = AsyncMock()
     interaction.followup.send = AsyncMock()
+    return cmd, adapter, interaction
+
+
+@pytest.fixture
+def command(registered_command):
+    cmd, adapter, interaction = registered_command
     return cmd.callback, adapter.list_repo_open_issues, interaction
+
+
+def test_level_choices_are_optional(registered_command):
+    cmd, _, _ = registered_command
+    option = cmd.get_parameter("level")
+    assert not option.required
+    assert [choice.value for choice in option.choices] == ["beginner", "intermediate", "advanced"]
+
+
+@pytest.mark.asyncio
+async def test_optional_level_filters_private_reply(command):
+    callback, fetch, interaction = command
+    fetch.return_value = [
+        issue(1, "API", labels=["good first issue"]),
+        issue(2, "API", labels=["hard"]),
+    ]
+    await callback(interaction, "API", "sample", level="advanced")
+    fetch.assert_called_once_with("example", "sample", 50, unassigned=True)
+    sent = interaction.followup.send.await_args
+    assert sent.kwargs["ephemeral"]
+    assert "advanced" in sent.args[0]
+    assert "[#2]" in sent.args[0] and "[#1]" not in sent.args[0]
+
+
+@pytest.mark.asyncio
+async def test_level_no_matches_suggests_unfiltered_search(command):
+    callback, fetch, interaction = command
+    fetch.return_value = [issue(1, "API")]
+    await callback(interaction, "API", level="intermediate")
+    assert "omitting `level`" in interaction.followup.send.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -105,3 +166,46 @@ async def test_fetch_failure_distinct_from_no_matches(command, items, expected):
     fetch.return_value = items
     await callback(interaction, "API", "sample")
     assert expected in interaction.followup.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_linked_matches_are_replaced_before_display_limit(registered_command):
+    cmd, adapter, interaction = registered_command
+    adapter.list_repo_open_issues.return_value = [
+        issue(n, "API", node_id=str(n), labels=["easy"]) for n in range(1, 8)
+    ] + [issue(8, "API", node_id="8"), issue(9, "Other", node_id="9", labels=["easy"])]
+    lookup = adapter.linked_open_prs
+    lookup.return_value = {n: [{"number": 99}] if n == 1 else [] for n in range(1, 8)}
+    await cmd.callback(interaction, "API", level="beginner")
+    lookup.assert_called_once_with("example", "sample", [str(n) for n in range(1, 8)])
+    message = interaction.followup.send.await_args.args[0]
+    assert "[#1]" not in message and "[#7]" not in message
+    assert "[#6]" in message and message.count("Matched api") == 5
+    assert "could not be checked" not in message
+
+
+@pytest.mark.asyncio
+async def test_all_linked_is_distinct_from_no_skill_matches(registered_command):
+    cmd, adapter, interaction = registered_command
+    adapter.list_repo_open_issues.return_value = [issue(1, "API", node_id="A")]
+    adapter.linked_open_prs.return_value = {1: [{"number": 9}]}
+    await cmd.callback(interaction, "API")
+    assert "have linked open PRs" in interaction.followup.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [None, {}, {1: []}, RuntimeError("offline")])
+async def test_incomplete_pr_lookup_preserves_results_with_warning(registered_command, response):
+    cmd, adapter, interaction = registered_command
+    adapter.list_repo_open_issues.return_value = [
+        issue(1, "API", node_id="A"), issue(2, "API", node_id="B")
+    ]
+    lookup = adapter.linked_open_prs
+    if isinstance(response, Exception):
+        lookup.side_effect = response
+    else:
+        lookup.return_value = response
+    await cmd.callback(interaction, "API")
+    message = interaction.followup.send.await_args.args[0]
+    assert "[#1]" in message and "[#2]" in message
+    assert "could not be checked" in message
