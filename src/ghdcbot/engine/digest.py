@@ -102,9 +102,16 @@ def is_bot_login(github_user: str) -> bool:
     return login.endswith("[bot]")
 
 
+def _ensure_utc(value: datetime) -> datetime:
+    """Normalize a datetime to UTC (assuming UTC if naive)."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def digest_week_key(org: str, when: datetime) -> str:
     """Idempotency key for one post per org per ISO week."""
-    year, week, _ = when.isocalendar()
+    year, week, _ = _ensure_utc(when).isocalendar()
     return f"weekly_digest:{org}:{year}-W{week:02d}"
 
 
@@ -112,9 +119,10 @@ def digest_is_due(config: DigestConfig, now: datetime) -> bool:
     """True when UTC weekday matches and local UTC hour has reached the configured hour."""
     if not config.enabled or not config.channel_id:
         return False
-    if now.weekday() != config.weekday_utc:
+    now_utc = _ensure_utc(now)
+    if now_utc.weekday() != config.weekday_utc:
         return False
-    return now.hour >= config.hour_utc
+    return now_utc.hour >= config.hour_utc
 
 
 def _events_in_window(
@@ -225,6 +233,8 @@ def build_digest_report(
     period_end: datetime,
     top_n: int,
 ) -> DigestReport:
+    period_start = _ensure_utc(period_start)
+    period_end = _ensure_utc(period_end)
     events = list(storage.list_contributions(period_start))
     in_window = _events_in_window(events, period_start, period_end)
     pulse = build_digest_pulse(in_window)
@@ -325,9 +335,7 @@ def preview_weekly_digest(
     now: datetime | None = None,
 ) -> str:
     """Render the digest as it would be posted now (read-only; no Discord, no dedupe claim)."""
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = _ensure_utc(now or datetime.now(timezone.utc))
     report = build_digest_report(
         storage,
         org=org,
@@ -354,9 +362,7 @@ def maybe_post_weekly_digest(
     """
     if not policy.allow_discord_mutations:
         return False
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+    now = _ensure_utc(now or datetime.now(timezone.utc))
     if not digest_is_due(digest_config, now):
         return False
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -84,6 +84,35 @@ def test_digest_week_key_iso() -> None:
     when = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
     year, week, _ = when.isocalendar()
     assert digest_week_key("AOSSIE-Org", when) == f"weekly_digest:AOSSIE-Org:{year}-W{week:02d}"
+
+
+def test_digest_normalizes_non_utc_datetimes(tmp_path) -> None:
+    utc_dt = datetime(2026, 12, 27, 19, 30, tzinfo=UTC)  # Sunday 19:30 UTC (2026-W52)
+    ist_dt = utc_dt.astimezone(timezone(timedelta(hours=5, minutes=30)))  # Monday 01:00 +05:30
+
+    cfg = DigestConfig(enabled=True, channel_id="chan-1", weekday_utc=6, hour_utc=18)
+    assert digest_is_due(cfg, ist_dt) is True
+    assert digest_week_key("AOSSIE-Org", ist_dt) == digest_week_key("AOSSIE-Org", utc_dt)
+
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    writer = _MockDiscord()
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True
+    )
+    assert (
+        maybe_post_weekly_digest(
+            storage=storage,
+            discord_writer=writer,  # type: ignore[arg-type]
+            policy=policy,
+            org="AOSSIE-Org",
+            digest_config=cfg,
+            now=ist_dt,
+        )
+        is True
+    )
+    assert storage.was_notification_sent("weekly_digest:AOSSIE-Org:2026-W52") is True
+    assert "Period: 2026-12-20 → 2026-12-27 (UTC)" in writer.messages[0][2][0]["description"]
 
 
 def test_build_digest_pulse_and_still_open() -> None:
