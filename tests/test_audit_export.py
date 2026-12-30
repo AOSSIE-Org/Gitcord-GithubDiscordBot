@@ -958,6 +958,7 @@ def test_filter_audit_events_accepts_lowercase_z_timestamps() -> None:
         {"event_type": "x", "timestamp": "2026-01-01T12:00:00Z"},
         {"event_type": "x", "timestamp": "2026-01-01T12:00:00z"},
         {"event_type": "x", "timestamp": "2026-01-01T12:00:00Zextra"},
+        {"event_type": "x", "timestamp": "2026-01-01Z12:00:00Z"},
     ]
     from_time = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
     to_time = datetime(2026, 1, 2, 0, 0, tzinfo=timezone.utc)
