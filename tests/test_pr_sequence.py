@@ -373,7 +373,7 @@ def test_fetch_repo_inputs_only_check_runs_vs_only_commit_statuses_and_dep_cap()
         def get_pull_request_strict(self, owner, repo, pr_number):
             if pr_number >= 100:
                 self.fetched_ext_deps.append(pr_number)
-                return {"number": pr_number, "state": "closed", "merged_at": "2026-12-01T00:00:00Z"}
+                return {"number": pr_number, "state": "closed", "merged_at": "2026-12-01T00:00:00Z", "base": {"ref": "main"}}
             body = " ".join(f"Depends on #{100 + i}" for i in range(1, 23)) if self.mode == "dep_cap" else None
             return {
                 "number": pr_number,
@@ -1502,19 +1502,66 @@ def test_search_quota_headers_do_not_overwrite_core_reserve() -> None:
 
 
 def test_pr_sequence_total_timeout_bounds_workers() -> None:
-    """total_timeout_seconds bounds slow worker reads in PRSequenceService.get_sequence."""
+    """total_timeout_seconds bounds return latency and stops workers from starting later reads."""
+    import threading
     import time
     from ghdcbot.adapters.github.rest import GitHubReadError
     from ghdcbot.engine.pr_sequence import PRSequenceCache, PRSequenceService
 
-    class _SlowAdapter(_FakePhase3Adapter):
-        def get_pull_request_strict(self, owner, repo, pr_number):
-            time.sleep(0.15)
-            return super().get_pull_request_strict(owner, repo, pr_number)
+    release_review = threading.Event()
+    later_read_called = threading.Event()
+
+    class _SlowReviewAdapter(_FakePhase3Adapter):
+        def get_pull_request_reviews_paginated(self, owner, repo, pr_number):
+            release_review.wait(timeout=2.0)
+            return super().get_pull_request_reviews_paginated(owner, repo, pr_number)
+
+        def get_pull_request_check_runs_paginated(self, owner, repo, head_sha):
+            later_read_called.set()
+            return super().get_pull_request_check_runs_paginated(owner, repo, head_sha)
 
     service = PRSequenceService(cache=PRSequenceCache())
-    adapter = _SlowAdapter(open_pr_count=2)
-    with pytest.raises(GitHubReadError, match="timed out"):
-        service.get_sequence(adapter, "org", "repo", total_timeout_seconds=0.05)
+    adapter = _SlowReviewAdapter(open_pr_count=1)
+    start = time.monotonic()
+    try:
+        with pytest.raises(GitHubReadError, match="timed out"):
+            service.get_sequence(adapter, "org", "repo", total_timeout_seconds=0.05)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.5
+    finally:
+        release_review.set()
+    time.sleep(0.05)
+    assert not later_read_called.is_set()
+
+
+@pytest.mark.parametrize(
+    ("dep_base", "expected_ready"),
+    [("main", True), ("feature/other", False)],
+)
+def test_merged_dependency_must_target_default_branch(dep_base: str, expected_ready: bool) -> None:
+    """Only a dependency merged into the repo's default branch satisfies Depends on #N."""
+    from ghdcbot.engine.pr_sequence import PRSequenceCache, PRSequenceService
+
+    class _DepBranchAdapter(_FakePhase3Adapter):
+        def get_pull_request_strict(self, owner, repo, pr_number):
+            if pr_number == 99:
+                return {
+                    "number": 99,
+                    "state": "closed",
+                    "merged": True,
+                    "merged_at": "2026-12-01T00:00:00Z",
+                    "base": {"ref": dep_base},
+                }
+            pr = super().get_pull_request_strict(owner, repo, pr_number)
+            pr["body"] = "Depends on #99"
+            return pr
+
+    service = PRSequenceService(cache=PRSequenceCache())
+    res = service.get_sequence(_DepBranchAdapter(open_pr_count=1), "org", "repo")
+    if expected_ready:
+        assert [p.pr.number for p in res.ready] == [1]
+    else:
+        assert res.ready == ()
+        assert [p.pr.number for p in res.not_ready] == [1]
 
 
