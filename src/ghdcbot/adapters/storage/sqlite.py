@@ -224,6 +224,7 @@ class SqliteStorage:
                     reminder_sent_at TEXT,
                     escalated_at TEXT,
                     status TEXT NOT NULL DEFAULT 'assigned',
+                    assignment_event_id TEXT,
                     PRIMARY KEY (repo, issue_number, github_user)
                 );
                 CREATE INDEX IF NOT EXISTS idx_issue_inactivity_status
@@ -253,11 +254,20 @@ class SqliteStorage:
                 """
             )
             _add_pr_timeline_columns(conn)
+            # Existing trackers predate assignment event identities.
+            try:
+                conn.execute(
+                    "ALTER TABLE issue_inactivity_tracking ADD COLUMN assignment_event_id TEXT"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
     def record_contributions(self, events: Iterable[ContributionEvent]) -> int:
         """Store new events; events already stored (e.g. re-fetched at the sync cursor) are skipped.
 
-        Returns the number of rows actually inserted.
+        Legacy assignment rows may gain their event ID in place. Returns only
+        the number of rows actually inserted.
         """
         stored = 0
         with self._connect() as conn:
@@ -1737,7 +1747,7 @@ class SqliteStorage:
         return conn.execute(
             """
             SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                   last_checked_at, reminder_sent_at, escalated_at, status
+                   last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id
             FROM issue_inactivity_tracking
             WHERE repo = ? AND issue_number = ? AND LOWER(github_user) = ?
             ORDER BY assigned_at DESC,
@@ -1757,6 +1767,7 @@ class SqliteStorage:
         github_user: str,
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
+        assignment_event_id: str | None = None,
     ) -> None:
         """Upsert an issue assignment for inactivity tracking (case-insensitive on github_user)."""
         clean_user = (github_user or "").strip().lower()
@@ -1779,10 +1790,11 @@ class SqliteStorage:
                             last_checked_at = ?,
                             reminder_sent_at = NULL,
                             escalated_at = NULL,
-                            status = 'assigned'
+                            status = 'assigned',
+                            assignment_event_id = ?
                         WHERE repo = ? AND issue_number = ? AND github_user = ?
                         """,
-                        (assigned_str, act_str, now_str, repo, issue_number, stored_user),
+                        (assigned_str, act_str, now_str, assignment_event_id, repo, issue_number, stored_user),
                     )
                 else:
                     conn.execute(
@@ -1798,10 +1810,10 @@ class SqliteStorage:
             conn.execute(
                 """
                 INSERT INTO issue_inactivity_tracking
-                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status)
-                VALUES (?, ?, ?, ?, ?, ?, 'assigned')
+                    (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, status, assignment_event_id)
+                VALUES (?, ?, ?, ?, ?, ?, 'assigned', ?)
                 """,
-                (repo, issue_number, clean_user, assigned_str, act_str, now_str),
+                (repo, issue_number, clean_user, assigned_str, act_str, now_str, assignment_event_id),
             )
 
     def reset_issue_inactivity_tracking(
@@ -1811,8 +1823,14 @@ class SqliteStorage:
         github_user: str,
         assigned_at: datetime,
         last_activity_at: datetime | None = None,
-    ) -> None:
-        """Reset tracking for a re-assigned contributor (case-insensitive on github_user)."""
+        assignment_event_id: str | None = None,
+        expected_assigned_at: str | None = None,
+    ) -> bool:
+        """Reset tracking for a reassigned contributor.
+
+        With expected_assigned_at, reject a reset if another run has already
+        changed the lifecycle. Return whether the reset was applied.
+        """
         clean_user = (github_user or "").strip().lower()
         assigned_str = _ensure_utc(assigned_at).isoformat()
         act_str = _ensure_utc(last_activity_at or assigned_at).isoformat()
@@ -1822,6 +1840,10 @@ class SqliteStorage:
             existing = self._select_canonical_inactivity_row(
                 conn, repo, issue_number, clean_user
             )
+            if expected_assigned_at is not None and (
+                existing is None or existing["assigned_at"] != expected_assigned_at
+            ):
+                return False
             if existing is not None:
                 conn.execute(
                     """
@@ -1831,20 +1853,22 @@ class SqliteStorage:
                         last_checked_at = ?,
                         reminder_sent_at = NULL,
                         escalated_at = NULL,
-                        status = 'assigned'
+                        status = 'assigned',
+                        assignment_event_id = ?
                     WHERE repo = ? AND issue_number = ? AND github_user = ?
                     """,
-                    (assigned_str, act_str, now_str, repo, issue_number, existing["github_user"]),
+                    (assigned_str, act_str, now_str, assignment_event_id, repo, issue_number, existing["github_user"]),
                 )
             else:
                 conn.execute(
                     """
                     INSERT INTO issue_inactivity_tracking
-                        (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status)
-                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned')
+                        (repo, issue_number, github_user, assigned_at, last_activity_at, last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'assigned', ?)
                     """,
-                    (repo, issue_number, clean_user, assigned_str, act_str, now_str),
+                    (repo, issue_number, clean_user, assigned_str, act_str, now_str, assignment_event_id),
                 )
+        return True
 
     def update_issue_inactivity_activity(
         self,
@@ -1959,7 +1983,7 @@ class SqliteStorage:
                 rows = conn.execute(
                     """
                     SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                           last_checked_at, reminder_sent_at, escalated_at, status
+                           last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id
                     FROM issue_inactivity_tracking
                     WHERE repo = ? AND status IN ('assigned', 'reminded')
                     ORDER BY assigned_at ASC
@@ -1970,7 +1994,7 @@ class SqliteStorage:
                 rows = conn.execute(
                     """
                     SELECT repo, issue_number, github_user, assigned_at, last_activity_at,
-                           last_checked_at, reminder_sent_at, escalated_at, status
+                           last_checked_at, reminder_sent_at, escalated_at, status, assignment_event_id
                     FROM issue_inactivity_tracking
                     WHERE status IN ('assigned', 'reminded')
                     ORDER BY assigned_at ASC
@@ -2408,6 +2432,9 @@ def _contribution_event_already_stored(
       ``(event_type, repo, github_user, created_at, item_number)`` so distinct
       re-closes, re-opens, or multi-assignee events are kept while re-reads after
       edits are skipped.
+      Assignment events also include ``assignment_event_id`` when available,
+      since different assignments can have identical timestamps. Re-reading an
+      unambiguous legacy row can fill in its missing ID without inserting a row.
     - Reviews (``pr_reviewed``) are keyed by ``(event_type, repo, review_id, state)``.
     - All other event types fall through to the payload-based ``dedupe_key``.
 
@@ -2444,7 +2471,13 @@ def _contribution_event_already_stored(
         ).fetchone()
         return row is not None
 
-    if event_type in {"issue_closed", "issue_assigned", "issue_unassigned", "issue_reopened"}:
+    if event_type in {"issue_assigned", "issue_unassigned"}:
+        issue_number = event.payload.get("issue_number")
+        if issue_number is None:
+            return False
+        return _reconcile_assignment_event(conn, event, created_at, issue_number)
+
+    if event_type in {"issue_closed", "issue_reopened"}:
         issue_number = event.payload.get("issue_number")
         if issue_number is None:
             return False
@@ -2491,6 +2524,60 @@ def _contribution_event_already_stored(
         return row is not None
 
     return False
+
+
+def _reconcile_assignment_event(
+    conn: sqlite3.Connection, event: ContributionEvent, created_at: str, issue_number: int
+) -> bool:
+    """Deduplicate assignments and enrich a compatible ID-less row in place."""
+    # Serialize the lookup and possible update with other writers so a legacy
+    # row cannot be claimed twice by concurrent syncs.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+    actor_key = "assigned_by" if event.event_type == "issue_assigned" else "unassigned_by"
+    rows = conn.execute(
+        """
+        SELECT id, payload_json,
+               CAST(json_extract(payload_json, '$.assignment_event_id') AS TEXT) AS event_id,
+               LOWER(json_extract(payload_json, ?)) AS actor
+        FROM contributions
+        WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
+          AND json_extract(payload_json, '$.issue_number') = ?
+        """,
+        (f"$.{actor_key}", event.event_type, event.repo, event.github_user, created_at, issue_number),
+    ).fetchall()
+    raw_id = event.payload.get("assignment_event_id")
+    if raw_id is None:
+        # Without an ID, retain the pre-upgrade dedupe behavior, even if the
+        # stored row has since gained its ID.
+        return bool(rows)
+    event_id = str(raw_id)
+    if any(row["event_id"] == event_id for row in rows):
+        return True
+
+    # The legacy reader kept the first occurrence at this timestamp, and the
+    # timeline is ingested in order. Match one compatible legacy row only;
+    # different actors and ambiguous legacy matches must not be conflated.
+    actor = event.payload.get(actor_key)
+    actor = actor.lower() if isinstance(actor, str) else None
+    legacy = [row for row in rows if row["event_id"] is None and row["actor"] == actor]
+    if len(legacy) != 1:
+        return False
+
+    # Keep the original payload and row order; add only the newly known ID and
+    # recompute the payload-based unique key to stay consistent with storage.
+    row = legacy[0]
+    payload = json.loads(row["payload_json"])
+    payload["assignment_event_id"] = event_id
+    payload_json = json.dumps(payload, separators=(",", ":"))
+    conn.execute(
+        "UPDATE contributions SET payload_json = ?, dedupe_key = ? WHERE id = ?",
+        (payload_json, _contribution_dedupe_key(
+            event.github_user, event.event_type, event.repo, created_at, payload_json
+        ), row["id"]),
+    )
+    return True
 
 
 def _dedupe_contributions(conn: sqlite3.Connection) -> None:

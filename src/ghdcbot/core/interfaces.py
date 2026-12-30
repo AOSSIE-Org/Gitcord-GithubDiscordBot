@@ -49,6 +49,11 @@ class GitHubReader(Protocol):
         issues without an assignee; both are applied by GitHub.
         """
 
+    def get_issue_assignment_events(
+        self, owner: str, repo: str, issue_number: int
+    ) -> list[ContributionEvent] | None:
+        """Fetch complete assignment history, or None if it cannot be verified."""
+
     def get_issue_comments(
         self, owner: str, repo: str, issue_number: int
     ) -> list[dict] | None:

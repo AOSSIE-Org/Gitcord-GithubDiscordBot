@@ -1053,3 +1053,46 @@ def test_pr_review_requested_emitted_when_timeline_has_two_full_pages(monkeypatc
     events = list(adapter.list_contributions(datetime.fromisoformat("2024-01-01T00:00:00Z")))
 
     assert len([e for e in events if e.event_type == "pr_review_requested"]) == 1
+
+
+def test_assignment_timeline_preserves_event_ids_and_same_second_order(monkeypatch):
+    adapter = GitHubRestAdapter(token="t", org="org", api_base="https://api.github.com")
+    timeline = [
+        {"id": index, "event": name, "created_at": "2026-12-01T12:00:00Z",
+         "assignee": {"login": "alice"}}
+        for index, name in [(1, "assigned"), (2, "unassigned"), (3, "assigned")]
+    ]
+
+    def paginate(path, params, *, raise_on_error=False):
+        assert raise_on_error
+        yield timeline[:2]
+        yield timeline[2:]
+
+    monkeypatch.setattr(adapter, "_paginate", paginate)
+    try:
+        events = adapter.get_issue_assignment_events("org", "repo", 42)
+        assert events is not None
+        assert [event.event_type for event in events] == [
+            "issue_assigned", "issue_unassigned", "issue_assigned"
+        ]
+        assert [event.payload["assignment_event_id"] for event in events] == ["1", "2", "3"]
+    finally:
+        adapter.close()
+
+
+def test_assignment_timeline_failure_on_later_page_is_not_empty_history(monkeypatch):
+    from ghdcbot.adapters.github.rest import GitHubPaginationError
+
+    adapter = GitHubRestAdapter(token="t", org="org", api_base="https://api.github.com")
+
+    def paginate(path, params, *, raise_on_error=False):
+        assert raise_on_error
+        yield [{"id": 1, "event": "assigned", "created_at": "2026-12-01T12:00:00Z",
+                "assignee": {"login": "alice"}}]
+        raise GitHubPaginationError("second page failed")
+
+    monkeypatch.setattr(adapter, "_paginate", paginate)
+    try:
+        assert adapter.get_issue_assignment_events("org", "repo", 42) is None
+    finally:
+        adapter.close()

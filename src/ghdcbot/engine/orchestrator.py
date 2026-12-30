@@ -485,6 +485,7 @@ class Orchestrator:
                         github_org=self.config.github.org,
                         open_issues=issues,
                         mentor_github_users=mentor_gh_users,
+                        assignment_events=recent,
                     )
                 except Exception as exc:
                     logger.warning(

@@ -307,6 +307,52 @@ def has_contributor_activity(
     return False, None
 
 
+def _assignment_key(repo: str, issue_number: int, user: str) -> tuple[str, int, str]:
+    return repo.lower(), issue_number, user.strip().lower()
+
+
+def _assignment_history(
+    events: Iterable[ContributionEvent],
+) -> dict[tuple[str, int, str], list[ContributionEvent]]:
+    history: dict[tuple[str, int, str], list[ContributionEvent]] = defaultdict(list)
+    for event in events:
+        number = event.payload.get("issue_number")
+        if event.event_type in {"issue_assigned", "issue_unassigned"} and isinstance(number, int):
+            history[_assignment_key(event.repo, number, event.github_user)].append(event)
+    for items in history.values():
+        items.sort(key=lambda event: event.created_at)
+    return history
+
+
+def _assignment_event_id(event: ContributionEvent | None) -> str | None:
+    value = event.payload.get("assignment_event_id") if event is not None else None
+    return str(value) if value is not None else None
+
+
+def _log_assignment_history_deferral(repo: str, issue_number: int, assignee: str, reason: str) -> None:
+    logger.warning(
+        "Skipping inactivity action: inconsistent assignment history (%s)",
+        reason,
+        extra={"repo": repo, "issue": issue_number, "assignee": assignee, "reason": reason},
+    )
+
+
+def _new_assignment(
+    record: dict, event: ContributionEvent | None, now: datetime
+) -> bool:
+    """Only positive, newer assignment evidence can reset a live tracker."""
+    assigned_at = _parse_utc_datetime(record.get("assigned_at"))
+    return bool(
+        event is not None
+        and assigned_at is not None
+        and assigned_at < event.created_at <= now
+        and (
+            _assignment_event_id(event) is None
+            or _assignment_event_id(event) != record.get("assignment_event_id")
+        )
+    )
+
+
 def run_issue_inactivity_lifecycle(
     github_reader: Any,
     github_writer: Any,
@@ -318,6 +364,7 @@ def run_issue_inactivity_lifecycle(
     now: datetime | None = None,
     open_issues: Iterable[dict] | None = None,
     mentor_github_users: set[str] | None = None,
+    assignment_events: Iterable[ContributionEvent] = (),
 ) -> None:
     """Scan assigned open issues and run 2-stage inactivity check-in and escalation."""
     if not getattr(config, "issue_inactivity_reminders", False):
@@ -533,6 +580,11 @@ def run_issue_inactivity_lifecycle(
         # Raw PR cache for the duration of the lifecycle run: (assignee_login, repo) -> list[dict] | None
         author_prs_cache: dict[tuple[str, str], list[dict] | None] = {}
 
+        # Persisted events may be replayed or may have survived a failed lifecycle run.
+        history = _assignment_history(assignment_events)
+        verified_history: dict[tuple[str, int], dict | None] = {}
+        read_history = getattr(github_reader, "get_issue_assignment_events", None)
+
         # Process active assignments
         for issue in active_issues:
             repo = issue.get("repo")
@@ -560,6 +612,15 @@ def run_issue_inactivity_lifecycle(
                 if callable(get_rec):
                     record = get_rec(repo, issue_number, assignee)
 
+                key = _assignment_key(repo, issue_number, assignee)
+                latest_assignment = next(
+                    (event for event in reversed(history.get(key, []))
+                     if event.event_type == "issue_assigned" and event.created_at <= current_time),
+                    None,
+                )
+                event_id = _assignment_event_id(latest_assignment)
+                event_kwargs = {"assignment_event_id": event_id} if event_id is not None else {}
+
                 if record is None:
                     # First time seeing this assignment: initialize tracking
                     first_seen = current_time
@@ -571,6 +632,7 @@ def run_issue_inactivity_lifecycle(
                             github_user=assignee,
                             assigned_at=first_seen,
                             last_activity_at=first_seen,
+                            **event_kwargs,
                         )
                     record = {
                         "repo": repo,
@@ -581,20 +643,30 @@ def run_issue_inactivity_lifecycle(
                         "status": "assigned",
                         "reminder_sent_at": None,
                         "escalated_at": None,
+                        "assignment_event_id": event_id,
                     }
                 else:
                     status = record.get("status") or "assigned"
-                    if status in {"unassigned", "resolved"}:
-                        # Contributor is assigned again after a closed lifecycle:
-                        # Reset tracking properly so clock starts fresh and they are tracked again.
+                    if status in {"unassigned", "resolved"} or _new_assignment(
+                        record, latest_assignment, current_time
+                    ):
+                        # A terminal tracker or a newer assignment event starts a fresh lifecycle.
                         reset_fn = getattr(storage, "reset_issue_inactivity_tracking", None)
                         if callable(reset_fn):
-                            reset_fn(
+                            reset_result = reset_fn(
                                 repo=repo,
                                 issue_number=issue_number,
                                 github_user=assignee,
                                 assigned_at=current_time,
                                 last_activity_at=current_time,
+                                expected_assigned_at=record["assigned_at"],
+                                **event_kwargs,
+                            )
+                            if reset_result is False:
+                                continue  # Another lifecycle already changed this tracker.
+                            logger.info(
+                                "Assignment changed; inactivity lifecycle reset",
+                                extra={"repo": repo, "issue": issue_number, "assignee": assignee},
                             )
                         else:
                             track_fn = getattr(storage, "track_issue_assignment", None)
@@ -605,7 +677,8 @@ def run_issue_inactivity_lifecycle(
                                     github_user=assignee,
                                     assigned_at=current_time,
                                     last_activity_at=current_time,
-                                    )
+                                    **event_kwargs,
+                                )
                         record = {
                             "repo": repo,
                             "issue_number": issue_number,
@@ -615,6 +688,7 @@ def run_issue_inactivity_lifecycle(
                             "status": "assigned",
                             "reminder_sent_at": None,
                             "escalated_at": None,
+                            "assignment_event_id": event_id,
                         }
 
                 last_act = _parse_utc_datetime(record.get("last_activity_at")) or issue_created_at
@@ -686,6 +760,101 @@ def run_issue_inactivity_lifecycle(
                     logger.info(
                         "Activity detected for assigned contributor; clock reset",
                         extra={"repo": repo, "issue": issue_number, "assignee": assignee},
+                    )
+                    continue
+
+                # The stored activity window is not authoritative assignment history.
+                # Before acting on a due tracker, verify the full timeline once per issue.
+                issue_key = (repo, issue_number)
+                if issue_key not in verified_history:
+                    try:
+                        fresh_events = (
+                            read_history(github_org, repo, issue_number)
+                            if callable(read_history) else None
+                        )
+                        verified_history[issue_key] = (
+                            _assignment_history(fresh_events)
+                            if isinstance(fresh_events, list) else None
+                        )
+                    # Reader implementations can fail in different ways; never act
+                    # on an unverified assignment when any reader error occurs.
+                    except Exception:  # noqa: BLE001
+                        verified_history[issue_key] = None
+                fresh_history = verified_history[issue_key]
+                if fresh_history is None:
+                    logger.warning(
+                        "Skipping inactivity action: assignment history could not be verified",
+                        extra={"repo": repo, "issue": issue_number, "assignee": assignee},
+                    )
+                    continue
+                events = fresh_history.get(key, [])
+                latest = events[-1] if events else None
+                stored_events = history.get(key, [])
+                if stored_events and (
+                    latest is None or latest.created_at < stored_events[-1].created_at
+                ):
+                    # A fresh read older than persisted evidence is not safe to act on.
+                    _log_assignment_history_deferral(
+                        repo, issue_number, assignee, "history_older_than_persisted"
+                    )
+                    continue
+                if latest is not None and (
+                    latest.event_type != "issue_assigned" or latest.created_at > current_time
+                ):
+                    # The assignment changed after the open-issue snapshot, or is inconsistent.
+                    _log_assignment_history_deferral(
+                        repo, issue_number, assignee, "latest_event_not_active_assignment"
+                    )
+                    continue
+
+                tracked_at = _parse_utc_datetime(record.get("assigned_at"))
+                latest_id = _assignment_event_id(latest)
+                same_second_reassignment = False
+                if latest is not None and tracked_at is not None:
+                    boundary = tracked_at.replace(microsecond=0)
+                    if latest.created_at.replace(microsecond=0) == boundary:
+                        # A wall-clock first-seen time cannot order GitHub events in the
+                        # same second. Prefer a stable timeline event identity, and grant
+                        # a fresh window once for ambiguous legacy trackers.
+                        marker = record.get("assignment_event_id")
+                        same_second_reassignment = bool(
+                            (marker is not None and latest_id != marker)
+                            or (marker is None and any(
+                                event.event_type == "issue_unassigned"
+                                and event.created_at.replace(microsecond=0) == boundary
+                                for event in events
+                            ))
+                        )
+                        if same_second_reassignment and latest_id is None:
+                            _log_assignment_history_deferral(
+                                repo, issue_number, assignee, "event_id_missing"
+                            )
+                            continue  # Cannot safely distinguish or consume the event.
+                if _new_assignment(record, latest, current_time) or same_second_reassignment:
+                    reset_fn = getattr(storage, "reset_issue_inactivity_tracking", None)
+                    if callable(reset_fn):
+                        reset_result = reset_fn(
+                            repo=repo,
+                            issue_number=issue_number,
+                            github_user=assignee,
+                            assigned_at=current_time,
+                            last_activity_at=current_time,
+                            assignment_event_id=latest_id,
+                            expected_assigned_at=record["assigned_at"],
+                        )
+                        if reset_result is not False:
+                            logger.info(
+                                "Assignment timeline verified reassignment; inactivity lifecycle reset",
+                                extra={"repo": repo, "issue": issue_number, "assignee": assignee},
+                            )
+                    continue  # Never act using the old lifecycle.
+                marker = record.get("assignment_event_id")
+                if marker is not None and not any(
+                    _assignment_event_id(event) == marker for event in events
+                ):
+                    # A known assignment is missing from the supposedly complete history.
+                    _log_assignment_history_deferral(
+                        repo, issue_number, assignee, "known_event_missing"
                     )
                     continue
 

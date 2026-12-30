@@ -2719,6 +2719,30 @@ class GitHubRestAdapter:
             )
             return []
 
+    def get_issue_assignment_events(
+        self, owner: str, repo: str, issue_number: int
+    ) -> list[ContributionEvent] | None:
+        """Read the complete assignment timeline; None means verification failed."""
+        try:
+            timeline = self._fetch_issue_timeline(owner, repo, issue_number, raise_on_error=True)
+            for event in timeline:
+                if event.get("event") in {"assigned", "unassigned"} and (
+                    not _parse_iso8601(event.get("created_at"))
+                    or not isinstance(event.get("assignee"), dict)
+                    or not event["assignee"].get("login")
+                ):
+                    return None
+            return list(self._issue_assignment_events(
+                owner, repo, {"number": issue_number}, datetime.min.replace(tzinfo=UTC), timeline
+            ))
+        except Exception:
+            self._logger.warning(
+                "Could not verify issue assignment timeline",
+                extra={"repo": repo, "issue_number": issue_number},
+                exc_info=True,
+            )
+            return None
+
     def _issue_assignment_events(
         self, owner: str, repo: str, issue: dict, since: datetime, timeline_events: list[dict]
     ) -> Iterable[ContributionEvent]:
@@ -2740,6 +2764,8 @@ class GitHubRestAdapter:
             if not assignee_login:
                 continue
             payload = _issue_payload(issue)
+            if event.get("id") is not None:
+                payload["assignment_event_id"] = str(event["id"])
             actor = event.get("actor")
             if actor and isinstance(actor, dict):
                 actor_login = actor.get("login")
