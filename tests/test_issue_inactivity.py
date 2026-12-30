@@ -3398,7 +3398,8 @@ class TestEventAwareInactivity:
         self.run(lab, now + timedelta(days=1))
         assert storage.get_issue_inactivity_record("Gitcord", 42, "alex") == record
 
-    def test_stored_same_second_reassignment_does_not_reset_at_first_reminder(self, lab):
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_stored_same_second_reassignment_does_not_reset_at_first_reminder(self, lab, legacy):
         storage, reader, writer, discord, _, _ = lab
         event_time = datetime(2026, 12, 1, 12, tzinfo=UTC)
         observed = event_time + timedelta(milliseconds=500)
@@ -3407,8 +3408,15 @@ class TestEventAwareInactivity:
             self.event(event_time, "issue_unassigned", event_id="2"),
             self.event(event_time, event_id="3"),
         ]
-        storage.record_contributions(events)
+        if legacy:
+            # The old reader stored the first assignment and unassignment without IDs.
+            storage.record_contributions([
+                self.event(event_time, event_id=None),
+                self.event(event_time, "issue_unassigned", event_id=None),
+            ])
+        assert storage.record_contributions(events) == (1 if legacy else 3)
         persisted = storage.list_contributions(event_time)
+        assert [event.payload["assignment_event_id"] for event in persisted] == ["1", "2", "3"]
 
         self.run(lab, observed, persisted)
         record = storage.get_issue_inactivity_record("Gitcord", 42, "alex")

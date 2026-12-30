@@ -266,7 +266,8 @@ class SqliteStorage:
     def record_contributions(self, events: Iterable[ContributionEvent]) -> int:
         """Store new events; events already stored (e.g. re-fetched at the sync cursor) are skipped.
 
-        Returns the number of rows actually inserted.
+        Legacy assignment rows may gain their event ID in place. Returns only
+        the number of rows actually inserted.
         """
         stored = 0
         with self._connect() as conn:
@@ -2432,7 +2433,8 @@ def _contribution_event_already_stored(
       re-closes, re-opens, or multi-assignee events are kept while re-reads after
       edits are skipped.
       Assignment events also include ``assignment_event_id`` when available,
-      since different assignments can have identical timestamps.
+      since different assignments can have identical timestamps. Re-reading an
+      unambiguous legacy row can fill in its missing ID without inserting a row.
     - Reviews (``pr_reviewed``) are keyed by ``(event_type, repo, review_id, state)``.
     - All other event types fall through to the payload-based ``dedupe_key``.
 
@@ -2473,19 +2475,7 @@ def _contribution_event_already_stored(
         issue_number = event.payload.get("issue_number")
         if issue_number is None:
             return False
-        event_id = event.payload.get("assignment_event_id")
-        row = conn.execute(
-            """
-            SELECT 1 FROM contributions
-            WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
-              AND json_extract(payload_json, '$.issue_number') = ?
-              AND CAST(json_extract(payload_json, '$.assignment_event_id') AS TEXT) IS ?
-            LIMIT 1
-            """,
-            (event_type, event.repo, event.github_user, created_at, issue_number,
-             str(event_id) if event_id is not None else None),
-        ).fetchone()
-        return row is not None
+        return _reconcile_assignment_event(conn, event, created_at, issue_number)
 
     if event_type in {"issue_closed", "issue_reopened"}:
         issue_number = event.payload.get("issue_number")
@@ -2534,6 +2524,60 @@ def _contribution_event_already_stored(
         return row is not None
 
     return False
+
+
+def _reconcile_assignment_event(
+    conn: sqlite3.Connection, event: ContributionEvent, created_at: str, issue_number: int
+) -> bool:
+    """Deduplicate assignments and enrich a compatible ID-less row in place."""
+    # Serialize the lookup and possible update with other writers so a legacy
+    # row cannot be claimed twice by concurrent syncs.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+    actor_key = "assigned_by" if event.event_type == "issue_assigned" else "unassigned_by"
+    rows = conn.execute(
+        """
+        SELECT id, payload_json,
+               CAST(json_extract(payload_json, '$.assignment_event_id') AS TEXT) AS event_id,
+               LOWER(json_extract(payload_json, ?)) AS actor
+        FROM contributions
+        WHERE event_type = ? AND repo = ? AND github_user = ? AND created_at = ?
+          AND json_extract(payload_json, '$.issue_number') = ?
+        """,
+        (f"$.{actor_key}", event.event_type, event.repo, event.github_user, created_at, issue_number),
+    ).fetchall()
+    raw_id = event.payload.get("assignment_event_id")
+    if raw_id is None:
+        # Without an ID, retain the pre-upgrade dedupe behavior, even if the
+        # stored row has since gained its ID.
+        return bool(rows)
+    event_id = str(raw_id)
+    if any(row["event_id"] == event_id for row in rows):
+        return True
+
+    # The legacy reader kept the first occurrence at this timestamp, and the
+    # timeline is ingested in order. Match one compatible legacy row only;
+    # different actors and ambiguous legacy matches must not be conflated.
+    actor = event.payload.get(actor_key)
+    actor = actor.lower() if isinstance(actor, str) else None
+    legacy = [row for row in rows if row["event_id"] is None and row["actor"] == actor]
+    if len(legacy) != 1:
+        return False
+
+    # Keep the original payload and row order; add only the newly known ID and
+    # recompute the payload-based unique key to stay consistent with storage.
+    row = legacy[0]
+    payload = json.loads(row["payload_json"])
+    payload["assignment_event_id"] = event_id
+    payload_json = json.dumps(payload, separators=(",", ":"))
+    conn.execute(
+        "UPDATE contributions SET payload_json = ?, dedupe_key = ? WHERE id = ?",
+        (payload_json, _contribution_dedupe_key(
+            event.github_user, event.event_type, event.repo, created_at, payload_json
+        ), row["id"]),
+    )
+    return True
 
 
 def _dedupe_contributions(conn: sqlite3.Connection) -> None:

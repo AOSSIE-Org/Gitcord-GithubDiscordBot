@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -289,7 +290,7 @@ def test_same_second_assignment_events_are_deduped_by_event_id(tmp_path, event_t
 
 
 @pytest.mark.parametrize("event_type", ["issue_assigned", "issue_unassigned"])
-def test_assignment_without_event_id_still_dedupes_edited_replays(tmp_path, event_type):
+def test_legacy_assignment_gains_id_without_duplicate_or_payload_edit(tmp_path, event_type):
     storage = SqliteStorage(str(tmp_path))
     storage.init_schema()
 
@@ -297,10 +298,90 @@ def test_assignment_without_event_id_still_dedupes_edited_replays(tmp_path, even
     edited = _event(kind=event_type, issue_number=12, assignment_event_id=None, title="Edited")
     assert storage.record_contributions([legacy]) == 1
     assert storage.record_contributions([edited]) == 0
-    # An unknown ID must not suppress a distinct, positively identified event.
-    identified = _event(kind=event_type, issue_number=12, assignment_event_id="3")
+
+    with sqlite3.connect(tmp_path / "state.db") as conn:
+        row_id, old_key = conn.execute("SELECT id, dedupe_key FROM contributions").fetchone()
+
+    identified = _event(kind=event_type, issue_number=12, assignment_event_id=3, title="Edited")
+    assert storage.record_contributions([identified]) == 0
+    stored = list(storage.list_contributions(EPOCH))
+    assert len(stored) == 1
+    assert stored[0].payload == {**legacy.payload, "assignment_event_id": "3"}
+    with sqlite3.connect(tmp_path / "state.db") as conn:
+        updated_id, updated_key = conn.execute("SELECT id, dedupe_key FROM contributions").fetchone()
+    assert updated_id == row_id
+    assert updated_key != old_key
+
+    # The legacy row claims one ID, not every same-second occurrence.
+    distinct = _event(kind=event_type, issue_number=12, assignment_event_id="5")
+    assert storage.record_contributions([distinct]) == 1
+    storage.init_schema()
+    assert storage.record_contributions([legacy, edited, identified, distinct]) == 0
+    assert [e.payload["assignment_event_id"] for e in storage.list_contributions(EPOCH)] == ["3", "5"]
+
+
+@pytest.mark.parametrize(("event_type", "actor_key"), [
+    ("issue_assigned", "assigned_by"), ("issue_unassigned", "unassigned_by"),
+])
+def test_legacy_assignment_only_adopts_compatible_actor(tmp_path, event_type, actor_key):
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    legacy = _event(kind=event_type, issue_number=12, **{actor_key: "Maintainer"})
+    other = _event(kind=event_type, issue_number=12, assignment_event_id="5",
+                   **{actor_key: "other-actor"})
+    matching = _event(kind=event_type, issue_number=12, assignment_event_id="3",
+                      **{actor_key: "maintainer"})
+
+    assert storage.record_contributions([legacy]) == 1
+    assert storage.record_contributions([other]) == 1
+    # An already identified event must never consume the legacy row on replay.
+    known_replay = _event(kind=event_type, issue_number=12, assignment_event_id=5,
+                          **{actor_key: "Maintainer"})
+    assert storage.record_contributions([known_replay]) == 0
+    assert storage.list_contributions(EPOCH)[0].payload.get("assignment_event_id") is None
+    assert storage.record_contributions([matching]) == 0
+    assert storage.record_contributions([matching, other]) == 0
+    stored = list(storage.list_contributions(EPOCH))
+    assert [e.payload["assignment_event_id"] for e in stored] == ["3", "5"]
+    assert [e.payload[actor_key] for e in stored] == ["Maintainer", "other-actor"]
+
+
+def test_ambiguous_legacy_assignment_rows_are_not_overwritten(tmp_path):
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    legacy = _event(kind="issue_assigned", issue_number=12, title="First")
+    assert storage.record_contributions([legacy]) == 1
+    # Older storage versions could have kept more than one ID-less payload.
+    with sqlite3.connect(tmp_path / "state.db") as conn:
+        conn.execute(
+            "INSERT INTO contributions (github_user, event_type, repo, created_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (legacy.github_user, legacy.event_type, legacy.repo, legacy.created_at.isoformat(),
+             json.dumps({**legacy.payload, "title": "Second"})),
+        )
+    storage.init_schema()
+    identified = _event(kind="issue_assigned", issue_number=12, assignment_event_id="3")
     assert storage.record_contributions([identified]) == 1
-    assert storage.record_contributions([legacy, edited, identified]) == 0
+    assert storage.record_contributions([identified]) == 0
+    stored = list(storage.list_contributions(EPOCH))
+    assert [e.payload.get("assignment_event_id") for e in stored] == [None, None, "3"]
+    assert [e.payload["title"] for e in stored[:2]] == ["First", "Second"]
+
+
+def test_concurrent_assignment_replays_only_enrich_legacy_row_once(tmp_path):
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    legacy = _event(kind="issue_assigned", issue_number=12)
+    assert storage.record_contributions([legacy]) == 1
+    events = [
+        _event(kind="issue_assigned", issue_number=12, assignment_event_id="1"),
+        _event(kind="issue_assigned", issue_number=12, assignment_event_id="3"),
+    ]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(storage.record_contributions, events)
+        second = executor.submit(storage.record_contributions, events)
+        assert sorted([first.result(), second.result()]) == [0, 1]
+    assert [e.payload["assignment_event_id"] for e in storage.list_contributions(EPOCH)] == ["1", "3"]
 
 
 def test_review_stored_without_commit_id_is_not_stored_again(tmp_path) -> None:
