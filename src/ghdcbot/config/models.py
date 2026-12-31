@@ -255,6 +255,7 @@ class AssignmentConfig(BaseModel):
     # Opt-in flag for workload/OOO-aware review routing (default False preserves legacy round-robin).
     # Load is measured from open-PR requested_reviewers counts plus assignments planned in the run.
     workload_aware_review_routing: bool = False
+    respect_ooo_for_issues: bool = False
 
 
 class IdentityMapping(BaseModel):

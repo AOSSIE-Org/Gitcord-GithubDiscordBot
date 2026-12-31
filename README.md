@@ -315,6 +315,19 @@ By default, automated review planning uses legacy round-robin (`assignments.work
 2. **Workload definition**: Load counts each reviewer's current open-PR `requested_reviewers` entries across scanned repositories plus plans made in the same run (submitted-but-unfinished reviews and team review requests are not counted; draft PRs and PRs that already have `requested_reviewers` or `requested_teams` are skipped).
 3. **Fail-closed safety**: If the OOO lookup, verified identity lookup, or open-PR listing fails or is incomplete during a run, review planning is suppressed for that run (logged as a warning; recorded under `review_planning_suppressed_reasons` in `audit.json` in `dry-run`/`observer` modes, and in `<data_dir>/audit_events.jsonl` in `active` mode with SQLite storage) rather than falling back to unguarded assignment.
 
+### Automatic issue assignment and time off
+
+Set `assignments.respect_ooo_for_issues: true` to skip people with an active `/ooo`
+window when rotating new issues among eligible role members. The default is `false`.
+This setting is independent of review routing. Existing assignments and manual
+`/assign-issue` requests stay unchanged. If everyone is away, issues stay unassigned.
+People rejoin the rotation on the next sync after their window expires or they clear it.
+
+Test in dry-run mode first. If the availability lookup is unavailable or the verified
+identity lookup fails, Gitcord skips automatic issue assignments for that sync.
+With SQLite, check `audit_events.jsonl` for `issue_planning_suppressed` and its
+lookup failure codes. The event does not include personal OOO reasons.
+
 ### Sync (mentor-only)
 
 - `/sync` - Manually sync GitHub events and send notifications

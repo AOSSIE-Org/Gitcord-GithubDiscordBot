@@ -337,6 +337,11 @@ def plan_discord_roles(
     return plans
 
 
+def _available_issue_candidates(candidates: list[str], away: set[str]) -> list[str]:
+    """Keep rotation order while excluding normalized out-of-office logins."""
+    return [user for user in candidates if user.strip().lower() not in away]
+
+
 def plan_github_assignments(
     issues: Iterable[dict],
     pull_requests: Iterable[dict],
@@ -347,9 +352,19 @@ def plan_github_assignments(
     workload_aware: bool = False,
     ooo_github_users: Iterable[str] | None = None,
     existing_review_loads: dict[str, int] | None = None,
+    respect_ooo_for_issues: bool = False,
 ) -> list[GitHubAssignmentPlan]:
     """Compute GitHub assignment plans from role-based eligibility."""
     issue_candidates = _eligible_users(role_to_github_users, issue_roles)
+    if respect_ooo_for_issues:
+        # Reuse the same snapshot for reviews even when given a one-shot iterator.
+        away = {
+            u.strip().lower() for u in (ooo_github_users or ()) if isinstance(u, str) and u.strip()
+        }
+        ooo_github_users = away
+        issue_candidates = _available_issue_candidates(issue_candidates, away)
+        # Existing assignments must not consume a turn in the available rotation.
+        issues = [issue for issue in issues if not issue.get("assignees")]
     review_candidates = _eligible_users(role_to_github_users, review_roles)
 
     plans: list[GitHubAssignmentPlan] = []
