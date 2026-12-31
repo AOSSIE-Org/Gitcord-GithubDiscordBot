@@ -1978,6 +1978,24 @@ class SqliteStorage:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_issues_unassigned_for_inactivity(self) -> set[tuple[str, int]]:
+        """Return (repo, issue_number) pairs whose latest assignment ended in escalation."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT repo, issue_number
+                FROM issue_inactivity_tracking AS t
+                WHERE status = 'unassigned' AND escalated_at IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM issue_inactivity_tracking AS newer
+                      WHERE newer.repo = t.repo
+                        AND newer.issue_number = t.issue_number
+                        AND newer.assigned_at > t.assigned_at
+                  )
+                """
+            ).fetchall()
+        return {(row["repo"], row["issue_number"]) for row in rows}
+
     def close_issue_inactivity_tracking(
         self,
         repo: str,

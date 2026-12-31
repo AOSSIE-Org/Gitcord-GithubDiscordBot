@@ -401,7 +401,12 @@ class Orchestrator:
                         exc_info=True,
                         extra={"error": str(exc), "reasons": suppression_reasons},
                     )
-        issue_plans = assignment.plan_issue_assignments(issues, [])
+        # Leave issues freed for inactivity open for contributors to request.
+        list_freed = getattr(self.storage, "list_issues_unassigned_for_inactivity", None)
+        freed = list_freed() if callable(list_freed) else set()
+        issue_plans = assignment.plan_issue_assignments(
+            [i for i in issues if (i.get("repo"), i.get("number")) not in freed], []
+        )
         review_plans = (
             []
             if suppression_reasons
