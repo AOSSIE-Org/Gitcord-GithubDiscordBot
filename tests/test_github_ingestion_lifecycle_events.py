@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import logging
 from datetime import datetime, timezone
 
@@ -1053,3 +1055,51 @@ def test_pr_review_requested_emitted_when_timeline_has_two_full_pages(monkeypatc
     events = list(adapter.list_contributions(datetime.fromisoformat("2024-01-01T00:00:00Z")))
 
     assert len([e for e in events if e.event_type == "pr_review_requested"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("review_state", "expected_count"),
+    [
+        ("commented", 1),
+        ("COMMENTED", 1),
+        ("approved", 0),
+        ("changes_requested", 0),
+        ("dismissed", 0),
+    ],
+)
+def test_pr_review_requested_only_suppressed_by_verdict_reviews(
+    review_state: str,
+    expected_count: int,
+) -> None:
+    adapter = GitHubRestAdapter(token="t", org="org", api_base="https://github.com")
+    pr = {
+        "number": 10,
+        "state": "open",
+        "title": "Feat",
+        "user": {"login": "author"},
+        "html_url": "https://github.com",
+    }
+    adapter._fetch_issue_timeline = lambda owner, repo, num: [  # type: ignore[method-assign]
+        {
+            "event": "review_requested",
+            "requested_reviewer": {"login": "reviewer", "type": "User"},
+            "review_requester": {"login": "author", "type": "User"},
+            "created_at": "2026-12-29T10:00:00Z",
+        },
+        {
+            "event": "reviewed",
+            "state": review_state,
+            "user": {"login": "reviewer", "type": "User"},
+            "submitted_at": "2026-12-29T10:05:00Z",
+        },
+    ]
+    events = list(
+        adapter._pull_request_timeline_lifecycle_events(
+            "org",
+            "repo",
+            pr,
+            since=datetime.fromisoformat("2026-12-28T00:00:00+00:00"),
+        )
+    )
+    review_req_events = [e for e in events if e.event_type == "pr_review_requested"]
+    assert len(review_req_events) == expected_count

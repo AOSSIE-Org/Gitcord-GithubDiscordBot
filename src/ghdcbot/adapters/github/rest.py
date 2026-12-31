@@ -2291,6 +2291,9 @@ class GitHubRestAdapter:
             for item in timeline_events:
                 if item.get("event") != "reviewed":
                     continue
+                state = str(item.get("state") or "").strip().lower()
+                if state not in {"approved", "changes_requested", "dismissed"}:
+                    continue
                 user, submitted_raw = item.get("user"), item.get("submitted_at")
                 if not isinstance(user, dict) or not isinstance(submitted_raw, str):
                     continue
