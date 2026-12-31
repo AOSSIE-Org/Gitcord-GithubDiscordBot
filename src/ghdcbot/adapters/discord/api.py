@@ -339,8 +339,15 @@ class DiscordApiAdapter:
                     extra={"user_id": discord_user_id, "status_code": response.status_code},
                 )
                 return False
-            channel_data = response.json()
-            channel_id = channel_data.get("id")
+            try:
+                channel_data = response.json()
+            except ValueError:
+                self._logger.warning(
+                    "Discord DM channel creation returned invalid JSON",
+                    extra={"user_id": discord_user_id},
+                )
+                return False
+            channel_id = channel_data.get("id") if isinstance(channel_data, dict) else None
             if not channel_id:
                 self._logger.warning(
                     "Discord DM channel creation returned no channel ID",
