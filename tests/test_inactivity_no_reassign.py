@@ -87,3 +87,24 @@ def test_issue_unassigned_for_inactivity_is_not_auto_assigned(tmp_path, monkeypa
 
     assigned = [call.args[2] for call in writer.assign_issue.call_args_list]
     assert assigned == [6]
+
+    # A new contributor takes #5, which lifts the exclusion.
+    reader.list_open_issues.return_value = [_issue(5, [{"login": "bea"}])]
+    orchestrator.run_once()
+    assert ("r", 5) not in storage.list_issues_unassigned_for_inactivity()
+
+    # They are later unassigned by hand, so #5 is planned like any other issue.
+    writer.assign_issue.reset_mock()
+    reader.list_open_issues.return_value = [_issue(5, [])]
+    orchestrator.run_once()
+    assert [call.args[2] for call in writer.assign_issue.call_args_list] == [5]
+
+
+def test_manual_unassignment_is_not_excluded(tmp_path):
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    storage.track_issue_assignment("r", 7, "alex", datetime.now(UTC))
+
+    storage.close_issue_inactivity_tracking("r", 7, "alex", status="unassigned")
+
+    assert ("r", 7) not in storage.list_issues_unassigned_for_inactivity()
