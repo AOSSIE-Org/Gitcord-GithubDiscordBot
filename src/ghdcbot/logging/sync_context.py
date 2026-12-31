@@ -52,6 +52,7 @@ class SyncSession(AbstractContextManager["SyncSession"]):
         "pr_merged",
         "pr_merged_with_failed_ci",
         "pr_reviewed",
+        "pr_review_requested",
         "pr_closed",
         "pr_reopened",
         "pr_reverted",
