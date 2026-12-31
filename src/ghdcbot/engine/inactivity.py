@@ -14,6 +14,7 @@ from ghdcbot.config.models import NotificationConfig
 from ghdcbot.core.interfaces import DiscordWriter
 from ghdcbot.core.models import ContributionEvent
 from ghdcbot.core.modes import MutationPolicy
+from ghdcbot.engine.availability import MAX_OOO_DAYS
 from ghdcbot.engine.notifications import _send_discord_notification
 
 logger = logging.getLogger(__name__)
@@ -307,6 +308,25 @@ def has_contributor_activity(
     return False, None
 
 
+def _available_age(
+    start: datetime, now: datetime, windows: Iterable[tuple[datetime, datetime]]
+) -> timedelta | None:
+    """Count only available time in this stage. None defers action during protected leave."""
+    cursor = start
+    paused = timedelta()
+    limit = timedelta(days=MAX_OOO_DAYS)
+    for begin, end in sorted(windows):
+        if end <= cursor or begin > now or end <= begin:
+            continue
+        paused += min(end, now) - max(begin, cursor)
+        if paused >= limit:
+            return now - start - limit
+        if end > now:
+            return None
+        cursor = end
+    return now - start - paused
+
+
 def run_issue_inactivity_lifecycle(
     github_reader: Any,
     github_writer: Any,
@@ -533,6 +553,20 @@ def run_issue_inactivity_lifecycle(
         # Raw PR cache for the duration of the lifecycle run: (assignee_login, repo) -> list[dict] | None
         author_prs_cache: dict[tuple[str, str], list[dict] | None] = {}
 
+        windows: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
+        if getattr(config, "issue_inactivity_pause_ooo", False):
+            try:
+                for row in storage.list_inactivity_ooo_windows():
+                    begin = _parse_utc_datetime(row["started_at"])
+                    end = _parse_utc_datetime(row["ended_at"])
+                    if begin is None or end is None:
+                        logger.warning("Skipping inactivity checks due to invalid OOO timestamps")
+                        return
+                    windows[row["github_user"].lower()].append((begin, end))
+            except Exception:
+                logger.exception("Skipping inactivity checks because OOO windows could not be loaded")
+                return
+
         # Process active assignments
         for issue in active_issues:
             repo = issue.get("repo")
@@ -620,25 +654,24 @@ def run_issue_inactivity_lifecycle(
                 last_act = _parse_utc_datetime(record.get("last_activity_at")) or issue_created_at
                 reminder_sent_at = _parse_utc_datetime(record.get("reminder_sent_at"))
 
-                # Skip activity fetches when both inactivity and escalation clocks are below thresholds
-                is_inactivity_due = (reminder_sent_at is None) and ((current_time - last_act) >= inactivity_delta)
-                is_escalation_due = auto_unassign and (
-                    reminder_sent_at is not None and (current_time - reminder_sent_at) >= escalate_delta
-                )
+                # Preserve the original timestamps for activity queries and notification keys.
+                age = _available_age(reminder_sent_at or last_act, current_time, windows.get(assignee.lower(), ()))
+                if age is None:
+                    continue
+                is_inactivity_due = reminder_sent_at is None and age >= inactivity_delta
+                is_escalation_due = auto_unassign and reminder_sent_at is not None and age >= escalate_delta
 
                 # Without auto-unassign nothing else re-checks activity after a reminder, so a reply
                 # would never reset the clock. Re-check once per escalate window after the reminder.
                 recheck_key: str | None = None
-                if not auto_unassign and reminder_sent_at is not None:
-                    reminder_age = current_time - reminder_sent_at
-                    if reminder_age >= escalate_delta:
-                        recheck_key = (
-                            f"issue_inactivity_recheck:{repo}:{issue_number}:{assignee}:"
-                            f"{reminder_sent_at.isoformat()}:{reminder_age // escalate_delta}"
-                        )
-                        was_checked = getattr(storage, "was_notification_sent", None)
-                        if callable(was_checked) and was_checked(recheck_key):
-                            recheck_key = None
+                if not auto_unassign and reminder_sent_at is not None and age >= escalate_delta:
+                    recheck_key = (
+                        f"issue_inactivity_recheck:{repo}:{issue_number}:{assignee}:"
+                        f"{reminder_sent_at.isoformat()}:{age // escalate_delta}"
+                    )
+                    was_checked = getattr(storage, "was_notification_sent", None)
+                    if callable(was_checked) and was_checked(recheck_key):
+                        recheck_key = None
                 is_recheck_due = recheck_key is not None
 
                 if not is_inactivity_due and not is_escalation_due and not is_recheck_due:
@@ -707,11 +740,7 @@ def run_issue_inactivity_lifecycle(
                 discord_user_id = resolve_github_to_discord(storage, assignee)
 
                 # Stage 2: 7 days after reminder_sent_at (escalate_days)
-                escalation_due = False
-                if auto_unassign and reminder_sent_at is not None:
-                    escalation_due = (current_time - reminder_sent_at) >= escalate_delta
-
-                if escalation_due:
+                if is_escalation_due:
                     # Escalation / auto-unassign
                     if policy.allow_github_mutations:
                         # 1. Unassign on GitHub
@@ -839,7 +868,7 @@ def run_issue_inactivity_lifecycle(
                     continue
 
                 # Stage 1: Inactive (send check-in DM reminder)
-                if (current_time - last_act) >= inactivity_delta:
+                if is_inactivity_due:
                     dedupe_key = (
                         f"issue_inactivity_checkin:{repo}:{issue_number}:{assignee}:{last_act.isoformat()}"
                     )

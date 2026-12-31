@@ -119,6 +119,7 @@ class NotificationConfig(BaseModel):
     coderabbit_bot_logins: list[str] | None = None  # Bot logins to treat as CodeRabbit; default ["coderabbitai", "coderabbitai[bot]"]
     # Inactive issue check-in and escalation
     issue_inactivity_reminders: bool = False  # Enable inactivity check-ins for assigned issues
+    issue_inactivity_pause_ooo: bool = False
     issue_inactivity_days: int = 7  # Inactivity threshold in days before sending first DM check-in
     issue_inactivity_escalate_days: int = 7  # Additional days of inactivity after reminder before escalation/unassignment
     issue_inactivity_auto_unassign: bool = False  # Auto-unassign after escalate_days if still inactive

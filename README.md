@@ -305,6 +305,14 @@ Contributor-facing cheat sheet: [`QUICK_START_GUIDE.txt`](QUICK_START_GUIDE.txt)
 - `/create-issue` - Create a GitHub issue directly from Discord (requires verified link and `github.permissions.write: true`; optionally gateable via `discord.command_permissions.create-issue`).
 - `/assign-issue` - Assign a GitHub issue to up to 3 verified Discord users (requires permissions configured via `discord.command_permissions.assign-issue`).
 - `/ooo set|clear|status` - Manage contributor out-of-office windows (1–90 days; requires a verified `/link` + `/verify-link` identity). When `assignments.workload_aware_review_routing: true` is enabled, OOO contributors are skipped during automated review assignment.
+  - With `discord.notifications.issue_inactivity_reminders` enabled, set
+    `discord.notifications.issue_inactivity_pause_ooo: true` to pause check-ins,
+    activity rechecks and automatic unassignment for verified contributors.
+    Each stage resumes with its remaining time after expiry or early return.
+    Overlapping windows count once, up to 90 days per stage including extensions.
+    Beyond that cap the clock runs even during leave. The default is off.
+    SQLite keeps elapsed intervals for tracked assignments without copying the
+    reason. Enabled syncs prune intervals once no active stage needs them.
 - `/pr-status` - Show PR health (CI, CodeRabbit review threads, merge conflicts, approval state) via an interactive menu: **Show All Open PRs**, **Next page**, or **Check Specific PR** (modal). Optional `repo:` scopes auto-detect / modal lookup. Accessible to all server members by default (cooldown: one invocation per user every 5 seconds); optionally gateable via `discord.command_permissions.pr-status`. Dashboard requests are capped at 25 PRs per page. Each PR uses a small number of REST calls (pull request, reviews, check runs) plus paginated GraphQL queries for review threads, so a full dashboard page costs roughly 100 or more API requests. When checking a specific PR without `repo:`, Gitcord probes each configured repository with one additional REST call to auto-detect the repository (capped at 25 candidate repositories, resulting in a maximum of 25 probe calls).
 
 ### Workload- & Availability-Aware Review Routing (Optional)

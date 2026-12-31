@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -240,6 +240,13 @@ class SqliteStorage:
                     head_sha TEXT NOT NULL,
                     first_seen_after TEXT NOT NULL,
                     PRIMARY KEY (repo, pr_number, head_sha)
+                );
+                CREATE TABLE IF NOT EXISTS inactivity_ooo_intervals (
+                    discord_user_id TEXT NOT NULL,
+                    github_user TEXT NOT NULL COLLATE NOCASE,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT NOT NULL,
+                    PRIMARY KEY (discord_user_id, github_user, started_at)
                 );
                 CREATE TABLE IF NOT EXISTS contributor_availability (
                     discord_user_id TEXT PRIMARY KEY,
@@ -2318,12 +2325,62 @@ class SqliteStorage:
             "deleted_expired_claims": deleted_expired_claims,
         }
 
+    @staticmethod
+    def _close_inactivity_window(conn: sqlite3.Connection, user_id: str, now: str) -> None:
+        """Save only elapsed leave relevant to a tracked assignment before replacing a window."""
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO inactivity_ooo_intervals
+            SELECT discord_user_id, github_user, updated_at, MIN(unavailable_until, ?)
+            FROM contributor_availability AS a
+            WHERE discord_user_id = ? AND updated_at < MIN(unavailable_until, ?)
+              AND EXISTS (
+                  SELECT 1 FROM issue_inactivity_tracking AS t
+                  WHERE t.github_user = a.github_user COLLATE NOCASE
+                    AND t.status IN ('assigned', 'reminded')
+                    AND COALESCE(t.reminder_sent_at, t.last_activity_at) < MIN(a.unavailable_until, ?)
+              )
+            """,
+            (now, user_id, now, now),
+        )
+
+    def list_inactivity_ooo_windows(self) -> list[dict]:
+        """Prune obsolete intervals and read both closed and latest windows in one snapshot."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM inactivity_ooo_intervals
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM issue_inactivity_tracking AS t
+                    WHERE inactivity_ooo_intervals.github_user = t.github_user
+                      AND t.status IN ('assigned', 'reminded')
+                      AND COALESCE(t.reminder_sent_at, t.last_activity_at) < inactivity_ooo_intervals.ended_at
+                )
+                """
+            )
+            rows = conn.execute(
+                """
+                WITH windows AS (
+                    SELECT discord_user_id, github_user, started_at, ended_at FROM inactivity_ooo_intervals
+                    UNION ALL
+                    SELECT discord_user_id, github_user, updated_at, unavailable_until FROM contributor_availability
+                )
+                SELECT w.github_user, w.started_at, w.ended_at FROM windows AS w
+                JOIN identity_links AS i ON i.discord_user_id = w.discord_user_id
+                    AND i.github_user = w.github_user COLLATE NOCASE AND i.verified = 1
+                ORDER BY w.started_at
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def set_contributor_ooo(
         self,
         discord_user_id: str,
         github_user: str | None,
         unavailable_until: datetime,
         reason: str | None = None,
+        *,
+        preserve_inactivity: bool = False,
     ) -> dict:
         """Persist or update an out-of-office availability window for a contributor."""
         self.init_schema()
@@ -2332,6 +2389,8 @@ class SqliteStorage:
         clean_gh = github_user.strip() if isinstance(github_user, str) and github_user.strip() else None
         clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
         with self._connect() as conn:
+            if preserve_inactivity:
+                self._close_inactivity_window(conn, str(discord_user_id), now_str)
             conn.execute(
                 """
                 INSERT INTO contributor_availability
@@ -2353,10 +2412,12 @@ class SqliteStorage:
             "updated_at": now_str,
         }
 
-    def clear_contributor_ooo(self, discord_user_id: str) -> bool:
+    def clear_contributor_ooo(self, discord_user_id: str, *, preserve_inactivity: bool = False) -> bool:
         """Remove a contributor's OOO record. Returns True if a row was deleted."""
         self.init_schema()
         with self._connect() as conn:
+            if preserve_inactivity:
+                self._close_inactivity_window(conn, str(discord_user_id), datetime.now(UTC).isoformat())
             cur = conn.execute(
                 "DELETE FROM contributor_availability WHERE discord_user_id = ?",
                 (str(discord_user_id),),
