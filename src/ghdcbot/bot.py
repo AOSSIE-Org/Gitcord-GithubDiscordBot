@@ -1857,7 +1857,7 @@ def run_bot(config_path: str) -> None:
             return
 
         list_method_name = (
-            "list_repo_open_pull_requests" if target_is_pr else "list_repo_open_issues"
+            "list_repo_open_pulls_for_duplicates" if target_is_pr else "list_repo_open_issues"
         )
         list_candidates = getattr(github_adapter, list_method_name, None)
         if not callable(list_candidates):

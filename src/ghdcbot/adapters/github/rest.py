@@ -1390,7 +1390,7 @@ class GitHubRestAdapter:
 
         return issues
 
-    def list_repo_open_pull_requests(
+    def list_repo_open_pulls_for_duplicates(
         self,
         owner: str,
         repo: str,

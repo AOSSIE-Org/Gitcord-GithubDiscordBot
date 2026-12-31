@@ -229,14 +229,14 @@ def test_format_duplicate_results_suppresses_embeds_and_shows_badges() -> None:
     assert "% match" in text
 
 
-def test_list_repo_open_pull_requests_respects_limit() -> None:
+def test_list_repo_open_pulls_for_duplicates_respects_limit() -> None:
     adapter = GitHubRestAdapter.__new__(GitHubRestAdapter)
     adapter._logger = MagicMock()
     page1 = [_pr(1, "PR 1"), _pr(2, "PR 2")]
     page2 = [_pr(3, "PR 3")]
     adapter._paginate = MagicMock(return_value=iter([page1, page2]))
 
-    result = adapter.list_repo_open_pull_requests("AOSSIE-Org", "Gitcord", limit=2)
+    result = adapter.list_repo_open_pulls_for_duplicates("AOSSIE-Org", "Gitcord", limit=2)
     assert result is not None
     assert [p["number"] for p in result] == [1, 2]
 
@@ -280,26 +280,26 @@ def test_format_duplicate_results_escapes_angle_brackets_in_url() -> None:
     assert "<https://github.com/AOSSIE-Org/Gitcord/issues/7%3Einjected>" in messages[0]
 
 
-def test_list_repo_open_pull_requests_edge_cases() -> None:
+def test_list_repo_open_pulls_for_duplicates_edge_cases() -> None:
     adapter = GitHubRestAdapter.__new__(GitHubRestAdapter)
     adapter._logger = MagicMock()
-    assert adapter.list_repo_open_pull_requests("AOSSIE-Org", "Gitcord", limit=0) == []
+    assert adapter.list_repo_open_pulls_for_duplicates("AOSSIE-Org", "Gitcord", limit=0) == []
 
     adapter._paginate = MagicMock(return_value=None)
-    assert adapter.list_repo_open_pull_requests("AOSSIE-Org", "Gitcord", limit=5) is None
+    assert adapter.list_repo_open_pulls_for_duplicates("AOSSIE-Org", "Gitcord", limit=5) is None
 
     adapter._paginate = MagicMock(return_value=iter([["bad", None, _pr(4, "PR 4")]]))
-    result = adapter.list_repo_open_pull_requests("AOSSIE-Org", "Gitcord", limit=5)
+    result = adapter.list_repo_open_pulls_for_duplicates("AOSSIE-Org", "Gitcord", limit=5)
     assert result is not None
     assert [p["number"] for p in result] == [4]
 
 
-def test_list_repo_open_pull_requests_returns_none_on_error() -> None:
+def test_list_repo_open_pulls_for_duplicates_returns_none_on_error() -> None:
     adapter = GitHubRestAdapter.__new__(GitHubRestAdapter)
     adapter._logger = MagicMock()
     adapter._paginate = MagicMock(side_effect=GitHubPaginationError("boom"))
 
-    assert adapter.list_repo_open_pull_requests("AOSSIE-Org", "Gitcord") is None
+    assert adapter.list_repo_open_pulls_for_duplicates("AOSSIE-Org", "Gitcord") is None
 
 
 def _get_duplicate_cmd(mock_gh: MagicMock):
@@ -378,7 +378,7 @@ def test_duplicate_cmd_pr_target_queries_prs_and_suppresses_mentions() -> None:
 
     mock_gh = MagicMock()
     mock_gh.get_issue.return_value = _pr(10, "Fix OAuth timeout", "Fixes #42")
-    mock_gh.list_repo_open_pull_requests.return_value = [
+    mock_gh.list_repo_open_pulls_for_duplicates.return_value = [
         _pr(10, "Fix OAuth timeout", "Fixes #42"),
         _pr(11, "Fix OAuth callback timeout", "Closes #42"),
     ]
@@ -387,7 +387,7 @@ def test_duplicate_cmd_pr_target_queries_prs_and_suppresses_mentions() -> None:
 
     asyncio.run(cmd.callback(interaction, number=10, repo="Gitcord", limit=5))
 
-    mock_gh.list_repo_open_pull_requests.assert_called_once_with("AOSSIE-Org", "Gitcord", 101)
+    mock_gh.list_repo_open_pulls_for_duplicates.assert_called_once_with("AOSSIE-Org", "Gitcord", 101)
     mock_gh.list_repo_open_issues.assert_not_called()
     assert mock_gh.request_deadline.call_count == 2
     interaction.followup.send.assert_called_once()
@@ -413,7 +413,7 @@ def test_duplicate_cmd_issue_target_queries_issues() -> None:
     asyncio.run(cmd.callback(interaction, number=20, repo="Gitcord", limit=5))
 
     mock_gh.list_repo_open_issues.assert_called_once_with("AOSSIE-Org", "Gitcord", 101)
-    mock_gh.list_repo_open_pull_requests.assert_not_called()
+    mock_gh.list_repo_open_pulls_for_duplicates.assert_not_called()
     assert "#21" in interaction.followup.send.call_args[0][0]
 
 
@@ -423,7 +423,7 @@ def test_duplicate_cmd_discloses_truncated_scan_and_checks_permissions() -> None
 
     mock_gh = MagicMock()
     mock_gh.get_issue.return_value = _pr(10, "Unique PR title", "")
-    mock_gh.list_repo_open_pull_requests.return_value = [
+    mock_gh.list_repo_open_pulls_for_duplicates.return_value = [
         _pr(i, f"Completely different item {i}", "") for i in range(100, 201)
     ]
     cmd = _get_duplicate_cmd(mock_gh)
@@ -435,7 +435,7 @@ def test_duplicate_cmd_discloses_truncated_scan_and_checks_permissions() -> None
     denied_pr = _make_interaction()
     with patch("ghdcbot.bot.slash_command_allowed", return_value=False):
         asyncio.run(cmd.callback(denied_pr, number=10, repo="Gitcord", limit=5))
-    mock_gh.list_repo_open_pull_requests.assert_called_once()
+    mock_gh.list_repo_open_pulls_for_duplicates.assert_called_once()
 
 
 def test_duplicate_cmd_rejects_disallowed_repo_and_handles_missing_target() -> None:
