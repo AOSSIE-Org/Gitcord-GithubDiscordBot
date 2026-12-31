@@ -2285,11 +2285,15 @@ class GitHubRestAdapter:
                     pr_is_open = False
                 elif item.get("event") == "reopened":
                     pr_is_open = True
-            # Latest review each reviewer submitted. Reviewed items have submitted_at and no
-            # created_at, so they cannot be replayed in timeline order with the other items.
+            # Latest verdict review each reviewer submitted. COMMENTED reviews leave
+            # the review request pending on GitHub. Reviewed items have submitted_at
+            # and no created_at, so they cannot be replayed in timeline order.
             reviewed_at: dict[str, datetime] = {}
             for item in timeline_events:
                 if item.get("event") != "reviewed":
+                    continue
+                state = str(item.get("state") or "").strip().lower()
+                if state not in {"approved", "changes_requested", "dismissed"}:
                     continue
                 user, submitted_raw = item.get("user"), item.get("submitted_at")
                 if not isinstance(user, dict) or not isinstance(submitted_raw, str):

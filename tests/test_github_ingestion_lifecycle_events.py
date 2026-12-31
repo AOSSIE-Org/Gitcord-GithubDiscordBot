@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone
 
 import httpx
+import pytest
 
 from ghdcbot.adapters.github.rest import (
     GitHubRestAdapter,
@@ -669,9 +670,9 @@ def _review_request_removed(reviewer: str, created_at: str) -> dict:
     }
 
 
-def _reviewed(reviewer: str, submitted_at: str) -> dict:
+def _reviewed(reviewer: str, submitted_at: str, *, state: str = "approved") -> dict:
     # Timeline "reviewed" items carry user and submitted_at, not actor and created_at.
-    return {"event": "reviewed", "user": {"login": reviewer}, "submitted_at": submitted_at, "state": "approved"}
+    return {"event": "reviewed", "user": {"login": reviewer}, "submitted_at": submitted_at, "state": state}
 
 
 def _review_requested_events(monkeypatch, pr: dict, timeline: list[dict]) -> list:
@@ -1053,3 +1054,31 @@ def test_pr_review_requested_emitted_when_timeline_has_two_full_pages(monkeypatc
     events = list(adapter.list_contributions(datetime.fromisoformat("2024-01-01T00:00:00Z")))
 
     assert len([e for e in events if e.event_type == "pr_review_requested"]) == 1
+
+
+def test_pr_review_requested_kept_after_commented_review(monkeypatch) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Reviewer"]),
+        [
+            _review_requested("Reviewer", "2024-01-05T10:00:00Z"),
+            _reviewed("reviewer", "2024-01-06T10:00:00Z", state="commented"),
+        ],
+    )
+
+    assert len(events) == 1
+    assert events[0].github_user == "Reviewer"
+
+
+@pytest.mark.parametrize("state", ["approved", "changes_requested", "dismissed"])
+def test_pr_review_requested_skipped_after_verdict_review(monkeypatch, state: str) -> None:
+    events = _review_requested_events(
+        monkeypatch,
+        _open_pr_with_reviewers(["Reviewer"]),
+        [
+            _review_requested("Reviewer", "2024-01-05T10:00:00Z"),
+            _reviewed("reviewer", "2024-01-06T10:00:00Z", state=state),
+        ],
+    )
+
+    assert events == []
