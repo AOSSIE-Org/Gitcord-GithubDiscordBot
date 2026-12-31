@@ -95,10 +95,7 @@ class XProfileValidator(PlatformValidator):
             url_candidate = f"https://{url_candidate}"
 
         if "://" in url_candidate:
-            parsed = urlparse(url_candidate)
-            scheme = (parsed.scheme or "").lower()
-            if scheme not in ("http", "https"):
-                raise ValueError("X profile URL must use http or https scheme")
+            parsed = _parse_http_url(url_candidate, label="X")
             host = (parsed.hostname or "").lower()
             if host.startswith("www."):
                 host = host[4:]
@@ -130,7 +127,7 @@ class XProfileValidator(PlatformValidator):
         if not username or len(username) < 1 or len(username) > 15:
             raise ValueError("X username must be 1-15 characters")
         
-        if not all(c.isalnum() or c == "_" for c in username):
+        if not all(c.isascii() and (c.isalnum() or c == "_") for c in username):
             raise ValueError("X username can only contain letters, numbers, and underscores")
         
         # Create profile object to trigger Pydantic validation

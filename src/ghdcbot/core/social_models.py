@@ -82,7 +82,7 @@ class XProfile(BaseModel):
         if not normalized or len(normalized) < 1 or len(normalized) > 15:
             raise ValueError("X username must be 1-15 characters")
         # Allow only alphanumeric and underscore
-        if not all(c.isalnum() or c == "_" for c in normalized):
+        if not all(c.isascii() and (c.isalnum() or c == "_") for c in normalized):
             raise ValueError("X username can only contain letters, numbers, and underscores")
         return normalized
     

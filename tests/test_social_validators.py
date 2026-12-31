@@ -64,6 +64,32 @@ class TestXProfileValidator:
         with pytest.raises(ValueError, match="http or https"):
             validator.validate("ftp://x.com/twitter_user")
 
+    def test_reject_url_with_userinfo(self):
+        """Should reject X URLs containing userinfo (user:pass@host)."""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError, match="userinfo"):
+            validator.validate("https://user:pass@x.com/twitter_user")
+
+    def test_reject_url_with_path_params(self):
+        """Should reject X URLs containing path parameters (;params)."""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError, match="path parameters"):
+            validator.validate("https://x.com/twitter_user;param")
+
+    def test_reject_url_with_invalid_port(self):
+        """Should reject X URLs with an out-of-range port."""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError, match="invalid port"):
+            validator.validate("https://x.com:99999/twitter_user")
+
+    def test_reject_non_ascii_username(self):
+        """Should reject usernames with non-ASCII letters (e.g. 'üser')."""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError, match="letters, numbers, and underscores"):
+            validator.validate("üser")
+        with pytest.raises(ValueError, match="letters, numbers, and underscores"):
+            validator.validate("https://x.com/üser")
+
     def test_reject_non_profile_url_path(self):
         """Should reject X URLs that are not a single /username profile path."""
         validator = XProfileValidator()
