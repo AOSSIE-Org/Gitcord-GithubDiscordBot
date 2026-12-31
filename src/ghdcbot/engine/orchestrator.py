@@ -373,7 +373,9 @@ class Orchestrator:
         workload_aware = bool(
             getattr(self.config.assignments, "workload_aware_review_routing", False)
         )
+        respect_ooo_for_issues = getattr(self.config.assignments, "respect_ooo_for_issues", False)
         assignment = RoleBasedAssignmentStrategy(
+            respect_ooo_for_issues=respect_ooo_for_issues,
             role_to_github_users=role_to_github,
             issue_roles=self.config.assignments.issue_assignees,
             review_roles=self.config.assignments.review_roles,
@@ -393,19 +395,24 @@ class Orchestrator:
         else:
             prs = list(self.github_reader.list_open_pull_requests())
             pr_listing_incomplete = True
-        suppression_reasons: list[str] = []
-        if workload_aware:
-            if ooo_lookup_failed:
-                suppression_reasons.append("ooo_lookup_failed")
-            if identity_lookup_failed:
-                suppression_reasons.append("identity_lookup_failed")
-            if pr_listing_incomplete:
-                suppression_reasons.append("pr_listing_incomplete")
-        if suppression_reasons:
+        availability_errors = []
+        if ooo_lookup_failed:
+            availability_errors.append("ooo_lookup_failed")
+        if identity_lookup_failed:
+            availability_errors.append("identity_lookup_failed")
+        issue_errors = (
+            availability_errors
+            if respect_ooo_for_issues and self.config.assignments.issue_assignees
+            else []
+        )
+        suppression_reasons = availability_errors.copy() if workload_aware else []
+        if workload_aware and pr_listing_incomplete:
+            suppression_reasons.append("pr_listing_incomplete")
+        for kind, reasons in (("issue", issue_errors), ("review", suppression_reasons)):
+            if not reasons:
+                continue
             logger.warning(
-                "Suppressing workload-aware review planning (fail-closed): %s",
-                ", ".join(suppression_reasons),
-                extra={"reasons": suppression_reasons},
+                "Suppressing %s planning: %s", kind, ", ".join(reasons), extra={"reasons": reasons}
             )
             append_audit = getattr(self.storage, "append_audit_event", None)
             if callable(append_audit):
@@ -414,20 +421,18 @@ class Orchestrator:
                         {
                             "actor_type": "system",
                             "actor_id": "orchestrator",
-                            "event_type": "review_planning_suppressed",
-                            "context": {
-                                "org": self.config.github.org,
-                                "reasons": suppression_reasons,
-                            },
+                            "event_type": f"{kind}_planning_suppressed",
+                            "context": {"org": self.config.github.org, "reasons": reasons},
                         }
                     )
                 except Exception as exc:
                     logger.warning(
-                        "Failed to append review_planning_suppressed audit event",
+                        "Failed to append %s_planning_suppressed audit event",
+                        kind,
                         exc_info=True,
-                        extra={"error": str(exc), "reasons": suppression_reasons},
+                        extra={"error": str(exc), "reasons": reasons},
                     )
-        issue_plans = assignment.plan_issue_assignments(issues, [])
+        issue_plans = [] if issue_errors else assignment.plan_issue_assignments(issues, [])
         review_plans = (
             []
             if suppression_reasons
