@@ -29,7 +29,7 @@ def _issue(number, prs):
     return {
         "number": number,
         "repository": {"nameWithOwner": "Org/Project"},
-        "closedByPullRequestsReferences": {"nodes": prs},
+        "closedByPullRequestsReferences": {"nodes": prs, "pageInfo": {"hasNextPage": False}},
     }
 
 
@@ -78,3 +78,21 @@ def test_comment_timeout_keeps_results_available():
     adapter = _adapter(None)
     adapter._client.post.side_effect = httpx.ReadTimeout("timeout")
     assert adapter.recent_issue_comments("org", "project", ["A"]) == {}
+
+
+@pytest.mark.parametrize("more", [True, False])
+def test_cross_repo_page_only_confirms_no_local_pr_when_complete(more):
+    issue = _issue(5, [_pr(n, "org/other") for n in range(1, 4)])
+    issue["closedByPullRequestsReferences"]["pageInfo"] = {"hasNextPage": more}
+    adapter = _adapter({"data": {"nodes": [issue]}})
+    result = adapter.linked_open_prs("org", "project", ["A"])
+    assert result == ({} if more else {5: []})
+    adapter._client.post.assert_called_once()
+    assert "hasNextPage" in adapter._client.post.call_args.kwargs["json"]["query"]
+
+
+def test_confirmed_open_pr_still_excludes_issue_when_more_links_exist():
+    issue = _issue(5, [_pr(8), _pr(9, "org/other"), _pr(10, "org/other")])
+    issue["closedByPullRequestsReferences"]["pageInfo"] = {"hasNextPage": True}
+    adapter = _adapter({"data": {"nodes": [issue]}})
+    assert adapter.linked_open_prs("org", "project", ["A"]) == {5: [_pr(8)]}

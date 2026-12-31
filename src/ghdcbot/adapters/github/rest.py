@@ -1491,6 +1491,7 @@ class GitHubRestAdapter:
               number
               repository { nameWithOwner }
               closedByPullRequestsReferences(first: 3, includeClosedPrs: false) {
+                pageInfo { hasNextPage }
                 nodes { number state url author { login } repository { nameWithOwner } }
               }
             }
@@ -1513,10 +1514,13 @@ class GitHubRestAdapter:
                 continue
             connection = issue.get("closedByPullRequestsReferences")
             prs = connection.get("nodes") if isinstance(connection, dict) else None
-            if isinstance(prs, list):
-                result[issue["number"]] = [
-                    pr for pr in prs[:3] if in_repo(pr) and pr.get("state") == "OPEN"
-                ]
+            if not isinstance(prs, list):
+                continue
+            matches = [pr for pr in prs[:3] if in_repo(pr) and pr.get("state") == "OPEN"]
+            page = connection.get("pageInfo")
+            # A missing key tells the command to warn about an incomplete lookup.
+            if matches or (isinstance(page, dict) and page.get("hasNextPage") is False):
+                result[issue["number"]] = matches
         return result
 
     def list_repo_open_issues(
