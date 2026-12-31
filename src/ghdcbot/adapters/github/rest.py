@@ -1421,6 +1421,63 @@ class GitHubRestAdapter:
         )
         return False
 
+    def _issue_nodes(self, query: str, node_ids: list[str]) -> list[dict]:
+        base = self._api_base.rstrip("/")
+        if base.endswith("/api/v3"):
+            base = base.removesuffix("/v3")
+        try:
+            response = self._client.post(
+                f"{base}/graphql",
+                json={"query": query, "variables": {"ids": node_ids}},
+                timeout=5.0,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            self._logger.debug("Issue metadata lookup unavailable", exc_info=True)
+            return []
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return []
+        data = payload.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
+            return []
+
+        return [node for node in data["nodes"] if isinstance(node, dict)]
+
+    def recent_issue_comments(
+        self, owner: str, repo: str, node_ids: list[str]
+    ) -> dict[int, list[dict]]:
+        """Read the last ten comments for each of up to five recommendations."""
+        if not node_ids:
+            return {}
+        query = """
+        query RecommendationComments($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on Issue {
+              number
+              repository { nameWithOwner }
+              comments(last: 10) {
+                nodes { createdAt body author { __typename login } }
+              }
+            }
+          }
+        }
+        """
+        expected = f"{owner}/{repo}".casefold()
+        result = {}
+        for node in self._issue_nodes(query, node_ids[:5]):
+            repository = node.get("repository")
+            if not isinstance(repository, dict):
+                continue
+            if str(repository.get("nameWithOwner")).casefold() != expected:
+                continue
+            number = node.get("number")
+            connection = node.get("comments")
+            comments = connection.get("nodes") if isinstance(connection, dict) else None
+            if type(number) is int and isinstance(comments, list):
+                result[number] = comments[-10:]
+        return result
+
     def linked_open_prs(
         self, owner: str, repo: str, node_ids: list[str]
     ) -> dict[int, list[dict]]:
@@ -1440,26 +1497,7 @@ class GitHubRestAdapter:
           }
         }
         """
-        base = self._api_base.rstrip("/")
-        if base.endswith("/api/v3"):
-            base = base.removesuffix("/v3")
-        try:
-            response = self._client.post(
-                f"{base}/graphql",
-                json={"query": query, "variables": {"ids": node_ids}},
-                timeout=5.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except (httpx.HTTPError, ValueError):
-            self._logger.debug("Linked PR lookup unavailable", exc_info=True)
-            return {}
-        if not isinstance(payload, dict) or payload.get("errors"):
-            return {}
-        data = payload.get("data")
-        if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
-            return {}
-
+        nodes = self._issue_nodes(query, node_ids)
         expected = f"{owner}/{repo}".casefold()
 
         def in_repo(item: object) -> bool:
@@ -1470,7 +1508,7 @@ class GitHubRestAdapter:
             )
 
         result = {}
-        for issue in data["nodes"]:
+        for issue in nodes:
             if not in_repo(issue) or not isinstance(issue.get("number"), int):
                 continue
             connection = issue.get("closedByPullRequestsReferences")

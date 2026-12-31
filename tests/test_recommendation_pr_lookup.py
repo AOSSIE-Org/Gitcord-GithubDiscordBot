@@ -60,3 +60,21 @@ def test_timeout_and_enterprise_endpoint():
     adapter._client.post.side_effect = httpx.ReadTimeout("timeout")
     assert adapter.linked_open_prs("org", "project", ["A"]) == {}
     assert adapter._client.post.call_args.args[0] == "https://git.example.org/api/graphql"
+
+
+def test_recent_comments_bound_and_repository_filter():
+    comments = [{"body": str(n)} for n in range(11)]
+    node = {**_issue(3, []), "comments": {"nodes": comments}}
+    other = {**node, "number": 4, "repository": {"nameWithOwner": "org/other"}}
+    adapter = _adapter({"data": {"nodes": [node, other, None]}})
+    assert adapter.recent_issue_comments("org", "project", list("abcdef")) == {3: comments[-10:]}
+    adapter._client.post.assert_called_once()
+    request = adapter._client.post.call_args.kwargs["json"]
+    assert request["variables"]["ids"] == list("abcde")
+    assert "comments(last: 10)" in request["query"]
+
+
+def test_comment_timeout_keeps_results_available():
+    adapter = _adapter(None)
+    adapter._client.post.side_effect = httpx.ReadTimeout("timeout")
+    assert adapter.recent_issue_comments("org", "project", ["A"]) == {}

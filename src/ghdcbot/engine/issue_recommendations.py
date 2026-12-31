@@ -1,6 +1,7 @@
-"""Rank recent issues using explicit skills, without fetching contributor data."""
+"""Rank issues by skill and flag possible ongoing work."""
 
 import re
+from datetime import datetime, timedelta
 from typing import Literal
 
 from ghdcbot.engine.issue_list import filter_open_issues
@@ -57,3 +58,40 @@ def rank_issues(
             ranked.append(((len(matches), len(primary)), (number, title, matches)))
     ranked.sort(key=lambda row: row[0], reverse=True)
     return [result for _, result in ranked[:limit]]
+
+
+_WORK_STATEMENT = re.compile(
+    r"^(?:i(?:'m| am) (?:currently )?working on (?:this|it)"
+    r"|i(?:'ll| will) (?:work on this|(?:open|submit|raise) a (?:pr|pull request)))"
+    r"(?: issue)?(?: shortly| soon)?[.!]*$"
+)
+
+
+def has_recent_work_claim(comments: list[dict], now: datetime) -> bool:
+    """Check each user's latest comment for a direct statement in the past seven days."""
+    seen = set()
+    # The GitHub comments connection is ordered oldest to newest.
+    for comment in reversed(comments):
+        if not isinstance(comment, dict):
+            continue
+        author = comment.get("author")
+        if not isinstance(author, dict) or author.get("__typename") != "User":
+            continue
+        login = author.get("login")
+        if not isinstance(login, str) or not login or login.casefold() in seen:
+            continue
+        seen.add(login.casefold())
+        body = comment.get("body")
+        stamp = comment.get("createdAt")
+        if not isinstance(body, str) or len(body) > 300 or not isinstance(stamp, str):
+            continue
+        try:
+            created = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if created.tzinfo is None or not now - timedelta(days=7) <= created <= now:
+            continue
+        text = " ".join(body.casefold().replace("’", "'").split())
+        if _WORK_STATEMENT.fullmatch(text):
+            return True
+    return False

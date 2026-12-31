@@ -56,6 +56,7 @@ from ghdcbot.engine.issue_list import (
 from ghdcbot.engine.issue_recommendations import (
     CANDIDATE_LIMIT,
     ExperienceLevel,
+    has_recent_work_claim,
     parse_skills,
     rank_issues,
 )
@@ -1860,11 +1861,33 @@ def run_bot(config_path: str) -> None:
         lines = [f"**Skill matches in {scope}** · Check comments and linked PRs before starting."]
         if any(number not in linked for number, _, _ in results[:5]):
             lines.append("Some PR links could not be checked. Verify these issues on GitHub.")
+        displayed = {number for number, _, _ in results[:5]}
+        comment_ids = [
+            item["node_id"]
+            for item in items
+            if item.get("number") in displayed and item.get("node_id") and item.get("comments")
+        ]
+        read_comments = getattr(github_adapter, "recent_issue_comments", None)
+        claims = set()
+        if comment_ids and callable(read_comments):
+            try:
+                recent = await asyncio.to_thread(read_comments, org, project, comment_ids)
+            except Exception:  # Comments are advisory. Keep the ranked issues available.
+                logger.debug("Recommendation comments unavailable", exc_info=True)
+            else:
+                if isinstance(recent, dict):
+                    now = datetime.now(UTC)
+                    claims = {
+                        n for n, comments in recent.items()
+                        if isinstance(comments, list) and has_recent_work_claim(comments, now)
+                    }
         for number, title, matches in results[:5]:
             url = f"https://github.com/{org}/{project}/issues/{number}"
             safe_title = discord.utils.escape_markdown(title[:90], ignore_links=False)
             reason = discord.utils.escape_markdown(", ".join(matches), ignore_links=False)
             entry = f"[#{number}]({url}) {safe_title}\nMatched {reason}"
+            if number in claims:
+                entry += "\nPossible work in progress · Check recent comments."
             if len("\n\n".join([*lines, entry])) > 1900:
                 break
             lines.append(entry)

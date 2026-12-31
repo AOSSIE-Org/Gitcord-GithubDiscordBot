@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -5,7 +6,7 @@ import pytest
 
 from ghdcbot.bot import run_bot
 from ghdcbot.config.models import BotConfig
-from ghdcbot.engine.issue_recommendations import parse_skills, rank_issues
+from ghdcbot.engine.issue_recommendations import has_recent_work_claim, parse_skills, rank_issues
 
 
 def issue(number, title, **fields):
@@ -209,3 +210,87 @@ async def test_incomplete_pr_lookup_preserves_results_with_warning(registered_co
     message = interaction.followup.send.await_args.args[0]
     assert "[#1]" in message and "[#2]" in message
     assert "could not be checked" in message
+
+
+def _comment(body, when, login="alice", kind="User"):
+    return {
+        "author": {"login": login, "__typename": kind},
+        "body": body,
+        "createdAt": when.isoformat(),
+    }
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ("I'm working on this.", True),
+        ("I’m currently working on it!", True),
+        ("I will work on this issue", True),
+        ("I'll submit a PR shortly.", True),
+        ("Can I take this issue?", False),
+        ("I am interested in this.", False),
+        ("> I'm working on this", False),
+        ("I'm working on this if no one else is.", False),
+        ("I'm not working on this", False),
+    ],
+)
+def test_work_claim_requires_a_direct_statement(body, expected):
+    now = datetime.now(UTC)
+    assert has_recent_work_claim([_comment(body, now)], now) is expected
+
+
+def test_claim_time_window_and_author():
+    now = datetime.now(UTC)
+    body = "I'm working on this"
+    assert has_recent_work_claim([_comment(body, now - timedelta(days=7))], now)
+    assert not has_recent_work_claim(
+        [
+            None,
+            {"author": None},
+            _comment(body, now, kind="Bot"),
+            _comment(body, now - timedelta(days=8), "old"),
+            _comment(body, now + timedelta(hours=1), "future"),
+            _comment(body, now.replace(tzinfo=None), "naive"),
+            {**_comment(body, now, "bad"), "createdAt": "bad"},
+        ],
+        now,
+    )
+
+
+def test_newer_comment_supersedes_same_author_only():
+    now = datetime.now(UTC)
+    claim = _comment("I'm working on this", now - timedelta(hours=1))
+    assert not has_recent_work_claim([claim, _comment("Stepping back", now, "ALICE")], now)
+    assert has_recent_work_claim([claim, _comment("Thanks", now, "bob")], now)
+
+
+@pytest.mark.asyncio
+async def test_comment_hint_keeps_rank_and_limits_lookup(registered_command):
+    cmd, adapter, interaction = registered_command
+    adapter.list_repo_open_issues.return_value = [
+        issue(n, "API", node_id=str(n), comments=1) for n in range(1, 9)
+    ]
+    adapter.linked_open_prs.return_value = {1: [{"number": 12}]}
+    adapter.recent_issue_comments.return_value = {
+        2: [_comment("I'm working on this.", datetime.now(UTC), "private-login")]
+    }
+    await cmd.callback(interaction, "API")
+    adapter.recent_issue_comments.assert_called_once_with(
+        "example", "sample", ["2", "3", "4", "5", "6"]
+    )
+    message = interaction.followup.send.await_args.args[0]
+    assert message.index("[#2]") < message.index("Possible work") < message.index("[#3]")
+    assert "private-login" not in message and "I'm working" not in message
+    assert len(message) <= 1900
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 1])
+async def test_missing_comments_preserve_results(registered_command, count):
+    cmd, adapter, interaction = registered_command
+    adapter.list_repo_open_issues.return_value = [issue(1, "API", node_id="A", comments=count)]
+    adapter.recent_issue_comments.side_effect = RuntimeError("offline")
+    await cmd.callback(interaction, "API")
+    assert adapter.recent_issue_comments.call_count == count
+    message = interaction.followup.send.await_args.args[0]
+    assert "[#1]" in message and "Possible work" not in message
