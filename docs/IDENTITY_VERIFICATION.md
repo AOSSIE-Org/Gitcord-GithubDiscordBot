@@ -626,8 +626,10 @@ ghdcbot --config config/config.yaml identity list
 
 The CLI uses the ASCII separator `<->` between Discord IDs and GitHub usernames so that
 redirecting output also works on Windows with CP1252. If the output encoding cannot
-represent a character in a listed identity or a successful `verify-link` message,
-the CLI prints an escape such as `\u96ea` for that character. Stored values are unchanged.
+represent a character in `identity list`, `identity status`, `link`, or `verify-link`
+output, the CLI prints an escape such as `\u96ea` for that character. Stored values
+are unchanged. If the verification command shows an escaped config path, use the
+original path when running it.
 
 ## Audit Events
 

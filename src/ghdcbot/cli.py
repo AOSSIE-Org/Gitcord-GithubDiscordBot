@@ -498,10 +498,10 @@ def main() -> None:
                 else:
                     status_label = "Not linked"
                 verified_at = status.get("verified_at") or "-"
-                print(f"Discord user: {args.discord_user_id}")
-                print(f"GitHub user: {github_user}")
+                _print_identity(f"Discord user: {args.discord_user_id}")
+                _print_identity(f"GitHub user: {github_user}")
                 print(f"Status: {status_label}")
-                print(f"Verified at: {verified_at}")
+                _print_identity(f"Verified at: {verified_at}")
                 if status.get("is_stale"):
                     print("Warning: Identity verification is stale. Use verify-link to refresh it.")
             else:
@@ -535,7 +535,7 @@ def main() -> None:
                         "expires_at": claim.expires_at.isoformat(),
                     },
                 )
-                print(
+                _print_identity(
                     "\n".join(
                         [
                             "Verification steps:",
@@ -560,7 +560,7 @@ def main() -> None:
                     print("Verification code expired. Run link again to generate a new code.")
                 elif location == "user-not-found":
                     login = args.github_user.strip().removeprefix("@")
-                    print(f"GitHub user '{login}' not found. Check the username and retry.")
+                    _print_identity(f"GitHub user '{login}' not found. Check the username and retry.")
                 elif location == "rate-limited":
                     print("GitHub is rate-limiting requests. Please retry verification later.")
                 elif location == "unavailable":

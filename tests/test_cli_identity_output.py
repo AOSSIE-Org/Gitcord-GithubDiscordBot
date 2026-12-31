@@ -21,8 +21,8 @@ def run_cli(monkeypatch, stdout_encoding):
     monkeypatch.setattr(cli, "load_config", Mock())
     monkeypatch.setattr(cli, "configure_logging", Mock())
 
-    def run(*args):
-        monkeypatch.setattr(sys, "argv", ["ghdcbot", "--config", "demo.yaml", *args])
+    def run(*args, config="demo.yaml"):
+        monkeypatch.setattr(sys, "argv", ["ghdcbot", "--config", config, *args])
         with io.TextIOWrapper(io.BytesIO(), encoding=stdout_encoding) as stream:
             with redirect_stdout(stream):
                 cli.main()
@@ -51,6 +51,45 @@ def test_identity_list(monkeypatch, run_cli, stdout_encoding):
     expected_id = r"user-\u96ea" if stdout_encoding == "cp1252" else "user-雪"
     assert f"Discord: {expected_id}  <->  GitHub: testuser" in output
     assert "Discord: 123456789  <->  GitHub: octocat" in output
+
+
+def test_identity_status(monkeypatch, run_cli, stdout_encoding):
+    storage = Mock()
+    storage.get_identity_status.return_value = {"github_user": "stored-雪", "status": "pending"}
+    monkeypatch.setattr(cli, "build_adapter", Mock(return_value=storage))
+
+    output = run_cli("identity", "status", "--discord-user-id", "user-雪")
+
+    suffix = r"\u96ea" if stdout_encoding == "cp1252" else "雪"
+    assert f"Discord user: user-{suffix}" in output
+    assert f"GitHub user: stored-{suffix}" in output
+    assert "Status: Pending" in output
+
+
+def test_link_instructions(monkeypatch, run_cli, stdout_encoding):
+    service = Mock()
+    claim = service.create_claim.return_value
+    claim.verification_code = "example-code"
+    claim.expires_at.isoformat.return_value = "2026-12-31T12:00:00+00:00"
+    monkeypatch.setattr(cli, "_build_identity_service", Mock(return_value=(service, None, None)))
+
+    output = run_cli("link", "--discord-user-id", "123", "octocat", config="café-雪.yaml")
+
+    config = r"café-\u96ea.yaml" if stdout_encoding == "cp1252" else "café-雪.yaml"
+    assert "example-code" in output
+    assert f"ghdcbot --config {config} verify-link --discord-user-id 123 octocat" in output
+    assert "Expires at (UTC): 2026-12-31T12:00:00+00:00" in output
+
+
+def test_verify_link_user_not_found(monkeypatch, run_cli, stdout_encoding):
+    service = Mock()
+    service.verify_claim.return_value = (False, "user-not-found")
+    monkeypatch.setattr(cli, "_build_identity_service", Mock(return_value=(service, None, None)))
+
+    output = run_cli("verify-link", "--discord-user-id", "123", "@user-雪")
+
+    login = r"user-\u96ea" if stdout_encoding == "cp1252" else "user-雪"
+    assert f"GitHub user '{login}' not found. Check the username and retry." in output
 
 
 @pytest.mark.parametrize("location", ["bio", "gist:abc:café-雪.txt"])
