@@ -2771,8 +2771,15 @@ class GitHubRestAdapter:
             self._repo_listing_incomplete = True
             return [], response.status_code
         data = response.json()
-        if isinstance(data, list):
-            repos.extend(data)
+        if not isinstance(data, list):
+            self._repo_listing_incomplete = True
+            self._logger.warning(
+                "GitHub repository listing returned non-list data",
+                extra={"path": path},
+            )
+            return [], response.status_code
+
+        repos.extend(data)
         if _has_next_page(response.headers.get("Link")):
             for page in self._paginate_from_page(path, {"per_page": 100}, start_page=2):
                 repos.extend(page)
