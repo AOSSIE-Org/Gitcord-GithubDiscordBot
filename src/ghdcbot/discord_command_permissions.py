@@ -8,15 +8,20 @@ from ghdcbot.config.models import BotConfig, SlashCommandPermissionRule
 
 
 def _legacy_issue_assignee_allowed(member: discord.Member, config: BotConfig) -> bool:
-    """Backward compatible: assignments.issue_assignees matched by role name."""
+    """Backward compatible: assignments.issue_assignees matched by role name (case-insensitive)."""
     mentor_roles = getattr(config, "assignments", None)
     if not mentor_roles:
         return False
     issue_assignee_roles = getattr(mentor_roles, "issue_assignees", [])
     if not issue_assignee_roles:
         return False
-    user_roles = [role.name for role in member.roles]
-    return any(role in issue_assignee_roles for role in user_roles)
+    allowed_roles = {str(role).strip().lower() for role in issue_assignee_roles if str(role).strip()}
+    if not allowed_roles:
+        return False
+    return any(
+        (getattr(role, "name", "") or "").strip().lower() in allowed_roles
+        for role in member.roles
+    )
 
 
 def _is_guild_member_like(user: object) -> bool:
@@ -70,8 +75,9 @@ def slash_command_allowed(
             return True
 
     if rule.role_names:
-        allowed_names = set(rule.role_names)
-        user_role_names = {r.name for r in member.roles}
+        allowed_names = {str(name).strip().lower() for name in rule.role_names if str(name).strip()}
+        user_role_names = {(getattr(r, "name", "") or "").strip().lower() for r in member.roles}
+        user_role_names.discard("")
         if user_role_names & allowed_names:
             return True
 
