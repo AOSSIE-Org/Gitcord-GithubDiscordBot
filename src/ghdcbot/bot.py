@@ -1747,6 +1747,7 @@ def run_bot(config_path: str) -> None:
                 message,
                 ephemeral=True,
                 suppress_embeds=True,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
 
     @issue_cmd.autocomplete("repo")
@@ -3135,7 +3136,11 @@ def run_bot(config_path: str) -> None:
                     bool(notif_config and notif_config.enabled),
                 )
 
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(
+            embed=embed,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @create_issue_cmd.autocomplete("repo")
     async def create_issue_repo_autocomplete(

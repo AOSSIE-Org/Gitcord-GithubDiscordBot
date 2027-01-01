@@ -8,21 +8,15 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ghdcbot.core.models import ContributionEvent
+from ghdcbot.engine.discord_text import sanitize_discord_text
 
 _ORG_NAME_RE = re.compile(r"^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 
 def _escape_discord_link_text(text: str) -> str:
-    """Escape Markdown link metacharacters and newlines in embed link labels."""
-    collapsed = " ".join(str(text).splitlines()).strip()
-    return (
-        collapsed.replace("\\", "\\\\")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-        .replace("(", "\\(")
-        .replace(")", "\\)")
-    )
+    """Escape Markdown metacharacters, mentions, and newlines in embed link labels."""
+    return sanitize_discord_text(text)
 
 
 def _github_web_origin(api_base: Any) -> str:
@@ -241,7 +235,7 @@ def build_issue_created_embed(
             },
             {
                 "name": "Issue",
-                "value": f"[#{issue_number}: {safe_title}]({issue_url})",
+                "value": f"[#{issue_number}]({issue_url}): {safe_title}",
                 "inline": False,
             },
             {

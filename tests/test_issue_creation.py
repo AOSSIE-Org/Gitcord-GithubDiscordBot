@@ -198,8 +198,8 @@ def test_build_issue_created_embed_escapes_markdown_and_rejects_unsafe_url() -> 
     assert embed["url"] == "https://github.com/AOSSIE-Org/Gitcord/issues/7"
     fields = {f["name"]: f["value"] for f in embed["fields"]}
     assert fields["Issue"] == (
-        "[#7: Fix \\[click me\\]\\(https://evil.example\\) next line]"
-        "(https://github.com/AOSSIE-Org/Gitcord/issues/7)"
+        "[#7](https://github.com/AOSSIE-Org/Gitcord/issues/7): "
+        "Fix \\[click me\\]\\(https://evil.example\\) next line"
     )
     assert fields["Labels"] == "`bug'inject`"
 
@@ -964,3 +964,26 @@ def test_omitted_and_null_notifications_remain_disabled(tmp_path: Path) -> None:
         }
     )
     assert null_cfg.discord.notifications is None
+
+
+def test_build_issue_created_embed_escapes_unclosed_code_bold_and_mentions() -> None:
+    issue_data = {
+        "number": 4,
+        "title": "@everyone @here <@&123456> **unclosed bold `unclosed code [link](https://example.com)",
+        "html_url": "https://github.com/AOSSIE-Org/Gitcord/issues/4",
+        "state": "open",
+    }
+    embed = build_issue_created_embed(issue_data, "AOSSIE-Org", "Gitcord", "alice", "123")
+    fields = {f["name"]: f["value"] for f in embed["fields"]}
+    issue_val = fields["Issue"]
+
+    assert issue_val.startswith("[#4](https://github.com/AOSSIE-Org/Gitcord/issues/4): ")
+    assert "\\`" in issue_val
+    assert "\\*\\*" in issue_val
+    assert "\\[link\\]\\(https://example.com\\)" in issue_val
+    assert "@everyone" not in issue_val
+    assert "@here" not in issue_val
+    assert "<@&123456>" not in issue_val
+    assert "@\u200beveryone" in issue_val
+    assert "@\u200bhere" in issue_val
+    assert "<\u200b@&123456\\>" in issue_val
