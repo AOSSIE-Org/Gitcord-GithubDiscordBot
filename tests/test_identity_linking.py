@@ -1422,6 +1422,39 @@ def test_gist_detail_rate_limit_does_not_hide_later_matching_gist() -> None:
 
 
 @pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param("/users/octocat", b"{", id="profile-invalid-json"),
+        pytest.param("/users/octocat", b"[]", id="profile-not-object"),
+        pytest.param("/users/octocat/gists", b"[", id="gist-list-invalid-json"),
+        pytest.param("/users/octocat/gists", b"{}", id="gist-list-not-array"),
+        pytest.param("/users/octocat/gists", b"[null]", id="gist-entry-not-object"),
+        pytest.param("/gists/g1", b"{", id="gist-detail-invalid-json"),
+        pytest.param("/gists/g1", b"[]", id="gist-detail-not-object"),
+    ],
+)
+def test_malformed_identity_response_reports_unavailable(path: str, body: bytes) -> None:
+    """An unreadable lookup must not be reported as a missing verification code."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == path:
+            return httpx.Response(200, content=body)
+        if request.url.path == "/users/octocat":
+            return httpx.Response(200, json={"bio": ""})
+        if request.url.path == "/users/octocat/gists":
+            # A failed profile lookup still falls back to public gists.
+            gists = [{"id": "g1"}] if path == "/gists/g1" else []
+            return httpx.Response(200, json=gists)
+        raise AssertionError(f"unexpected request {request.url}")
+
+    with GitHubIdentityReader("t", transport=httpx.MockTransport(handler)) as reader:
+        assert reader.search_verification_code("octocat", "ABCDE12345") == VerificationMatch(
+            found=False, error="unavailable"
+        )
+
+
+@pytest.mark.parametrize(
     ("gist_payload", "expected_error"),
     [
         ({"files": "bad"}, "unavailable"),
