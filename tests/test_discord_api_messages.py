@@ -179,3 +179,30 @@ def test_edit_message_non_success_status_returns_false(status_code: int) -> None
     )
 
     assert adapter.edit_message("chan-1", "msg-9", "x") is False
+
+
+@pytest.mark.parametrize(("status", "temporary"), [(429, 1), (503, 1), (403, 0), (404, 0)])
+def test_failed_sends_count_only_temporary_failures(
+    status: int, temporary: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A closed DM or a deleted channel will not work later, so it is not counted."""
+    monkeypatch.setattr("ghdcbot.adapters.discord.api.time.sleep", lambda _seconds: None)
+    adapter, mock_client = _adapter()
+    mock_client.request.return_value = httpx.Response(status, json={})
+    for send in (
+        lambda: adapter.send_dm("user-1", "hello"),
+        lambda: adapter.create_message("chan-1", "hello"),
+        lambda: adapter.edit_message("chan-1", "msg-1", "hello"),
+    ):
+        before = adapter.temporary_send_failures
+        assert not send()
+        assert adapter.temporary_send_failures - before == temporary
+
+
+def test_failed_sends_count_connection_errors() -> None:
+    adapter, mock_client = _adapter()
+    mock_client.request.side_effect = httpx.ConnectError("down")
+    assert adapter.send_dm("user-1", "hello") is False
+    assert adapter.create_message("chan-1", "hello") is None
+    assert adapter.edit_message("chan-1", "msg-1", "hello") is False
+    assert adapter.temporary_send_failures == 3
