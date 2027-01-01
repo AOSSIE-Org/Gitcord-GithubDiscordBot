@@ -469,7 +469,7 @@ def _validate_role_mappings(
                 CheckStatus.FAIL,
                 f'Role "{name}" not found',
                 f'A role with different capitalisation exists. "{name}" is used by\n'
-                "assignments or command_permissions, which match role names exactly.",
+                "assignments, which match role names exactly.",
             )
         else:
             match = "exact match" if exact else "case-insensitive match"
@@ -485,7 +485,7 @@ def _collect_configured_role_names(config: BotConfig) -> tuple[set[str], set[str
     """Discord role names the config expects to exist in the guild.
 
     Returns ``(exact, case_insensitive)``, following how each name is matched at
-    runtime: assignments and command permissions compare names exactly, while role
+    runtime: assignments compare names exactly, while command permissions and role
     updates (``repo_contributor_roles``, ``merge_role_rules``) resolve them
     case-insensitively. The deprecated ``role_mappings`` are ignored at runtime, so
     they are not checked here.
@@ -506,7 +506,7 @@ def _collect_configured_role_names(config: BotConfig) -> tuple[set[str], set[str
         _add(exact, role)
     for rule in (config.discord.command_permissions or {}).values():
         for role_name in rule.role_names:
-            _add(exact, role_name)
+            _add(loose, role_name)
     for role in (config.repo_contributor_roles or {}).values():
         _add(loose, role)
     merge_rules = config.merge_role_rules
