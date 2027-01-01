@@ -6,6 +6,7 @@ from typing import Iterable, Sequence
 from ghdcbot.core.interfaces import AssignmentStrategy
 from ghdcbot.core.models import AssignmentPlan, ReviewPlan, Score
 from ghdcbot.engine.planning import (
+    _available_issue_candidates,
     _select_workload_review_assignments,
 )
 
@@ -19,11 +20,13 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
         *,
         ooo_github_users: Iterable[str] | None = None,
         workload_aware: bool = False,
+        respect_ooo_for_issues: bool = False,
     ) -> None:
         self._role_to_github = role_to_github_users
         self._issue_roles = issue_roles
         self._review_roles = review_roles
         self._workload_aware = workload_aware
+        self._respect_ooo_for_issues = respect_ooo_for_issues
         self._ooo_lower = {
             u.strip().lower()
             for u in (ooo_github_users or ())
@@ -41,6 +44,8 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
         self, issues: Iterable[dict], _scores: Sequence[Score]
     ) -> Sequence[AssignmentPlan]:
         eligible = self._eligible_users(self._issue_roles)
+        if self._respect_ooo_for_issues:
+            eligible = _available_issue_candidates(eligible, self._ooo_lower)
         if not eligible:
             return []
         queue = deque(eligible)
