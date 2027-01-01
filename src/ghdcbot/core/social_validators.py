@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
-from urllib.parse import ParseResult, urlparse
+from unicodedata import category
+from urllib.parse import ParseResult, urlparse, urlsplit
 
 from ghdcbot.core.social_models import (
     LinkedInProfile,
@@ -30,11 +31,15 @@ _MASTODON_USERNAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,62}[A-Za-z
 
 def _parse_http_url(url: str, *, label: str) -> ParseResult:
     """Parse a profile URL and enforce http(s), valid port, and no control/userinfo/params."""
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+    if any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or category(ch) == "Cc"
+        for ch in url
+    ):
         raise ValueError(f"{label} profile URL contains control characters")
 
     try:
         parsed = urlparse(url)
+        split = urlsplit(url)
     except ValueError:
         raise ValueError(f"{label} profile URL is malformed") from None
 
@@ -44,7 +49,7 @@ def _parse_http_url(url: str, *, label: str) -> ParseResult:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{label} profile URL must not include userinfo")
 
-    if parsed.params:
+    if parsed.params or ";" in split.path:
         raise ValueError(f"{label} profile URL must not include path parameters")
 
     try:
@@ -77,12 +82,17 @@ class PlatformValidator(ABC):
 
 class XProfileValidator(PlatformValidator):
     """Validator for X/Twitter profiles"""
-    
     @staticmethod
     def _extract_username(input_value: str) -> str:
         """Extract username from various X input formats"""
+        if any(
+            ord(char) < 32 or ord(char) == 127 or category(char) == "Cc"
+            for char in input_value
+        ):
+            raise ValueError("X profile input contains control characters")
+
         value = input_value.strip()
-        
+
         # Remove @mention prefix if present
         if value.startswith("@"):
             value = value[1:]
@@ -95,11 +105,17 @@ class XProfileValidator(PlatformValidator):
             url_candidate = f"https://{url_candidate}"
 
         if "://" in url_candidate:
-            parsed = urlparse(url_candidate)
+            parsed = _parse_http_url(url_candidate, label="X")
+            host = (parsed.hostname or "").lower()
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("X profile URL must not contain username or password")
+            _ = parsed.port
             scheme = (parsed.scheme or "").lower()
             if scheme not in ("http", "https"):
                 raise ValueError("X profile URL must use http or https scheme")
             host = (parsed.hostname or "").lower()
+            if ";" in urlsplit(url_candidate).path:
+                raise ValueError("X profile URL must not contain path parameters")
             if host.startswith("www."):
                 host = host[4:]
             if host in {"x.com", "twitter.com"}:
@@ -130,7 +146,7 @@ class XProfileValidator(PlatformValidator):
         if not username or len(username) < 1 or len(username) > 15:
             raise ValueError("X username must be 1-15 characters")
         
-        if not all(c.isalnum() or c == "_" for c in username):
+        if not username.isascii() or not all(c.isalnum() or c == "_" for c in username):
             raise ValueError("X username can only contain letters, numbers, and underscores")
         
         # Create profile object to trigger Pydantic validation
