@@ -195,6 +195,33 @@ def test_format_idle_duration() -> None:
     assert format_idle_duration(None, now) == "Unknown"
 
 
+def test_format_relative_time_normalizes_naive_datetimes() -> None:
+    """Naive timestamp or now inputs should default to UTC without raising TypeError."""
+    aware_now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+    naive_timestamp = datetime(2026, 12, 27, 10, 0, 0)
+    assert format_relative_time(naive_timestamp, aware_now) == "2 hours ago"
+
+    naive_now = datetime(2026, 12, 27, 12, 0, 0)
+    aware_timestamp = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+    assert format_relative_time(aware_timestamp, naive_now) == "2 hours ago"
+
+    # Non-UTC aware timestamp should compare accurately against UTC now.
+    offset_tz = timezone(timedelta(hours=2))
+    offset_timestamp = datetime(2026, 12, 27, 12, 0, 0, tzinfo=offset_tz)  # 10:00 UTC
+    assert format_relative_time(offset_timestamp, aware_now) == "2 hours ago"
+
+
+def test_format_idle_duration_normalizes_naive_datetimes() -> None:
+    """Naive last_commit_time or now inputs should default to UTC without raising TypeError."""
+    aware_now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+    naive_commit = datetime(2026, 12, 24, 12, 0, 0)
+    assert format_idle_duration(naive_commit, aware_now) == "Idle for 3 days"
+
+    naive_now = datetime(2026, 12, 27, 12, 0, 0)
+    aware_commit = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+    assert format_idle_duration(aware_commit, naive_now) == "Idle for 2 hours"
+
+
 def test_determine_mentor_signal() -> None:
     """Test mentor signal determination."""
     pr_open = {"state": "open", "draft": False, "mergeable": True}
