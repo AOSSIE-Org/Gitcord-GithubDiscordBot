@@ -440,7 +440,9 @@ def update_pr_channel_announcement_for_event(
             return False
         message, embeds = built
 
-    dedupe_key = f"pr_channel_lifecycle:{event.repo}:{pr_number}:{status}"
+    # Mutate and claim by the spelling stored with the message we actually edit.
+    tracked_repo = tracked.get("repo") or event.repo
+    dedupe_key = f"pr_channel_lifecycle:{tracked_repo}:{pr_number}:{status}"
     try:
         claimed = _claim_notification_sent(
             storage, dedupe_key, event, "", tracked.get("channel_id"), actor if status != "open" else author_github
@@ -521,7 +523,7 @@ def update_pr_channel_announcement_for_event(
     try:
         if callable(mark):
             try:
-                mark(event.repo, int(pr_number), status)
+                mark(tracked_repo, int(pr_number), status)
             except Exception as exc:
                 # Discord already edited; release claim so a later sync can retry
                 # status persistence (row may still be "open").
