@@ -1774,6 +1774,7 @@ def _notification_actor(event: ContributionEvent) -> str | None:
         "pr_reopened": "reopened_by",
         "pr_review_requested": "requested_by",
         "issue_reopened": "reopened_by",
+        "pr_merged": "merged_by",
     }.get(event.event_type)
     return event.payload.get(actor_key) if actor_key else None
 
