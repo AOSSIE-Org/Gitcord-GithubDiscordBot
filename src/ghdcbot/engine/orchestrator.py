@@ -285,6 +285,32 @@ class Orchestrator:
             )
         logger.info("Stored GitHub contributions", extra={"count": stored})
 
+        policy = MutationPolicy(
+            mode=self.config.runtime.mode,
+            github_write_allowed=self.config.github.permissions.write,
+            discord_write_allowed=self.config.discord.permissions.write,
+        )
+
+        # Send verified-only notifications for new events before unrelated role/open-item scans.
+        if callable(lease_check):
+            lease_check()
+        notification_config = getattr(self.config.discord, "notifications", None)
+        if notification_config and notification_config.enabled:
+            pr_open_channels = getattr(self.config.discord, "pr_open_channels", None) or {}
+            invite_url = getattr(self.config.discord, "invite_url", None)
+            _send_notifications_for_new_events(
+                contributions,
+                self.storage,
+                self.discord_writer,
+                policy,
+                notification_config,
+                self.config.github.org,
+                pr_open_channels,
+                github_writer=self.github_writer,
+                github_reader=self.github_reader,
+                invite_url=invite_url,
+            )
+
         recent = self.storage.list_contributions(period_start)
         enable_discord_role_updates = getattr(self.config.runtime, "enable_discord_role_updates", True)
 
@@ -408,31 +434,7 @@ class Orchestrator:
             else assignment.plan_review_requests(prs, [])
         )
 
-        policy = MutationPolicy(
-            mode=self.config.runtime.mode,
-            github_write_allowed=self.config.github.permissions.write,
-            discord_write_allowed=self.config.discord.permissions.write,
-        )
-        
-        # Send verified-only notifications for new events (if enabled)
-        if callable(lease_check):
-            lease_check()
-        notification_config = getattr(self.config.discord, "notifications", None)
         if notification_config and notification_config.enabled:
-            pr_open_channels = getattr(self.config.discord, "pr_open_channels", None) or {}
-            invite_url = getattr(self.config.discord, "invite_url", None)
-            _send_notifications_for_new_events(
-                contributions,
-                self.storage,
-                self.discord_writer,
-                policy,
-                notification_config,
-                self.config.github.org,
-                pr_open_channels,
-                github_writer=self.github_writer,
-                github_reader=self.github_reader,
-                invite_url=invite_url,
-            )
             try:
                 refresh_pr_channel_timelines(
                     contributions=contributions,
