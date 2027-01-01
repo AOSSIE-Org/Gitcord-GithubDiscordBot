@@ -21,11 +21,16 @@ def run_cli(monkeypatch, stdout_encoding):
     monkeypatch.setattr(cli, "load_config", Mock())
     monkeypatch.setattr(cli, "configure_logging", Mock())
 
-    def run(*args, config="demo.yaml"):
+    def run(*args, config="demo.yaml", expected_exit=None):
         monkeypatch.setattr(sys, "argv", ["ghdcbot", "--config", config, *args])
         with io.TextIOWrapper(io.BytesIO(), encoding=stdout_encoding) as stream:
             with redirect_stdout(stream):
-                cli.main()
+                if expected_exit is None:
+                    cli.main()
+                else:
+                    with pytest.raises(SystemExit) as exc:
+                        cli.main()
+                    assert exc.value.code == expected_exit
             stream.seek(0)
             return stream.read()
 
@@ -86,7 +91,7 @@ def test_verify_link_user_not_found(monkeypatch, run_cli, stdout_encoding):
     service.verify_claim.return_value = (False, "user-not-found")
     monkeypatch.setattr(cli, "_build_identity_service", Mock(return_value=(service, None, None)))
 
-    output = run_cli("verify-link", "--discord-user-id", "123", "@user-雪")
+    output = run_cli("verify-link", "--discord-user-id", "123", "@user-雪", expected_exit=1)
 
     login = r"user-\u96ea" if stdout_encoding == "cp1252" else "user-雪"
     assert f"GitHub user '{login}' not found. Check the username and retry." in output
