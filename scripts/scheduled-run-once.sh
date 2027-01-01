@@ -44,8 +44,12 @@ echo "[$started_at] host scheduled run-once starting (config=$CONFIG_CONTAINER)"
 # anything else = genuine flock failure (lock path not writable, kernel refusal,
 # etc.). Only contention is remapped to LOCK_BUSY_EXIT so the host logs a skip;
 # every other status is propagated unchanged so real errors are not hidden.
+# shellcheck source=scripts/compose-args.sh
+source "$ROOT/scripts/compose-args.sh"
+gitcord_set_compose_args docker-compose.yml
+
 set +e
-docker compose run --rm --no-TTY --entrypoint bash bot \
+docker compose "${COMPOSE_ARGS[@]}" run --rm --no-TTY --entrypoint bash bot \
   -c "mkdir -p \"\$(dirname \"$LOCK_FILE\")\" && ( flock -n 9; rc=\$?; if [ \"\$rc\" -eq 0 ]; then ghdcbot --config \"$CONFIG_CONTAINER\" preflight-sync && ghdcbot --config \"$CONFIG_CONTAINER\" run-once; elif [ \"\$rc\" -eq 1 ]; then exit $LOCK_BUSY_EXIT; else exit \"\$rc\"; fi ) 9>\"$LOCK_FILE\""
 exit_code=$?
 set -e

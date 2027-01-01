@@ -53,6 +53,7 @@ SANDBOX="$TMP/repo"
 mkdir -p "$SANDBOX/scripts" "$SANDBOX/config"
 cp "$PROD_SCRIPT" "$SANDBOX/scripts/scheduled-run-once.sh"
 chmod +x "$SANDBOX/scripts/scheduled-run-once.sh"
+cp "$REPO_ROOT/scripts/compose-args.sh" "$SANDBOX/scripts/compose-args.sh"
 cat >"$SANDBOX/scripts/preflight-sync.sh" <<'PREFLIGHT'
 #!/usr/bin/env bash
 # Host-side preflight is a no-op for this test; the regression is purely
@@ -79,6 +80,10 @@ export GITCORD_SYNC_LOCK_FILE="$LOCK_FILE"
 # shell doesn't make the production script bail on "Config not found" before
 # it ever reaches docker.
 export GITCORD_CONFIG="config/config.yaml"
+# Clear inherited PEM settings so compose-args.sh does not select GitHub App
+# mode inside the sandbox (which omits docker-compose.github-app.yml).
+unset GITCORD_PEM_HOST
+unset GITHUB_APP_PRIVATE_KEY_PATH
 : >"$STUB_LOG"
 : >"$DOCKER_LOG"
 
@@ -113,43 +118,69 @@ esac
 GHDCBOT
 chmod +x "$TMP/bin/ghdcbot"
 
-# Docker stub: records every invocation for argument assertions, then for
+# Docker stub: records every `compose run` invocation for argument assertions,
+# returns an empty bot environment for `compose config --format json`, and for
 # `compose run` extracts the `-c <body>` payload and executes it on the host
 # so the production script's fd-9 pattern is exercised end-to-end.
 cat >"$TMP/bin/docker" <<'DOCKER_STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$DOCKER_STUB_LOG"
-if [ "${1:-}" = "compose" ] && [ "${2:-}" = "run" ]; then
-  shift 2
-  # Walk compose-run flags until we reach the `bot` service name, then capture
-  # the `-c <body>` that follows. Known valued flags (`--entrypoint`, `-e`,
-  # `--env`) consume two slots; known boolean flags consume one.
+if [ "${1:-}" = "compose" ]; then
+  shift
+  # Allow global compose file selection flags (-f/--file) before `run`/`config`.
   while [ $# -gt 0 ]; do
     case "$1" in
-      --rm|--no-TTY|-T|-d|--detach|--service-ports|--use-aliases|--quiet-pull|--build|--remove-orphans)
-        shift
-        ;;
-      --entrypoint|-e|--env|--name|--user|-u|-w|--workdir|--volume|-v|--label|-l|--publish|-p)
+      -f|--file)
+        if [ $# -lt 2 ]; then
+          echo "docker-stub: missing value for '$1'" >&2
+          exit 2
+        fi
         shift 2
         ;;
-      --entrypoint=*|--env=*|--name=*|--user=*|--workdir=*|--volume=*|--label=*|--publish=*)
+      --file=*)
         shift
-        ;;
-      bot)
-        shift
-        break
         ;;
       *)
-        echo "docker-stub: unexpected compose-run flag '$1'" >&2
-        exit 2
+        break
         ;;
     esac
   done
-  if [ "${1:-}" = "-c" ] && [ $# -ge 2 ]; then
-    exec bash -c "$2"
+  if [ "${1:-}" = "config" ]; then
+    printf '{"services":{"bot":{"environment":{}}}}\n'
+    exit 0
   fi
-  echo "docker-stub: expected '-c <body>' after bot, got: $*" >&2
-  exit 2
+  if [ "${1:-}" = "run" ]; then
+    printf 'compose %s\n' "$*" >>"$DOCKER_STUB_LOG"
+    shift
+    # Walk compose-run flags until we reach the `bot` service name, then capture
+    # the `-c <body>` that follows. Known valued flags (`--entrypoint`, `-e`,
+    # `--env`) consume two slots; known boolean flags consume one.
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --rm|--no-TTY|-T|-d|--detach|--service-ports|--use-aliases|--quiet-pull|--build|--remove-orphans)
+          shift
+          ;;
+        --entrypoint|-e|--env|--name|--user|-u|-w|--workdir|--volume|-v|--label|-l|--publish|-p)
+          shift 2
+          ;;
+        --entrypoint=*|--env=*|--name=*|--user=*|--workdir=*|--volume=*|--label=*|--publish=*)
+          shift
+          ;;
+        bot)
+          shift
+          break
+          ;;
+        *)
+          echo "docker-stub: unexpected compose-run flag '$1'" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if [ "${1:-}" = "-c" ] && [ $# -ge 2 ]; then
+      exec bash -c "$2"
+    fi
+    echo "docker-stub: expected '-c <body>' after bot, got: $*" >&2
+    exit 2
+  fi
 fi
 echo "docker-stub: unexpected call: $*" >&2
 exit 2

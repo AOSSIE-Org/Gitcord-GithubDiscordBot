@@ -13,6 +13,15 @@
 
 **AI:** paste [`HANDOVER_AI_PROMPT.md`](HANDOVER_AI_PROMPT.md) into Cursor and give the archive path.
 
+## Authentication Scope (GitHub App-only)
+
+`scripts/gitcord-handover` (`pack` / `restore`) is intentionally **GitHub App-only** for the dual-stack AOSSIE + Stability Nexus deployment. It requires:
+
+- `gitcordapp.pem` inside the handover bundle (and `GITCORD_PEM_HOST` pointing to the host key path; defaults to `~/privateKeys/gitcordapp.pem` on restore).
+- `docker-compose.github-app.yml` present alongside `docker-compose.yml` to mount `/secrets/gitcordapp.pem:ro`.
+
+For PAT-only single-stack deployments (no `.pem` file or `GITCORD_PEM_HOST` needed), use `docker compose up -d` directly instead of `scripts/gitcord-handover`. See [DOCKER.md — GitHub Authentication](DOCKER.md#github-authentication-pat-vs-github-app).
+
 ## Rules & Security
 
 - Archive contains sensitive credentials (`.env` tokens, GitHub App private key, database).

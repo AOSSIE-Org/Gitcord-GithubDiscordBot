@@ -144,6 +144,68 @@ For each org:
 
 ---
 
+## GitHub Authentication (PAT vs GitHub App)
+
+Gitcord supports two GitHub authentication modes in Docker Compose. `GITCORD_PEM_HOST` is **only required** when using GitHub App authentication via `docker-compose.github-app.yml`.
+
+### PAT-only deployment (default)
+
+No PEM file or `GITCORD_PEM_HOST` variable is needed:
+
+```env
+GITHUB_TOKEN=your_fine_grained_pat
+DISCORD_TOKEN=your_discord_bot_token
+```
+
+```bash
+docker compose up -d                        # bot only
+docker compose --profile scheduler up -d    # bot + sync-scheduler
+```
+
+### GitHub App deployment (optional override)
+
+Set the App variables and `GITCORD_PEM_HOST` in `.env`, then include `docker-compose.github-app.yml`:
+
+```env
+DISCORD_TOKEN=your_discord_bot_token
+GITHUB_APP_ID=4423364
+GITHUB_APP_INSTALLATION_ID=your_installation_id
+GITHUB_APP_PRIVATE_KEY_PATH=/secrets/gitcordapp.pem
+GITCORD_PEM_HOST=/path/to/gitcordapp.pem
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.github-app.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.github-app.yml --profile scheduler up -d
+```
+
+The override mounts `GITCORD_PEM_HOST` read-only at `/secrets/gitcordapp.pem:ro` in both `bot` and `sync-scheduler`. If `GITHUB_APP_ID` and `GITHUB_APP_INSTALLATION_ID` are set without a valid key file, Gitcord fails loudly instead of silently falling back to `GITHUB_TOKEN`.
+
+### AOSSIE handover vs general Compose deployments
+
+- **General Docker Compose** supports both PAT-only (`docker compose up -d`, no `GITCORD_PEM_HOST`) and GitHub App (`-f docker-compose.yml -f docker-compose.github-app.yml`).
+- **`scripts/gitcord-handover`** (`pack` / `restore`) is intentionally **GitHub App-only** for the dual-stack AOSSIE + Stability Nexus deployment. It requires `gitcordapp.pem` in the handover bundle, `GITCORD_PEM_HOST`, and `docker-compose.github-app.yml`. For PAT-only single-stack deployments, run `docker compose` directly instead of `scripts/gitcord-handover`. See [HANDOVER.md](HANDOVER.md).
+- Docker Compose reads `GITCORD_PEM_HOST` from `.env`, but `scripts/gitcord-handover pack` reads it from the **shell environment** (not `.env`). If your key is outside the default search paths (`~/privateKeys/gitcordapp.pem`, `~/privateKeys/gitcordapp*.pem`, or `~/privateKeys/*.private-key.pem`), export it before packing:
+
+  ```bash
+  export GITCORD_PEM_HOST="/absolute/path/to/gitcordapp.pem"
+  ./scripts/gitcord-handover pack
+  ```
+
+### Validating your Compose configuration
+
+```bash
+# PAT-only (bot and optional scheduler)
+docker compose config
+docker compose --profile scheduler config
+
+# GitHub App (bot and optional scheduler)
+docker compose -f docker-compose.yml -f docker-compose.github-app.yml config
+docker compose -f docker-compose.yml -f docker-compose.github-app.yml --profile scheduler config
+```
+
+---
+
 ## docker-compose.yml Design
 
 | Section | Purpose |

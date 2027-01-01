@@ -14,8 +14,12 @@ if [[ ! -f "$CONFIG_HOST" ]]; then
   exit 1
 fi
 
+# shellcheck source=scripts/compose-args.sh
+source "$ROOT/scripts/compose-args.sh"
+
 if [[ -f .env ]]; then
-  docker compose run --rm --no-TTY bot \
+  gitcord_set_compose_args docker-compose.yml
+  docker compose "${COMPOSE_ARGS[@]}" run --rm --no-TTY bot \
     --config "$CONFIG_CONTAINER" preflight-sync
 else
   ghdcbot --config "$CONFIG_HOST" preflight-sync
