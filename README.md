@@ -301,7 +301,7 @@ Contributor-facing cheat sheet: [`QUICK_START_GUIDE.txt`](QUICK_START_GUIDE.txt)
 - `/open-prs` - List a contributor's currently open PRs in configured repos
 - `/pr` - List a contributor's recent PRs grouped by closed / merged / open (`count` N, optional `skip` M)
 - `/reviews` - List open PRs awaiting your review (self-lookup for verified users; optional `contributor`, `repo`, and `page`). Viewing another member's queue is gated (`discord.command_permissions.reviews`, falling back to `assignments.issue_assignees` when omitted)
-- `/issue` - List recent open issues in the project channel or specified repository (excluding PRs) with optional `repo` (with autocomplete), `limit` (default 10, max 50), `label` (e.g. good first issue) and `unassigned`
+- `/issue` - List recent open issues in the project channel or specified repository (excluding PRs) with optional `repo` (with autocomplete), `limit` (default 10, max 50), `label` (e.g. good first issue) and `unassigned`. When available, Gitcord shows up to three linked open PRs from the same repository per issue. Missing links do not imply that an issue is available.
 - `/create-issue` - Create a GitHub issue directly from Discord (requires verified link and `github.permissions.write: true`; optionally gateable via `discord.command_permissions.create-issue`).
 - `/assign-issue` - Assign a GitHub issue to up to 3 verified Discord users (requires permissions configured via `discord.command_permissions.assign-issue`).
 - `/ooo set|clear|status` - Manage contributor out-of-office windows (1–90 days; requires a verified `/link` + `/verify-link` identity). When `assignments.workload_aware_review_routing: true` is enabled, OOO contributors are skipped during automated review assignment.

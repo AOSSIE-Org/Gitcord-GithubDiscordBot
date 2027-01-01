@@ -1732,6 +1732,20 @@ def run_bot(config_path: str) -> None:
             return
 
         issues = filter_open_issues(raw_issues, limit=effective_limit)
+        lookup = getattr(github_adapter, "linked_open_prs", None)
+        node_ids = [issue["node_id"] for issue in issues if issue.get("node_id")]
+        if node_ids and callable(lookup):
+            try:
+                linked = await asyncio.to_thread(lookup, config.github.org, resolved_repo, node_ids)
+            except Exception:  # Optional adapter failures must not hide issues.
+                logger.debug("Linked PR lookup failed for /issue", exc_info=True)
+            else:
+                if isinstance(linked, dict):
+                    issues = [
+                        {**issue, "linked_prs": linked.get(issue.get("number"), [])}
+                        for issue in issues
+                    ]
+
         messages = await asyncio.to_thread(
             format_issue_list_messages,
             issues=issues,

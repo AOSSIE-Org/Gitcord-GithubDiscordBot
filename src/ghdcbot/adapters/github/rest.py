@@ -1479,6 +1479,66 @@ class GitHubRestAdapter:
         )
         return False
 
+    def linked_open_prs(
+        self, owner: str, repo: str, node_ids: list[str]
+    ) -> dict[int, list[dict]]:
+        """Fetch closing PRs for one page of REST issues in a single optional request."""
+        if not node_ids:
+            return {}
+        query = """
+        query LinkedOpenPRs($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on Issue {
+              number
+              repository { nameWithOwner }
+              closedByPullRequestsReferences(first: 3, includeClosedPrs: false) {
+                nodes { number state url author { login } repository { nameWithOwner } }
+              }
+            }
+          }
+        }
+        """
+        base = self._api_base.rstrip("/")
+        if base.endswith("/api/v3"):
+            base = base.removesuffix("/v3")
+        try:
+            response = self._client.post(
+                f"{base}/graphql",
+                json={"query": query, "variables": {"ids": node_ids}},
+                timeout=5.0,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            self._logger.debug("Linked PR lookup unavailable", exc_info=True)
+            return {}
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return {}
+        data = payload.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
+            return {}
+
+        expected = f"{owner}/{repo}".casefold()
+
+        def in_repo(item: object) -> bool:
+            repository = item.get("repository") if isinstance(item, dict) else None
+            return (
+                isinstance(repository, dict)
+                and str(repository.get("nameWithOwner")).casefold() == expected
+            )
+
+        result = {}
+        for issue in data["nodes"]:
+            if not in_repo(issue) or not isinstance(issue.get("number"), int):
+                continue
+            connection = issue.get("closedByPullRequestsReferences")
+            prs = connection.get("nodes") if isinstance(connection, dict) else None
+            if isinstance(prs, list):
+                result[issue["number"]] = [
+                    pr for pr in prs[:3] if in_repo(pr) and pr.get("state") == "OPEN"
+                ]
+        return result
+
     def list_repo_open_issues(
         self,
         owner: str,
