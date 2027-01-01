@@ -3521,9 +3521,19 @@ class GitHubRestAdapter:
         truncated = has_next or len(data) > limit
         return [item for item in data[:limit] if isinstance(item, dict)], truncated
 
-    def get_pull_request_strict(self, owner: str, repo: str, pr_number: int) -> dict[str, Any]:
+    def get_pull_request_strict(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        *,
+        min_remaining_reserve: int | None = 200,
+    ) -> dict[str, Any]:
         """Fetch a single PR strictly (raises GitHubReadError on failure)."""
-        data, _ = self._request_strict_json(f"/repos/{owner}/{repo}/pulls/{pr_number}")
+        data, _ = self._request_strict_json(
+            f"/repos/{owner}/{repo}/pulls/{pr_number}",
+            min_remaining_reserve=min_remaining_reserve,
+        )
         if not isinstance(data, dict):
             raise GitHubReadError(f"Unexpected PR payload for {owner}/{repo}#{pr_number}")
         return data
@@ -3626,13 +3636,20 @@ class GitHubRestAdapter:
         return overall_state, total_count, incomplete
 
     def get_pull_request_files(
-        self, owner: str, repo: str, pr_number: int, *, limit: int = 100
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        *,
+        limit: int = 100,
+        min_remaining_reserve: int | None = 200,
     ) -> tuple[list[str], bool]:
         """Fetch up to ``limit`` changed filenames for a PR; return ``(filenames, truncated)``."""
         per_page = min(limit, 100)
         data, headers = self._request_strict_json(
             f"/repos/{owner}/{repo}/pulls/{pr_number}/files",
             params={"per_page": per_page, "page": 1},
+            min_remaining_reserve=min_remaining_reserve,
         )
         if not isinstance(data, list):
             raise GitHubReadError(f"Unexpected files payload for {owner}/{repo}#{pr_number}")
@@ -3644,12 +3661,21 @@ class GitHubRestAdapter:
         truncated = _has_next_page(headers.get("Link") or headers.get("link")) or len(data) > limit
         return filenames, truncated
 
-    def compare_commits(self, owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
+    def compare_commits(
+        self,
+        owner: str,
+        repo: str,
+        base: str,
+        head: str,
+        *,
+        min_remaining_reserve: int | None = 200,
+    ) -> dict[str, Any]:
         """Compare ``base...head`` via GitHub Compare API."""
         encoded_base = quote(base, safe="")
         encoded_head = quote(head, safe="")
         data, _ = self._request_strict_json(
-            f"/repos/{owner}/{repo}/compare/{encoded_base}...{encoded_head}"
+            f"/repos/{owner}/{repo}/compare/{encoded_base}...{encoded_head}",
+            min_remaining_reserve=min_remaining_reserve,
         )
         if not isinstance(data, dict):
             raise GitHubReadError(f"Unexpected compare payload for {owner}/{repo} {base}...{head}")

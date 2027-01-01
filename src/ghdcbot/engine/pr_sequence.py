@@ -500,17 +500,23 @@ def fetch_repo_pr_sequence_inputs(
     if not open_prs:
         return [], {}, prs_truncated, resolved_branch
 
+    def _reserve_kwargs(fn: Callable[..., Any]) -> dict[str, Any]:
+        return (
+            {"min_remaining_reserve": min_remaining_reserve}
+            if _supports_kwarg(fn, "min_remaining_reserve")
+            else {}
+        )
+
     def _fetch_one(summary: dict[str, Any]) -> PRSequenceInput:
         pr_number = int(summary["number"])
-        pr_detail = _bounded_call(github_adapter.get_pull_request_strict, owner, repo, pr_number)
+        pr_kwargs = _reserve_kwargs(github_adapter.get_pull_request_strict)
+        pr_detail = _bounded_call(
+            github_adapter.get_pull_request_strict, owner, repo, pr_number, **pr_kwargs
+        )
         head_sha = str(((pr_detail.get("head") or {}).get("sha")) or "")
         base_ref = str(((pr_detail.get("base") or {}).get("ref")) or "")
 
-        rev_kwargs = (
-            {"min_remaining_reserve": min_remaining_reserve}
-            if _supports_kwarg(github_adapter.get_pull_request_reviews_paginated, "min_remaining_reserve")
-            else {}
-        )
+        rev_kwargs = _reserve_kwargs(github_adapter.get_pull_request_reviews_paginated)
         reviews, reviews_incomplete = _bounded_call(
             github_adapter.get_pull_request_reviews_paginated,
             owner,
@@ -518,11 +524,7 @@ def fetch_repo_pr_sequence_inputs(
             pr_number,
             **rev_kwargs,
         )
-        cr_kwargs = (
-            {"min_remaining_reserve": min_remaining_reserve}
-            if _supports_kwarg(github_adapter.get_pull_request_check_runs_paginated, "min_remaining_reserve")
-            else {}
-        )
+        cr_kwargs = _reserve_kwargs(github_adapter.get_pull_request_check_runs_paginated)
         check_runs, cr_incomplete = (
             _bounded_call(
                 github_adapter.get_pull_request_check_runs_paginated,
@@ -534,11 +536,7 @@ def fetch_repo_pr_sequence_inputs(
             if head_sha
             else ([], True)
         )
-        st_kwargs = (
-            {"min_remaining_reserve": min_remaining_reserve}
-            if _supports_kwarg(github_adapter.get_commit_status_paginated, "min_remaining_reserve")
-            else {}
-        )
+        st_kwargs = _reserve_kwargs(github_adapter.get_commit_status_paginated)
         status_state, status_total, status_incomplete = (
             _bounded_call(
                 github_adapter.get_commit_status_paginated,
@@ -550,14 +548,26 @@ def fetch_repo_pr_sequence_inputs(
             if head_sha
             else (None, 0, True)
         )
+        files_kwargs = _reserve_kwargs(github_adapter.get_pull_request_files)
         files, files_truncated = _bounded_call(
-            github_adapter.get_pull_request_files, owner, repo, pr_number, limit=max_files
+            github_adapter.get_pull_request_files,
+            owner,
+            repo,
+            pr_number,
+            limit=max_files,
+            **files_kwargs,
         )
 
         behind_base = False
         if head_sha and base_ref == resolved_branch:
+            cmp_kwargs = _reserve_kwargs(github_adapter.compare_commits)
             cmp_data = _bounded_call(
-                github_adapter.compare_commits, owner, repo, resolved_branch, head_sha
+                github_adapter.compare_commits,
+                owner,
+                repo,
+                resolved_branch,
+                head_sha,
+                **cmp_kwargs,
             )
             behind_by = cmp_data.get("behind_by")
             behind_base = isinstance(behind_by, int) and behind_by > 0
@@ -565,7 +575,9 @@ def fetch_repo_pr_sequence_inputs(
         # Re-read PR head SHA after review & CI reads so a concurrent push doesn't mix heads.
         head_changed = False
         if head_sha:
-            pr_after = _bounded_call(github_adapter.get_pull_request_strict, owner, repo, pr_number)
+            pr_after = _bounded_call(
+                github_adapter.get_pull_request_strict, owner, repo, pr_number, **pr_kwargs
+            )
             head_sha_after = str(((pr_after.get("head") or {}).get("sha")) or "")
             if head_sha_after and head_sha_after != head_sha:
                 head_changed = True
@@ -618,10 +630,12 @@ def fetch_repo_pr_sequence_inputs(
         dependency_states[dep] = "unknown"
 
     if deps_to_fetch:
+        dep_kwargs = _reserve_kwargs(github_adapter.get_pull_request_strict)
+
         def _fetch_dep(dep_num: int) -> tuple[int, str]:
             try:
                 dep_pr = _bounded_call(
-                    github_adapter.get_pull_request_strict, owner, repo, dep_num
+                    github_adapter.get_pull_request_strict, owner, repo, dep_num, **dep_kwargs
                 )
             except GitHubReadError as exc:
                 if exc.status_code == 404:
@@ -679,6 +693,7 @@ class PRSequenceCache:
         repo: str,
         *,
         default_branch_sha: str,
+        default_branch: str | None = None,
     ) -> PRSequenceResult | None:
         key = (org.lower(), repo.lower())
         now = self._clock()
@@ -687,6 +702,8 @@ class PRSequenceCache:
             if entry is None:
                 return None
             if entry.default_branch_sha != default_branch_sha:
+                return None
+            if default_branch is not None and entry.result.default_branch != default_branch:
                 return None
             if (now - entry.stored_monotonic) >= self._ttl_seconds:
                 return None
@@ -699,11 +716,14 @@ class PRSequenceCache:
         repo: str,
         *,
         default_branch_sha: str,
+        default_branch: str | None = None,
     ) -> PRSequenceResult | None:
         key = (org.lower(), repo.lower())
         with self._lock:
             entry = self._entries.get(key)
             if entry is None or entry.default_branch_sha != default_branch_sha:
+                return None
+            if default_branch is not None and entry.result.default_branch != default_branch:
                 return None
             self._entries.move_to_end(key)
             return replace(entry.result, cached=True, stale=True)
@@ -827,7 +847,9 @@ class PRSequenceService:
                 self._semaphore, github_adapter.get_branch_head_sha, owner, repo, default_branch
             )
 
-            fresh = self._cache.get_fresh(owner, repo, default_branch_sha=head_sha)
+            fresh = self._cache.get_fresh(
+                owner, repo, default_branch_sha=head_sha, default_branch=default_branch
+            )
             if fresh is not None:
                 return fresh
 
@@ -861,7 +883,9 @@ class PRSequenceService:
             rate_info = _call_with_semaphore(self._semaphore, github_adapter.get_rate_limit_info)
             remaining = rate_info.get("remaining")
             if remaining is not None and remaining < (estimated_run_cost + self._rate_limit_reserve):
-                stale = self._cache.get_matching_sha(owner, repo, default_branch_sha=head_sha)
+                stale = self._cache.get_matching_sha(
+                    owner, repo, default_branch_sha=head_sha, default_branch=default_branch
+                )
                 if stale is not None:
                     return stale
                 raise PRSequenceQuotaError(
@@ -889,7 +913,9 @@ class PRSequenceService:
                 )
             except GitHubReadError as exc:
                 if exc.rate_limited:
-                    stale = self._cache.get_matching_sha(owner, repo, default_branch_sha=head_sha)
+                    stale = self._cache.get_matching_sha(
+                        owner, repo, default_branch_sha=head_sha, default_branch=default_branch
+                    )
                     if stale is not None:
                         return stale
                     raise PRSequenceQuotaError(

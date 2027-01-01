@@ -373,7 +373,7 @@ def test_fetch_repo_inputs_only_check_runs_vs_only_commit_statuses_and_dep_cap()
         def get_pull_request_strict(self, owner, repo, pr_number):
             if pr_number >= 100:
                 self.fetched_ext_deps.append(pr_number)
-                return {"number": pr_number, "state": "closed", "merged_at": "2026-12-01T00:00:00Z", "base": {"ref": "main"}}
+                return {"number": pr_number, "state": "closed", "merged_at": "2026-12-01T00:00:00Z", "base": {"ref": "develop"}}
             body = " ".join(f"Depends on #{100 + i}" for i in range(1, 23)) if self.mode == "dep_cap" else None
             return {
                 "number": pr_number,
@@ -430,6 +430,9 @@ def test_fetch_repo_inputs_only_check_runs_vs_only_commit_statuses_and_dep_cap()
     cap_adapter = FakeAdapter(mode="dep_cap")
     inputs4, deps4, _, _ = fetch_repo_pr_sequence_inputs(cap_adapter, "org", "repo")
     assert len(cap_adapter.fetched_ext_deps) == 20
+    assert all(deps4[d] == "merged" for d in range(101, 121))
+    assert deps4[121] == "unknown"
+    assert deps4[122] == "unknown"
     res4 = plan_pr_sequence(inputs4, dependency_states=deps4)
     assert res4.ready == ()
     assert "status unknown" in res4.not_ready[0].reason
@@ -1563,5 +1566,65 @@ def test_merged_dependency_must_target_default_branch(dep_base: str, expected_re
     else:
         assert res.ready == ()
         assert [p.pr.number for p in res.not_ready] == [1]
+
+
+def test_cache_invalidates_on_same_sha_default_branch_switch() -> None:
+    """Switching default branch with the same head SHA must miss both fresh and stale cache."""
+    from ghdcbot.engine.pr_sequence import PRSequenceCache, PRSequenceQuotaError, PRSequenceService
+
+    class _BranchSwitchAdapter(_FakePhase3Adapter):
+        def __init__(self) -> None:
+            super().__init__(head_sha="same_sha", remaining_quota=1000, open_pr_count=1)
+            self.branch = "main"
+
+        def get_repository_info(self, owner, repo):
+            return {"default_branch": self.branch}
+
+    now_mono = [100.0]
+    cache = PRSequenceCache(ttl_seconds=60.0, monotonic_clock=lambda: now_mono[0])
+    service = PRSequenceService(cache=cache)
+    adapter = _BranchSwitchAdapter()
+
+    r1 = service.get_sequence(adapter, "org", "repo")
+    assert r1.default_branch == "main"
+    assert r1.cached is False
+
+    # Same SHA, switched default_branch -> fresh lookup must miss and re-fetch for develop
+    adapter.branch = "develop"
+    r2 = service.get_sequence(adapter, "org", "repo")
+    assert r2.default_branch == "develop"
+    assert r2.cached is False
+
+    # Expire TTL, drop quota, switch back to main with same SHA -> stale lookup must miss
+    now_mono[0] = 200.0
+    adapter.remaining_quota = 205
+    adapter.branch = "main"
+    with pytest.raises(PRSequenceQuotaError, match="try again later"):
+        service.get_sequence(adapter, "org", "repo")
+
+
+def test_non_paginated_strict_reads_honor_reserve() -> None:
+    """get_pull_request_strict, get_pull_request_files, and compare_commits enforce reserve."""
+    import httpx
+    from unittest.mock import MagicMock
+    from ghdcbot.adapters.github.rest import GitHubReadError, GitHubRestAdapter
+
+    adapter = GitHubRestAdapter.__new__(GitHubRestAdapter)
+    adapter._logger = MagicMock()
+    adapter._deadline_local = MagicMock(deadline=None)
+    adapter._sync_request_count = 0
+    adapter._strict_last_rate_limit_remaining = 200
+    adapter._client = MagicMock(
+        request=MagicMock(
+            side_effect=AssertionError("HTTP request should not be sent when reserve reached")
+        )
+    )
+
+    with pytest.raises(GitHubReadError, match="reserve"):
+        adapter.get_pull_request_strict("org", "repo", 1, min_remaining_reserve=200)
+    with pytest.raises(GitHubReadError, match="reserve"):
+        adapter.get_pull_request_files("org", "repo", 1, min_remaining_reserve=200)
+    with pytest.raises(GitHubReadError, match="reserve"):
+        adapter.compare_commits("org", "repo", "main", "sha1", min_remaining_reserve=200)
 
 
