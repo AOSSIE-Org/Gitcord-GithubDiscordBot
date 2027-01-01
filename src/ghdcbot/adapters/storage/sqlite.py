@@ -804,14 +804,16 @@ class SqliteStorage:
         """Unlink the verified identity for this Discord user (set verified=0, unlinked_at=now).
         Rows are never deleted. Returns unlink info for audit, or None if no verified link.
         Raises ValueError if inside cooldown window.
-        Read-check-write is done in a single connection to avoid TOCTOU races.
+        Read-check-write is done under one write lock, so a /link or a refresh can't change the
+        row in between.
         """
         from datetime import timedelta
 
         self.init_schema()
-        now = datetime.now(timezone.utc)
-        now_iso = now.isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = datetime.now(timezone.utc)
+            now_iso = now.isoformat()
             row = conn.execute(
                 """
                 SELECT discord_user_id, github_user, verified_at

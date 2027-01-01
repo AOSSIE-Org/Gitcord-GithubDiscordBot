@@ -779,6 +779,50 @@ def test_unlink_discards_a_pending_refresh_code(tmp_path: Path) -> None:
     assert storage.list_verified_identity_mappings() == []
 
 
+def test_link_cannot_change_the_row_while_unlink_is_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from contextlib import contextmanager
+
+    storage, _ = _stale_link_with_refresh_claim(tmp_path)
+    original_connect = storage._connect
+    attempts: list[str] = []
+
+    class _LinkAfterLookup:
+        """Act like a /link with other username casing, right after /unlink reads the row."""
+
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+
+        def execute(self, sql: str, *args):
+            result = self._conn.execute(sql, *args)
+            if "SELECT discord_user_id, github_user, verified_at" in sql:
+                other = sqlite3.connect(storage._db_path, timeout=0)
+                try:
+                    with other:
+                        other.execute("UPDATE identity_links SET github_user = 'Alice'")
+                    attempts.append("changed")
+                except sqlite3.OperationalError:
+                    attempts.append("blocked")
+                finally:
+                    other.close()
+            return result
+
+    @contextmanager
+    def _connect():
+        with original_connect() as conn:
+            yield _LinkAfterLookup(conn)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(storage, "_connect", _connect)
+        patched.setattr(storage, "init_schema", lambda: None)
+        assert storage.unlink_identity("d1", cooldown_hours=0) is not None
+
+    assert attempts == ["blocked"]
+    assert storage.list_verified_identity_mappings() == []
+
+
 @pytest.mark.parametrize("command", ["unlink", "link"])
 def test_refresh_does_not_override_a_command_run_during_the_lookup(tmp_path: Path, command: str) -> None:
     storage, old_time = _stale_link_with_refresh_claim(tmp_path)
