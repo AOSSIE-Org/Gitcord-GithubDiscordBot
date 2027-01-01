@@ -181,6 +181,11 @@ docker compose -f docker-compose.yml -f docker-compose.github-app.yml --profile 
 
 The override mounts `GITCORD_PEM_HOST` read-only at `/secrets/gitcordapp.pem:ro` in both `bot` and `sync-scheduler`. If `GITHUB_APP_ID` and `GITHUB_APP_INSTALLATION_ID` are set without a valid key file, Gitcord fails loudly instead of silently falling back to `GITHUB_TOKEN`.
 
+### AOSSIE handover vs general Compose deployments
+
+- **General Docker Compose** supports both PAT-only (`docker compose up -d`, no `GITCORD_PEM_HOST`) and GitHub App (`-f docker-compose.yml -f docker-compose.github-app.yml`).
+- **`scripts/gitcord-handover`** (`pack` / `restore`) is intentionally **GitHub App-only** for the dual-stack AOSSIE + Stability Nexus deployment. It requires `gitcordapp.pem` in the handover bundle, `GITCORD_PEM_HOST`, and `docker-compose.github-app.yml`. For PAT-only single-stack deployments, run `docker compose` directly instead of `scripts/gitcord-handover`. See [HANDOVER.md](HANDOVER.md).
+
 ### Validating your Compose configuration
 
 ```bash

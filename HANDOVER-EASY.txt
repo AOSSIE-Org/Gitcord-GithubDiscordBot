@@ -4,6 +4,11 @@ GITCORD HANDOVER — SUPER EASY (local PC only)
 You are moving the running bots from one computer to another.
 No cloud. One USB file. Two commands.
 
+Note: This handover tool is GitHub App-only for the AOSSIE + Stability Nexus
+stacks (it requires gitcordapp.pem, GITCORD_PEM_HOST, and
+docker-compose.github-app.yml). For PAT-only Docker Compose deployments, see
+docs/DOCKER.md and run `docker compose up -d` directly.
+
 
 ON THE OLD COMPUTER
 -------------------

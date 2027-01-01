@@ -374,3 +374,104 @@ def test_cmd_restore_missing_github_app_compose_fails_without_writing_env(tmp_pa
     assert not pem_dest.exists()
     events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
     assert "volume-restore" not in events
+
+
+@pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
+@pytest.mark.parametrize("pem_value", ["", "   "])
+def test_start_stacks_rejects_empty_or_whitespace_pem_host(
+    tmp_path: Path, pem_value: str
+) -> None:
+    repo = _setup_clean_clone_repo(tmp_path)
+    event_log = tmp_path / "events.log"
+    bin_dir = tmp_path / "bin"
+    _write_handover_docker_stub(bin_dir, event_log)
+
+    cmd = (
+        f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
+        f'source "{(repo / "scripts" / "gitcord-handover").as_posix()}" && '
+        f'start_stacks "{pem_value}"'
+    )
+    res = subprocess.run(
+        [BASH_BIN, "-c", cmd],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "AOSSIE handover requires GitHub App auth" in res.stderr
+    events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
+    assert "compose-up" not in events
+
+
+@pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
+def test_cmd_restore_rejects_pat_only_bundle_missing_pem(tmp_path: Path) -> None:
+    repo = _setup_clean_clone_repo(tmp_path)
+    inner_aossie = tmp_path / "aossie-data.tgz"
+    with tarfile.open(inner_aossie, "w:gz") as tf:
+        _add_file(tf, "state.db", b"aossie-db\n")
+    inner_sn = tmp_path / "stability-data.tgz"
+    with tarfile.open(inner_sn, "w:gz") as tf:
+        _add_file(tf, "state.db", b"sn-db\n")
+
+    archive = tmp_path / "pat-only-handover.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        _add_file(tf, "aossie.env", b"GITHUB_TOKEN=ghp_dummy\nDISCORD_TOKEN=discord_dummy\n")
+        _add_file(tf, "stability-nexus.env", b"GITHUB_TOKEN=ghp_sn\n")
+        _add_file(tf, "config.yaml", b"org: AOSSIE-Org\n")
+        _add_file(tf, "stability-nexus.yaml", b"org: StabilityNexus\n")
+        _add_file(tf, "docker-compose.stability-nexus.yml", b"services: {}\n")
+        tf.add(inner_aossie, arcname="volumes/aossie-data.tgz")
+        tf.add(inner_sn, arcname="volumes/stability-data.tgz")
+
+    event_log = tmp_path / "events.log"
+    bin_dir = tmp_path / "bin"
+    _write_handover_docker_stub(bin_dir, event_log)
+
+    cmd = (
+        f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
+        f'archive="$(cygpath -u "{archive.as_posix()}" 2>/dev/null || printf "%s" "{archive.as_posix()}")" && '
+        f'bash "{(repo / "scripts" / "gitcord-handover").as_posix()}" restore --force "$archive"'
+    )
+    res = subprocess.run(
+        [BASH_BIN, "-c", cmd],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "missing gitcordapp.pem" in res.stderr
+    assert not (repo / ".env").exists()
+    events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
+    assert "volume-restore" not in events
+    assert "compose-up" not in events
+
+
+@pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
+def test_cmd_restore_rejects_whitespace_pem_host(tmp_path: Path) -> None:
+    repo = _setup_clean_clone_repo(tmp_path)
+    archive = _build_valid_handover_archive(tmp_path)
+    event_log = tmp_path / "events.log"
+    bin_dir = tmp_path / "bin"
+    _write_handover_docker_stub(bin_dir, event_log)
+
+    cmd = (
+        f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
+        f'export GITCORD_PEM_HOST="   " && '
+        f'archive="$(cygpath -u "{archive.as_posix()}" 2>/dev/null || printf "%s" "{archive.as_posix()}")" && '
+        f'bash "{(repo / "scripts" / "gitcord-handover").as_posix()}" restore --force "$archive"'
+    )
+    res = subprocess.run(
+        [BASH_BIN, "-c", cmd],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "AOSSIE handover requires GitHub App auth" in res.stderr
+    assert not (repo / ".env").exists()
+    events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
+    assert "volume-restore" not in events
+    assert "compose-up" not in events
