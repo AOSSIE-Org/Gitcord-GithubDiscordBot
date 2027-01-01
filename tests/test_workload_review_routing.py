@@ -300,6 +300,7 @@ class TestWorkloadAwareReviewRouting:
         storage.list_active_ooo_contributors = MagicMock(side_effect=RuntimeError("db locked"))  # type: ignore[method-assign]
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = [{"repo": "r", "number": 10, "assignees": []}]
         github_reader.list_open_pull_requests.return_value = [{"repo": "r", "number": 20, "author": "dave"}]
@@ -376,6 +377,7 @@ class TestWorkloadAwareReviewRouting:
         )
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = []
         github_reader.list_open_pull_requests.return_value = [
@@ -456,6 +458,7 @@ class TestWorkloadAwareReviewRouting:
         )
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = []
         github_reader.list_open_pull_requests.return_value = [
@@ -551,6 +554,7 @@ class TestWorkloadAwareReviewRouting:
             return []
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.side_effect = _mutate_identity_during_ingestion
         github_reader.list_open_issues.return_value = []
         github_reader.list_open_pull_requests.return_value = [
@@ -674,6 +678,7 @@ class TestWorkloadAwareReviewRouting:
         storage.init_schema()
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = [{"repo": "r", "number": 10, "assignees": []}]
         github_reader.list_open_pull_requests.return_value = [
@@ -756,6 +761,7 @@ class TestWorkloadAwareReviewRouting:
         )
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = [{"repo": "r", "number": 10, "assignees": []}]
         github_reader.list_open_pull_requests.return_value = [
@@ -846,6 +852,7 @@ class TestWorkloadAwareReviewRouting:
         )
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = [{"repo": "r", "number": 10, "assignees": []}]
         github_reader.list_open_pull_requests.return_value = [
@@ -928,6 +935,7 @@ class TestWorkloadAwareReviewRouting:
         )
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = []
         github_reader.list_open_pull_requests.return_value = [
@@ -1034,6 +1042,7 @@ class TestWorkloadAwareReviewRouting:
         storage.append_audit_event = MagicMock(side_effect=OSError("audit_events.jsonl read-only"))
 
         github_reader = MagicMock()
+        github_reader.get_pull_request_reviews.return_value = []
         github_reader.list_contributions.return_value = []
         github_reader.list_open_issues.return_value = [{"repo": "r", "number": 10}]
         github_reader.list_open_pull_requests.return_value = [{"repo": "r", "number": 20, "author": "dave"}]

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Iterable, Sequence
+from typing import Callable, Any, Iterable, Sequence
 
 from ghdcbot.config.models import IdentityMapping, MergeRoleRuleConfig, MergeRoleRulesConfig, RoleMappingConfig
 from ghdcbot.core.interfaces import Storage
@@ -423,6 +423,7 @@ def _select_workload_review_assignments(
     *,
     ooo_github_users: Iterable[str] | None = None,
     existing_review_loads: dict[str, int] | None = None,
+    still_needed: Callable[[dict], bool] | None = None,
 ) -> tuple[list[tuple[dict, str, int]], int]:
     """Run one workload-aware review selection pass, returning (selections, excluded_ooo_count)."""
     if not candidates:
@@ -456,7 +457,7 @@ def _select_workload_review_assignments(
         if pr.get("draft") or _has_existing_review_requests(pr):
             continue
         reviewer = _select_reviewer_by_load(available_candidates, loads, pr.get("author"))
-        if reviewer is None:
+        if reviewer is None or (still_needed is not None and not still_needed(pr)):
             continue
         rev_key = reviewer.strip().lower()
         prior_load = loads.get(rev_key, 0)

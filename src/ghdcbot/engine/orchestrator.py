@@ -19,7 +19,7 @@ from ghdcbot.core.interfaces import (
 )
 from ghdcbot.core.modes import MutationPolicy, RunMode
 from ghdcbot.core.models import ContributionEvent, GitHubAssignmentPlan
-from ghdcbot.engine.assignment import RoleBasedAssignmentStrategy
+from ghdcbot.engine.assignment import RoleBasedAssignmentStrategy, needs_reviewer
 from ghdcbot.engine.inactivity import run_issue_inactivity_lifecycle
 from ghdcbot.engine.channel_routes import apply_stored_channel_routes
 from ghdcbot.engine.notifications import (
@@ -405,7 +405,15 @@ class Orchestrator:
         review_plans = (
             []
             if suppression_reasons
-            else assignment.plan_review_requests(prs, [])
+            else assignment.plan_review_requests(
+                prs,
+                [],
+                still_needed=lambda pr: needs_reviewer(
+                    pr,
+                    getattr(self.github_reader, "get_pull_request_reviews", None),
+                    self.config.github.org,
+                ),
+            )
         )
 
         policy = MutationPolicy(
