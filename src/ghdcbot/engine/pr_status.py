@@ -412,13 +412,16 @@ def fetch_pr_health(
     else:
         review_state = "awaiting_review"
 
-    # Check if latest CodeRabbit review is APPROVED
-    coderabbit_approved = False
-    if coderabbit_reviews:
-        # Latest review from CodeRabbit
-        latest_cr_review = coderabbit_reviews[-1]
-        if (latest_cr_review.get("state") or "").upper() == "APPROVED":
-            coderabbit_approved = True
+    # Check if latest qualifying CodeRabbit review is APPROVED (ignoring COMMENTED).
+    qualifying_states = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+    qualifying_cr_reviews = [
+        r for r in coderabbit_reviews
+        if (r.get("state") or "").upper() in qualifying_states
+    ]
+    coderabbit_approved = bool(
+        qualifying_cr_reviews
+        and (qualifying_cr_reviews[-1].get("state") or "").upper() == "APPROVED"
+    )
 
     # CodeRabbit inline review comments & unresolved review threads
     coderabbit_count = 0

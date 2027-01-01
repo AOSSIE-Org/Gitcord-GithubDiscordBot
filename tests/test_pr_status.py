@@ -583,6 +583,88 @@ class TestFetchPRHealth:
         adapter.get_pull_request_review_threads.assert_called_once_with("org", "my-repo", 7)
         adapter.get_pull_request_review_comments.assert_not_called()
 
+    def test_coderabbit_approved_preserved_after_commented_review(self) -> None:
+        """A follow-up COMMENTED review from CodeRabbit must not drop its APPROVED verdict."""
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [
+            {"user": {"login": "reviewer"}, "state": "APPROVED"},
+            {"user": {"login": "coderabbitai[bot]"}, "state": "APPROVED"},
+            {"user": {"login": "coderabbitai[bot]"}, "state": "COMMENTED"},
+        ]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_threads.return_value = [
+            {
+                "is_resolved": False,
+                "is_outdated": False,
+                "authors": ["coderabbitai[bot]"],
+            }
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.has_coderabbit_comments is False
+        assert health.coderabbit_comment_count == 0
+        assert health.health_indicator == "safe_to_merge"
+        adapter.get_pull_request_review_threads.assert_not_called()
+
+    @pytest.mark.parametrize("later_state", ["CHANGES_REQUESTED", "DISMISSED"])
+    def test_coderabbit_approval_cleared_by_later_qualifying_review(
+        self, later_state: str
+    ) -> None:
+        """CHANGES_REQUESTED or DISMISSED after APPROVED must clear CodeRabbit approval."""
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [
+            {"user": {"login": "reviewer"}, "state": "APPROVED"},
+            {"user": {"login": "coderabbitai[bot]"}, "state": "APPROVED"},
+            {"user": {"login": "coderabbitai[bot]"}, "state": later_state},
+            {"user": {"login": "coderabbitai[bot]"}, "state": "COMMENTED"},
+        ]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_threads.return_value = [
+            {
+                "is_resolved": False,
+                "is_outdated": False,
+                "authors": ["coderabbitai[bot]"],
+            }
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.has_coderabbit_comments is True
+        assert health.coderabbit_comment_count == 1
+        assert health.health_indicator == "needs_attention"
+
+    def test_coderabbit_commented_only_does_not_approve(self) -> None:
+        """COMMENTED-only CodeRabbit reviews must not be treated as approval."""
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [
+            {"user": {"login": "reviewer"}, "state": "APPROVED"},
+            {"user": {"login": "coderabbitai[bot]"}, "state": "COMMENTED"},
+        ]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_threads.return_value = [
+            {
+                "is_resolved": False,
+                "is_outdated": False,
+                "authors": ["coderabbitai[bot]"],
+            }
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.has_coderabbit_comments is True
+        assert health.coderabbit_comment_count == 1
+        assert health.health_indicator == "needs_attention"
+
     def test_review_threads_graphql_empty_list_no_fallback_to_rest(self) -> None:
         """When get_pull_request_review_threads returns an empty list, GraphQL succeeded with 0 threads and does NOT call REST fallback."""
         adapter = MagicMock()
