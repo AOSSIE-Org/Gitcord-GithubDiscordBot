@@ -8,6 +8,7 @@ normally upon successful sync completion.
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -236,6 +237,35 @@ def _issue_assigned(repo: str, created_at: datetime, number: int = 1) -> Contrib
         created_at=created_at,
         payload={"issue_number": number, "title": f"Task {number}"},
     )
+
+
+def test_cursor_not_advanced_when_claim_raises(tmp_path) -> None:
+    """A storage error during the atomic dedupe claim must escape notification
+    dispatch so the sync aborts before committing the cursor, keeping the
+    unsent assignment retryable on the next sync cycle."""
+    now = datetime.now(UTC)
+    prior = now - timedelta(days=2)
+    event_time = now - timedelta(hours=1)
+    event = _issue_assigned("repo-a", event_time)
+    writer = MagicMock()
+    writer.send_dm.return_value = True
+
+    orch, storage = _make_orchestrator(tmp_path, [event], discord_writer=writer)
+    _verify_alice(storage)
+    storage.set_cursor("github", prior)
+
+    with (
+        patch.object(
+            storage,
+            "claim_notification_sent",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ),
+        pytest.raises(sqlite3.OperationalError, match="database is locked"),
+    ):
+        orch.run_once()
+
+    # The cursor must NOT have advanced, so the assignment is retried next sync.
+    assert storage.get_cursor("github") == prior
 
 
 @pytest.mark.parametrize("mode", ["dry-run", "observer"])

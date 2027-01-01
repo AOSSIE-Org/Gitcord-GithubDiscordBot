@@ -153,11 +153,67 @@ def send_notification_for_event(
         )
         return False
     
-    # Deduplication: check if we already sent this notification
+    # Deduplication: atomically claim the key so a concurrent /sync and scheduler
+    # run_once cannot both send the same DM. Mirrors the pattern already used by
+    # send_pr_opened_channel_notification / send_issue_opened_channel_notification.
     dedupe_key = _build_dedupe_key(event, target_github_user)
-    if _was_notification_sent(storage, dedupe_key) or _was_sent_with_old_key(
-        storage, event, target_github_user
-    ):
+    # Backward compatibility: an assignment already sent under the old key scheme
+    # counts as sent, so do not DM again.
+    if _was_sent_with_old_key(storage, event, target_github_user):
+        logger.info(
+            "Skipping duplicate notification (already sent with old key)",
+            extra={
+                "event_type": event.event_type,
+                "target_github_user": target_github_user,
+                "pr_number": event.payload.get("pr_number"),
+            },
+        )
+        return False
+
+    # Build notification message
+    message = _build_notification_message(event, event_type_key, github_org, target_github_user)
+    if not message:
+        return False
+
+    # Dry-run/observer mode must not touch the dedupe table: return before
+    # claiming, mirroring the PR-opened/issue-opened channel paths.
+    if not policy.allow_discord_mutations:
+        return False
+
+    # Storages without reversible claim/release support keep the legacy
+    # was -> send -> mark flow so a failed send stays retryable.
+    atomic_claim = _supports_atomic_claim(storage)
+    if atomic_claim:
+        try:
+            claimed = _claim_notification_sent(
+                storage, dedupe_key, event, discord_user_id, config.channel_id, target_github_user
+            )
+        except Exception as exc:
+            # A storage error before the claim must escape so the sync aborts
+            # before committing its cursor. Returning False here would let
+            # later events advance the cursor past this unsent notification,
+            # and it would never be retried.
+            logger.warning(
+                "Failed to claim notification dedupe key",
+                exc_info=True,
+                extra={"error": str(exc), "dedupe_key": dedupe_key},
+            )
+            raise
+        if not claimed:
+
+            logger.info(
+                "Skipping duplicate notification (already claimed)",
+                extra={
+                    "dedupe_key": dedupe_key,
+                    "event_type": event.event_type,
+                    "target_github_user": target_github_user,
+                    "pr_number": event.payload.get("pr_number"),
+                    "review_id": event.payload.get("review_id"),
+                    "review_state": event.payload.get("state"),
+                },
+            )
+            return False
+    elif _was_notification_sent(storage, dedupe_key):
         logger.info(
             "Skipping duplicate notification",
             extra={
@@ -170,12 +226,7 @@ def send_notification_for_event(
             },
         )
         return False
-    
-    # Build notification message
-    message = _build_notification_message(event, event_type_key, github_org, target_github_user)
-    if not message:
-        return False
-    
+
     # Send notification (DM or channel)
     sent = _send_discord_notification(
         discord_writer,
@@ -184,14 +235,21 @@ def send_notification_for_event(
         config.channel_id,
         policy,
     )
-    
+
     if sent:
-        # Mark as sent (dedupe)
-        _mark_notification_sent(storage, dedupe_key, event, discord_user_id, config.channel_id, target_github_user)
+        if not atomic_claim:
+            _mark_notification_sent(
+                storage, dedupe_key, event, discord_user_id, config.channel_id, target_github_user
+            )
         # Audit
         _audit_notification(storage, event, discord_user_id, config.channel_id, target_github_user)
-    
-    return sent
+        return True
+
+    # Release the claim so a later sync can retry. Legacy storages never
+    # marked the key, so there is nothing to release.
+    if atomic_claim:
+        _release_claim_guarded(storage, dedupe_key)
+    return False
 
 
 def _channel_for_repo(pr_open_channels: dict[str, str], repo: str) -> str | None:
@@ -1872,6 +1930,18 @@ def _was_sent_with_old_key(
     return old_sent_at is not None and old_sent_at >= event.created_at
 
 
+def _supports_atomic_claim(storage: Storage) -> bool:
+    """Return True when storage exposes both atomic claim and release methods.
+
+    Only then is a claim reversible, so callers may record the key before
+    sending. Storages lacking either method must keep the legacy
+    was -> send -> mark flow, where a failed send leaves no key behind.
+    """
+    return callable(getattr(storage, "claim_notification_sent", None)) and callable(
+        getattr(storage, "release_notification_claim", None)
+    )
+
+
 def _claim_notification_sent(
     storage: Storage,
     dedupe_key: str,
@@ -1900,6 +1970,37 @@ def _release_notification_claim(storage: Storage, dedupe_key: str) -> None:
     sent = getattr(storage, "notifications_sent", None)
     if isinstance(sent, set):
         sent.discard(dedupe_key)
+
+
+# Bounded attempts to release a claim after a failed send; a stranded row
+# would suppress the unsent notification on every later sync.
+_RELEASE_CLAIM_MAX_ATTEMPTS = 3
+
+
+def _release_claim_guarded(storage: Storage, dedupe_key: str) -> None:
+    """Release a failed claim without letting release errors abort the batch.
+
+    Retries transient storage errors (e.g. a SQLite lock timeout) a bounded
+    number of times. If the claim stays stranded, the dedupe key is logged at
+    error level so it can be removed manually instead of permanently
+    suppressing the unsent notification.
+    """
+    for attempt in range(1, _RELEASE_CLAIM_MAX_ATTEMPTS + 1):
+        try:
+            _release_notification_claim(storage, dedupe_key)
+            return
+        except Exception as exc:  # noqa: BLE001
+            if attempt < _RELEASE_CLAIM_MAX_ATTEMPTS:
+                logger.warning(
+                    "Failed to release notification claim; retrying",
+                    extra={"dedupe_key": dedupe_key, "error": str(exc), "attempt": attempt},
+                )
+                continue
+            logger.error(
+                "Failed to release notification claim; dedupe key left stranded",
+                exc_info=True,
+                extra={"dedupe_key": dedupe_key, "error": str(exc), "attempts": attempt},
+            )
 
 
 def _mark_notification_sent(
@@ -2131,6 +2232,10 @@ def run_coderabbit_reminders(
     """
     if not getattr(config, "coderabbit_reminders", False):
         return
+    # Dry-run/observer mode must not touch the dedupe table: return before
+    # claiming, mirroring the PR-opened/issue-opened channel paths.
+    if not policy.allow_discord_mutations:
+        return
     after_hours = getattr(config, "coderabbit_reminder_after_hours", 48) or 48
     bot_logins: list[str] = getattr(config, "coderabbit_bot_logins", None) or [
         "coderabbitai",
@@ -2279,26 +2384,49 @@ def run_coderabbit_reminders(
         ]
         if not old_bot_comments:
             continue
+        dedupe_key = f"coderabbit_reminder:{repo}:{pr_number}:{discord_user_id}"
+        event = ContributionEvent(
+            github_user=author,
+            event_type="coderabbit_reminder",
+            repo=repo,
+            created_at=datetime.now(timezone.utc),
+            payload={"pr_number": pr_number},
+        )
+        # Storages without reversible claim/release support keep the legacy
+        # was -> send -> mark flow so a failed send stays retryable.
+        atomic_claim = _supports_atomic_claim(storage)
+        if atomic_claim:
+            try:
+                claimed = _claim_notification_sent(
+                    storage, dedupe_key, event, discord_user_id, config.channel_id, author
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to claim CodeRabbit reminder dedupe key",
+                    exc_info=True,
+                    extra={"error": str(exc), "repo": repo, "pr_number": pr_number},
+                )
+                continue
+            if not claimed:
+                continue
+        elif _was_notification_sent(storage, dedupe_key):
+            continue
         message = _build_coderabbit_reminder_message(github_org, repo, pr_number, after_hours)
         sent = _send_discord_notification(
             discord_writer, discord_user_id, message, config.channel_id, policy
         )
         if sent:
-            event = ContributionEvent(
-                github_user=author,
-                event_type="coderabbit_reminder",
-                repo=repo,
-                created_at=datetime.now(timezone.utc),
-                payload={"pr_number": pr_number},
-            )
-            _mark_notification_sent(
-                storage, dedupe_key, event, discord_user_id, config.channel_id, author
-            )
+            if not atomic_claim:
+                _mark_notification_sent(
+                    storage, dedupe_key, event, discord_user_id, config.channel_id, author
+                )
             sent_count += 1
             logger.info(
                 "Sent CodeRabbit reminder",
                 extra={"repo": repo, "pr_number": pr_number, "github_user": author},
             )
+        elif atomic_claim:
+            _release_claim_guarded(storage, dedupe_key)
     if sent_count > 0:
         logger.info("CodeRabbit reminders sent", extra={"count": sent_count})
 

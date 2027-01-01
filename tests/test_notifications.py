@@ -1,5 +1,7 @@
 """Tests for verified-only GitHub → Discord notifications."""
 
+import logging
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, Thread
@@ -700,6 +702,86 @@ def test_send_notification_dry_run() -> None:
     
     assert result is False
     assert len(discord_writer.dms_sent) == 0
+
+
+def test_send_notification_dry_run_does_not_claim_dedupe_key() -> None:
+    """Dry-run returns before claiming, so the dedupe key stays absent from notifications_sent."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.DRY_RUN, github_write_allowed=True, discord_write_allowed=False)
+
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123, "title": "Test"},
+    )
+
+    claim_calls: list[str] = []
+    original_claim = storage.claim_notification_sent
+
+    def spy_claim(*args: object, **kwargs: object) -> bool:
+        claim_calls.append(str(args[0] if args else kwargs.get("dedupe_key", "")))
+        return original_claim(*args, **kwargs)
+
+    storage.claim_notification_sent = spy_claim
+
+    result = send_notification_for_event(
+        event, storage, discord_writer, policy, config, "test-org"
+    )
+
+    assert result is False
+    assert len(discord_writer.dms_sent) == 0
+    assert claim_calls == []
+    assert _build_dedupe_key(event, "alice") not in storage.notifications_sent
+    assert storage.notifications_sent == set()
+
+
+def test_send_notification_release_failure_does_not_escape_and_logs_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing claim release must not escape (it would abort the remaining
+    event batch); the stranded dedupe key is logged at error level instead."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    discord_writer.send_dm = lambda *args: False  # type: ignore[assignment]
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123, "title": "Test"},
+    )
+    dedupe_key = _build_dedupe_key(event, "alice")
+
+    def failing_release(key: str) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    storage.release_notification_claim = failing_release
+
+    with caplog.at_level(logging.ERROR, logger="ghdcbot.engine.notifications"):
+        result = send_notification_for_event(
+            event, storage, discord_writer, policy, config, "test-org"
+        )
+
+    assert result is False
+    # The claim stayed stranded because every release attempt failed.
+    assert dedupe_key in storage.notifications_sent
+    assert any(
+        record.levelno == logging.ERROR and getattr(record, "dedupe_key", None) == dedupe_key
+        for record in caplog.records
+    )
 
 
 def test_send_notification_pr_reviewed_approved() -> None:
@@ -3922,3 +4004,95 @@ def test_sync_skips_pr_review_requested_for_unlinked_reviewer() -> None:
     )
 
     assert discord_writer.dms_sent == []
+
+
+def test_send_notification_for_event_atomic_claim_prevents_duplicate_dm(tmp_path) -> None:
+    """Concurrent /sync + scheduler runs must not double-DM the same event.
+
+    The scheduler (``scripts/sync-loop.sh`` → ``scheduler run-once``) and a
+    mentor-triggered ``/sync`` (``bot.sync_cmd`` → ``asyncio.to_thread(orchestrator.run_once)``)
+    run in separate processes against the same SQLite state.db. The scheduler's
+    flock only covers scheduler-vs-scheduler, so the two paths can race on the same
+    dedupe key. ``send_notification_for_event`` must therefore use the atomic
+    ``claim_notification_sent`` pattern (same as ``send_pr_opened_channel_notification``):
+    exactly one caller should win the claim and send the DM, the other should see
+    the claim and return False without sending.
+    """
+    storage = SqliteStorage(str(tmp_path / "state.db"))
+    storage.init_schema()
+    storage.create_identity_claim(
+        "discord123", "alice", "tok", datetime.now(UTC) + timedelta(hours=1)
+    )
+    storage.mark_identity_verified("discord123", "alice")
+
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, issue_assignment=True)  # DM mode
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True
+    )
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123, "title": "Fix bug"},
+    )
+    # Interlock both threads on the dedupe operations themselves: each read of
+    # the dedupe state returns only after both threads have read it, and both
+    # threads reach the atomic claim together. Against the old
+    # was -> send -> mark implementation both reads observe the unsent key and
+    # both threads send, so this test deterministically fails there; an entry
+    # barrier alone would let one thread finish check-send-mark before the
+    # other checks.
+    barrier = Barrier(2)
+    real_notification_sent_at = storage.notification_sent_at
+    real_was_notification_sent = storage.was_notification_sent
+    real_claim_notification_sent = storage.claim_notification_sent
+
+    def _synced_notification_sent_at(dedupe_key: str):
+        result = real_notification_sent_at(dedupe_key)
+        barrier.wait(timeout=10)
+        return result
+
+    def _synced_was_notification_sent(dedupe_key: str) -> bool:
+        result = real_was_notification_sent(dedupe_key)
+        barrier.wait(timeout=10)
+        return result
+
+    def _synced_claim_notification_sent(*args, **kwargs) -> bool:
+        barrier.wait(timeout=10)
+        return real_claim_notification_sent(*args, **kwargs)
+
+    storage.notification_sent_at = _synced_notification_sent_at
+    storage.was_notification_sent = _synced_was_notification_sent
+    storage.claim_notification_sent = _synced_claim_notification_sent
+    results: list[bool] = []
+
+    def _run() -> None:
+        results.append(
+            send_notification_for_event(
+                event, storage, discord_writer, policy, config, "test-org"
+            )
+        )
+
+    threads = [Thread(target=_run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    # Restore the unwrapped storage methods for the assertions below.
+    storage.notification_sent_at = real_notification_sent_at
+    storage.was_notification_sent = real_was_notification_sent
+    storage.claim_notification_sent = real_claim_notification_sent
+
+    # Exactly one claimant wins, exactly one DM leaves the bot.
+    assert sorted(results) == [False, True]
+    assert len(discord_writer.dms_sent) == 1
+    assert discord_writer.dms_sent[0][0] == "discord123"
+    # The dedupe row persists so a later sync on the same event is skipped.
+    # _build_dedupe_key appends created_at for issue_assigned events, so the
+    # stored key is the event's, not a static literal.
+    assert storage.was_notification_sent(
+        "issue_assigned:test-repo:123:alice:" + event.created_at.isoformat()
+    )
+
