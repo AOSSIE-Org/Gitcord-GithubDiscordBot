@@ -1105,19 +1105,19 @@ def test_creating_or_verifying_claim_preserves_other_users_unlinked_history(
     assert original_row["unlinked_at"] is not None
     original_unlinked_at = original_row["unlinked_at"]
 
-    def _assert_unlinked_row_preserved() -> None:
-        row = storage.get_identity_link("111", "octocat")
-        assert row is not None
-        assert row["verified"] == 0
-        assert row["unlinked_at"] == original_unlinked_at
-
     # 2. Discord user 222 creates a new claim for octocat; user 111's row must remain.
     storage.create_identity_claim("222", "octocat", "CODE222222", expires)
-    _assert_unlinked_row_preserved()
+    after_create = storage.get_identity_link("111", "octocat")
+    assert after_create is not None
+    assert after_create["verified"] == 0
+    assert after_create["unlinked_at"] == original_unlinked_at
 
     # 3. Discord user 222 verifies their claim; user 111's unlinked row must still remain.
     storage.mark_identity_verified("222", "octocat")
-    _assert_unlinked_row_preserved()
+    after_verify = storage.get_identity_link("111", "octocat")
+    assert after_verify is not None
+    assert after_verify["verified"] == 0
+    assert after_verify["unlinked_at"] == original_unlinked_at
 
 
 def test_unlinked_row_with_past_expires_at_survives_cleanup(tmp_path: Path) -> None:
