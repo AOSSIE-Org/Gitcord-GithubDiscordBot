@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timezone
 
 import httpx
+import pytest
 
 from ghdcbot.adapters.github.rest import (
     GitHubRestAdapter,
@@ -18,6 +19,9 @@ from ghdcbot.adapters.github.rest import (
 class _MockClient:
     def __init__(self, routes: dict[str, object]) -> None:
         self._routes = routes
+
+    def get(self, path: str, **kwargs: object) -> httpx.Response:
+        return self.request("GET", path, **kwargs)
 
     def request(
         self, method: str, path: str, params: dict | None = None, **kwargs: object
@@ -598,6 +602,41 @@ def test_issue_unassigned_emitted_from_timeline(monkeypatch) -> None:
     assert unassigned[0].payload["issue_number"] == 40
     assert unassigned[0].payload.get("unassigned_by") == "mentor"
     assert unassigned[0].payload.get("unassigned_at") == "2024-01-11T12:00:00Z"
+
+
+@pytest.mark.parametrize(
+    ("conclusions", "ci_failed"),
+    [
+        (["timed_out"], True),
+        (["success", "timed_out"], True),
+        (["success"], False),
+    ],
+)
+def test_merged_pr_ci_with_successful_legacy_status(monkeypatch, conclusions, ci_failed) -> None:
+    pr = {
+        "number": 10,
+        "state": "closed",
+        "created_at": "2024-01-02T00:00:00Z",
+        "updated_at": "2024-01-10T00:00:00Z",
+        "closed_at": "2024-01-10T00:00:00Z",
+        "merged_at": "2024-01-10T00:00:00Z",
+        "merge_commit_sha": "abc123",
+        "user": {"login": "alice"},
+    }
+    adapter = _adapter_with_repo(monkeypatch, [pr])
+    routes = adapter._client._routes
+    routes["/repos/owner/repo/commits/abc123/check-runs"] = {
+        "check_runs": [{"status": "completed", "conclusion": c} for c in conclusions]
+    }
+    routes["/repos/owner/repo/commits/abc123/status"] = {"state": "success"}
+
+    events = list(adapter.list_contributions(datetime.fromisoformat("2024-01-01T00:00:00Z")))
+    merged = [event for event in events if event.event_type == "pr_merged"]
+    failed = [event for event in events if event.event_type == "pr_merged_with_failed_ci"]
+
+    assert len(merged) == 1
+    assert merged[0].payload.get("ci_failed", False) is ci_failed
+    assert [event.payload["pr_number"] for event in failed] == ([10] if ci_failed else [])
 
 
 def test_pr_merged_with_failed_ci_ignores_null_check_run_conclusion():

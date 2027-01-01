@@ -771,7 +771,7 @@ class MutationPolicy:
 - `pr_reviewed` - PR review submitted (approved/changes_requested/comment)
 - `comment` - Comment on issue/PR (ingested for reports, not scored)
 - `pr_reverted` - Reverted PR (quality penalty if configured)
-- `pr_merged_with_failed_ci` - PR merged with failing CI (quality penalty if configured)
+- `pr_merged_with_failed_ci` - PR merged with failing CI (quality penalty if configured). A merge commit check with a `failure` or `timed_out` conclusion triggers this event even when the legacy commit status is `success`.
 - `helpful_comment` - Comment marked as helpful (quality bonus if configured)
 
 **Note on Scoring:** Gitcord uses merge-only scoring. Only `pr_merged` events contribute to contributor scores. Other events (issue_opened, pr_opened, comment) are ingested for audit trails and activity reports but do not affect scoring. This prevents spam and gaming while keeping the system simple and mentor-approved.
