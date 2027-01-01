@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -2437,7 +2437,7 @@ class SqliteStorage:
     ) -> bool:
         """Return True if an active OOO record was cleared."""
         self.init_schema()
-        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        ref = _ensure_utc(now or datetime.now(UTC)).isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
