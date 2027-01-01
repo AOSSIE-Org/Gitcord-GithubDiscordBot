@@ -310,3 +310,133 @@ async def test_sync_cmd_handles_http_error_on_concurrent_refusal(
 
         release.set()
         await task1
+
+
+@pytest.mark.asyncio
+async def test_sync_cmd_holds_lock_and_orchestrator_on_cancellation_until_worker_exits(
+    tmp_path: Path,
+) -> None:
+    sync_cmd = _capture_sync_cmd(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    run_calls = 0
+    close_calls = 0
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def run_once(self) -> None:
+            nonlocal run_calls
+            run_calls += 1
+            if run_calls == 1:
+                started.set()
+                assert release.wait(timeout=5)
+
+        def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            if close_calls == 1:
+                finished.set()
+
+    inter1, _status1 = _make_sync_interaction()
+    inter2, _status2 = _make_sync_interaction()
+    inter3, status3 = _make_sync_interaction()
+
+    with (
+        patch.object(bot_mod, "build_adapter", return_value=MagicMock()),
+        patch("ghdcbot.engine.orchestrator.Orchestrator", FakeOrchestrator),
+    ):
+        task1 = asyncio.create_task(sync_cmd(inter1))
+        await asyncio.to_thread(started.wait, 5)
+
+        task1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task1
+
+        # The worker thread is still running, so it must not be closed early
+        # and a second /sync must still be refused.
+        assert close_calls == 0
+        await sync_cmd(inter2)
+        assert run_calls == 1
+        inter2.followup.send.assert_awaited_once()
+        assert "already in progress" in inter2.followup.send.call_args.args[0].lower()
+
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            await sync_cmd(inter3)
+            if run_calls == 2:
+                break
+        assert run_calls == 2
+        assert close_calls == 2
+        status3.edit.assert_awaited_once()
+        assert "Sync complete" in status3.edit.call_args.kwargs["content"]
+
+
+@pytest.mark.asyncio
+async def test_sync_cmd_logs_and_releases_lock_when_cancelled_worker_raises(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sync_cmd = _capture_sync_cmd(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    run_calls = 0
+    close_calls = 0
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def run_once(self) -> None:
+            nonlocal run_calls
+            run_calls += 1
+            if run_calls == 1:
+                started.set()
+                assert release.wait(timeout=5)
+                raise RuntimeError("boom after cancel")
+
+        def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            if close_calls == 1:
+                finished.set()
+
+    inter1, _status1 = _make_sync_interaction()
+    inter2, status2 = _make_sync_interaction()
+
+    with (
+        patch.object(bot_mod, "build_adapter", return_value=MagicMock()),
+        patch("ghdcbot.engine.orchestrator.Orchestrator", FakeOrchestrator),
+    ):
+        task1 = asyncio.create_task(sync_cmd(inter1))
+        await asyncio.to_thread(started.wait, 5)
+
+        task1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task1
+
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 5)
+        captured_err = ""
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            captured_err += capsys.readouterr().err
+            if "Background sync failed after command cancellation" in captured_err:
+                break
+        assert close_calls == 1
+        assert "Background sync failed after command cancellation" in captured_err
+
+        for _ in range(100):
+            await sync_cmd(inter2)
+            if run_calls == 2:
+                break
+            await asyncio.sleep(0.01)
+        assert run_calls == 2
+        assert close_calls == 2
+        status2.edit.assert_awaited_once()
+        assert "Sync complete" in status2.edit.call_args.kwargs["content"]

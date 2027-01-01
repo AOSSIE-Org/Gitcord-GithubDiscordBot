@@ -923,6 +923,7 @@ def run_bot(config_path: str) -> None:
     tree = app_commands.CommandTree(client)
     guild_id = int(config.discord.guild_id)
     sync_lock = asyncio.Lock()
+    active_sync_tasks: set[asyncio.Task[None]] = set()
 
     @tree.command(
         name="link",
@@ -2192,91 +2193,127 @@ def run_bot(config_path: str) -> None:
             )
             return
 
-        async with sync_lock:
-            status_msg = None
+        await sync_lock.acquire()
+        lock_handed_off = False
+        worker_waiter_cancelled = False
+        status_msg = None
+        orchestrator = None
+        try:
+            # Build orchestrator and run once
+            from ghdcbot.engine.orchestrator import Orchestrator
+
+            github_adapter_for_sync = build_adapter(
+                config.runtime.github_adapter,
+                token=github_token,
+                org=config.github.org,
+                api_base=str(config.github.api_base),
+            )
+            discord_reader_for_sync = build_adapter(
+                config.runtime.discord_adapter,
+                token=config.discord.token,
+                guild_id=config.discord.guild_id,
+            )
+            github_writer_for_sync = build_adapter(
+                config.runtime.github_adapter,
+                token=github_token,
+                org=config.github.org,
+                api_base=str(config.github.api_base),
+            )
+            discord_writer_for_sync = build_adapter(
+                config.runtime.discord_adapter,
+                token=config.discord.token,
+                guild_id=config.discord.guild_id,
+            )
+
+            orchestrator = Orchestrator(
+                github_reader=github_adapter_for_sync,
+                github_writer=github_writer_for_sync,
+                discord_reader=discord_reader_for_sync,
+                discord_writer=discord_writer_for_sync,
+                storage=storage,
+                config=config,
+            )
+
+            status_msg = await interaction.followup.send(
+                "🔄 Syncing GitHub events and sending notifications...",
+                ephemeral=True,
+                wait=True,
+            )
+
+            # run_once() is synchronous and can take many minutes for large orgs; running it on
+            # the event loop blocks Discord heartbeats and delays other slash commands (they
+            # then hit "application did not respond"). Run it in a worker thread instead and
+            # keep sync_lock held until that thread actually finishes and closes adapters,
+            # even if this command coroutine is cancelled.
+            active_orchestrator = orchestrator
             orchestrator = None
-            try:
-                # Build orchestrator and run once
-                from ghdcbot.engine.orchestrator import Orchestrator
+            loop = asyncio.get_running_loop()
 
-                github_adapter_for_sync = build_adapter(
-                    config.runtime.github_adapter,
-                    token=github_token,
-                    org=config.github.org,
-                    api_base=str(config.github.api_base),
-                )
-                discord_reader_for_sync = build_adapter(
-                    config.runtime.discord_adapter,
-                    token=config.discord.token,
-                    guild_id=config.discord.guild_id,
-                )
-                github_writer_for_sync = build_adapter(
-                    config.runtime.github_adapter,
-                    token=github_token,
-                    org=config.github.org,
-                    api_base=str(config.github.api_base),
-                )
-                discord_writer_for_sync = build_adapter(
-                    config.runtime.discord_adapter,
-                    token=config.discord.token,
-                    guild_id=config.discord.guild_id,
-                )
+            def _release_sync_lock() -> None:
+                if sync_lock.locked():
+                    sync_lock.release()
 
-                orchestrator = Orchestrator(
-                    github_reader=github_adapter_for_sync,
-                    github_writer=github_writer_for_sync,
-                    discord_reader=discord_reader_for_sync,
-                    discord_writer=discord_writer_for_sync,
-                    storage=storage,
-                    config=config,
-                )
-
-                status_msg = await interaction.followup.send(
-                    "🔄 Syncing GitHub events and sending notifications...",
-                    ephemeral=True,
-                    wait=True,
-                )
-
-                # run_once() is synchronous and can take many minutes for large orgs; running it on
-                # the event loop blocks Discord heartbeats and delays other slash commands (they
-                # then hit "application did not respond"). Run it in a worker thread instead.
-                active_orchestrator = orchestrator
-                orchestrator = None
-
-                def _run_sync_and_close() -> None:
+            def _run_sync_and_close() -> None:
+                try:
+                    active_orchestrator.run_once()
+                finally:
                     try:
-                        active_orchestrator.run_once()
-                    finally:
                         active_orchestrator.close()
+                    finally:
+                        try:
+                            loop.call_soon_threadsafe(_release_sync_lock)
+                        except RuntimeError:
+                            pass
 
-                await asyncio.to_thread(_run_sync_and_close)
+            worker_task = asyncio.create_task(asyncio.to_thread(_run_sync_and_close))
+            active_sync_tasks.add(worker_task)
 
-                await _deliver_sync_status(
-                    interaction,
-                    status_msg,
-                    "✅ Sync complete! Notifications sent for new GitHub events.",
-                    log=logger,
-                )
-            except Exception as exc:
-                logger.exception("Sync failed")
-                if orchestrator is not None:
-                    try:
-                        await asyncio.to_thread(orchestrator.close)
-                    except Exception:
-                        logger.debug(
-                            "Failed to close orchestrator after sync setup error",
-                            exc_info=True,
+            def _on_worker_done(task: asyncio.Task[None]) -> None:
+                active_sync_tasks.discard(task)
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None and worker_waiter_cancelled:
+                        logger.error(
+                            "Background sync failed after command cancellation",
+                            exc_info=(type(exc), exc, exc.__traceback__),
                         )
-                await _deliver_sync_status(
-                    interaction,
-                    status_msg,
-                    f"❌ Sync failed: {exc}",
-                    log=logger,
-                )
-            except asyncio.CancelledError:
-                if orchestrator is not None:
-                    orchestrator.close()
-                raise
+
+            worker_task.add_done_callback(_on_worker_done)
+            lock_handed_off = True
+
+            await asyncio.shield(worker_task)
+
+            await _deliver_sync_status(
+                interaction,
+                status_msg,
+                "✅ Sync complete! Notifications sent for new GitHub events.",
+                log=logger,
+            )
+        except Exception as exc:
+            logger.exception("Sync failed")
+            if orchestrator is not None:
+                try:
+                    await asyncio.to_thread(orchestrator.close)
+                except Exception:
+                    logger.debug(
+                        "Failed to close orchestrator after sync setup error",
+                        exc_info=True,
+                    )
+            await _deliver_sync_status(
+                interaction,
+                status_msg,
+                f"❌ Sync failed: {exc}",
+                log=logger,
+            )
+        except asyncio.CancelledError:
+            if lock_handed_off:
+                worker_waiter_cancelled = True
+            elif orchestrator is not None:
+                orchestrator.close()
+            raise
+        finally:
+            if not lock_handed_off and sync_lock.locked():
+                sync_lock.release()
 
     pr_channel_group = app_commands.Group(
         name=PR_CHANNEL_COMMAND,
