@@ -321,6 +321,22 @@ class TestFetchPRHealth:
         assert health.has_coderabbit_comments is False
         assert health.health_indicator == "safe_to_merge"
 
+    @pytest.mark.parametrize("conclusions", [("timed_out",), ("success", "timed_out")])
+    def test_timed_out_check_blocks_approved_pr(self, conclusions: tuple[str, ...]) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_review_threads.return_value = []
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": result} for result in conclusions
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+
+        assert health is not None
+        assert health.ci_status == "failing"
+        assert health.health_indicator == "blocked"
+
     def test_not_found(self) -> None:
         """PR not found returns None."""
         adapter = MagicMock()

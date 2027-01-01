@@ -456,7 +456,7 @@ def fetch_pr_context(
                 (cr.get("conclusion") or "").lower() for cr in check_runs
             ]
             
-            if any(c == "failure" for c in conclusions):
+            if any(c in ("failure", "timed_out") for c in conclusions):
                 ci_status = "failing"
             elif is_incomplete:
                 ci_status = "incomplete"

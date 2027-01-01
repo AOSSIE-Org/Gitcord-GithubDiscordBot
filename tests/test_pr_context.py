@@ -452,6 +452,21 @@ def test_fetch_pr_context_ci_status() -> None:
     assert ci_status == "pending"
 
 
+def test_timed_out_check_blocks_pr_preview_despite_success() -> None:
+    adapter = MagicMock()
+    adapter.get_pull_request.return_value = {"state": "open", "head": {"sha": "abc123"}}
+    adapter.get_pull_request_reviews.return_value = [_review("alice", "APPROVED")]
+    adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "completed", "conclusion": "timed_out"},
+    ]
+
+    pr, reviews, ci_status, _ = fetch_pr_context(adapter, "owner", "repo", 123)
+
+    assert ci_status == "failing"
+    assert determine_mentor_signal(pr, reviews, ci_status, True) == "Blocked by CI"
+
+
 def test_build_pr_embed_empty_assignees() -> None:
     """Test embed handles empty assignees/reviewers."""
     pr = {
