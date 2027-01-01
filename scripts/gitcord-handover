@@ -206,11 +206,80 @@ require_aossie_pem_mount() {
     || die "GITCORD_PEM_HOST is not set (AOSSIE handover requires GitHub App auth; see docs/HANDOVER.md). For PAT-only deployments, use docker compose directly."
   [[ -f docker-compose.github-app.yml ]] \
     || die "Missing docker-compose.github-app.yml (AOSSIE handover requires GitHub App auth; for PAT-only deployments, use docker compose directly)."
-  local rendered
-  rendered="$(GITCORD_PEM_HOST="$pem_host" docker compose -f docker-compose.yml -f docker-compose.github-app.yml config 2>/dev/null)" \
-    || die "Failed to render AOSSIE Compose config with docker-compose.github-app.yml."
-  grep -q '/secrets/gitcordapp\.pem' <<<"$rendered" \
-    || die "AOSSIE Compose config does not mount /secrets/gitcordapp.pem."
+  local rendered_json py_bin
+  rendered_json="$(GITCORD_PEM_HOST="$pem_host" docker compose -f docker-compose.yml -f docker-compose.github-app.yml config --format json 2>/dev/null)" \
+    || die "Failed to render AOSSIE Compose config JSON with docker-compose.github-app.yml."
+  if command -v python3 >/dev/null 2>&1; then
+    py_bin=python3
+  elif command -v python >/dev/null 2>&1; then
+    py_bin=python
+  else
+    die "python3 or python is required to validate AOSSIE Compose config JSON."
+  fi
+  local expected_pem="$pem_host"
+  if command -v cygpath >/dev/null 2>&1; then
+    expected_pem="$(cygpath -m "$pem_host" 2>/dev/null || printf '%s' "$pem_host")"
+  fi
+  GITCORD_EXPECTED_PEM_HOST="$expected_pem" "$py_bin" -c '
+import json, os, re, sys
+
+def norm_path(p: str) -> str:
+    p = os.path.expanduser(p.strip()).replace("\\", "/")
+    m = re.match(r"^/([a-zA-Z])/(.*)$", p)
+    if m:
+        p = f"{m.group(1).lower()}:/{m.group(2)}"
+    elif re.match(r"^[a-zA-Z]:/", p):
+        p = p[0].lower() + p[1:]
+    if not re.match(r"^[a-zA-Z]:/", p) and not p.startswith("/"):
+        p = os.path.abspath(p).replace("\\", "/")
+        if re.match(r"^[a-zA-Z]:/", p):
+            p = p[0].lower() + p[1:]
+    parts = []
+    for seg in p.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == ".." and parts and not re.match(r"^[a-zA-Z]:$", parts[-1]):
+            parts.pop()
+            continue
+        parts.append(seg)
+    prefix = "/" if p.startswith("/") else ""
+    return prefix + "/".join(parts)
+
+try:
+    data = json.load(sys.stdin)
+except Exception as exc:
+    print(f"invalid Compose config JSON: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+if not isinstance(data, dict):
+    print("unexpected Compose config JSON structure", file=sys.stderr)
+    sys.exit(2)
+
+services = data.get("services")
+bot = services.get("bot") if isinstance(services, dict) else None
+volumes = bot.get("volumes") if isinstance(bot, dict) else None
+if not isinstance(volumes, list):
+    sys.exit(1)
+
+expected = norm_path(os.environ.get("GITCORD_EXPECTED_PEM_HOST", ""))
+if not expected:
+    sys.exit(1)
+
+for vol in volumes:
+    if not isinstance(vol, dict):
+        continue
+    if vol.get("type") != "bind":
+        continue
+    if vol.get("target") != "/secrets/gitcordapp.pem":
+        continue
+    if vol.get("read_only") is not True:
+        continue
+    source = vol.get("source")
+    if isinstance(source, str) and norm_path(source) == expected:
+        sys.exit(0)
+sys.exit(1)
+' <<<"$rendered_json" \
+    || die "AOSSIE Compose config does not mount ${pem_host} read-only (bind) at /secrets/gitcordapp.pem on service 'bot'."
 }
 
 start_stacks() {

@@ -185,6 +185,12 @@ The override mounts `GITCORD_PEM_HOST` read-only at `/secrets/gitcordapp.pem:ro`
 
 - **General Docker Compose** supports both PAT-only (`docker compose up -d`, no `GITCORD_PEM_HOST`) and GitHub App (`-f docker-compose.yml -f docker-compose.github-app.yml`).
 - **`scripts/gitcord-handover`** (`pack` / `restore`) is intentionally **GitHub App-only** for the dual-stack AOSSIE + Stability Nexus deployment. It requires `gitcordapp.pem` in the handover bundle, `GITCORD_PEM_HOST`, and `docker-compose.github-app.yml`. For PAT-only single-stack deployments, run `docker compose` directly instead of `scripts/gitcord-handover`. See [HANDOVER.md](HANDOVER.md).
+- Docker Compose reads `GITCORD_PEM_HOST` from `.env`, but `scripts/gitcord-handover pack` reads it from the **shell environment** (not `.env`). If your key is outside the default search paths (`~/privateKeys/gitcordapp.pem`, `~/privateKeys/gitcordapp*.pem`, or `~/privateKeys/*.private-key.pem`), export it before packing:
+
+  ```bash
+  export GITCORD_PEM_HOST="/absolute/path/to/gitcordapp.pem"
+  ./scripts/gitcord-handover pack
+  ```
 
 ### Validating your Compose configuration
 

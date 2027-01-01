@@ -80,6 +80,10 @@ export GITCORD_SYNC_LOCK_FILE="$LOCK_FILE"
 # shell doesn't make the production script bail on "Config not found" before
 # it ever reaches docker.
 export GITCORD_CONFIG="config/config.yaml"
+# Clear inherited PEM settings so compose-args.sh does not select GitHub App
+# mode inside the sandbox (which omits docker-compose.github-app.yml).
+unset GITCORD_PEM_HOST
+unset GITHUB_APP_PRIVATE_KEY_PATH
 : >"$STUB_LOG"
 : >"$DOCKER_LOG"
 

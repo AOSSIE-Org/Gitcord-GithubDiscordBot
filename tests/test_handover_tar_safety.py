@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -224,14 +225,44 @@ def _write_handover_docker_stub(
     event_log: Path,
     *,
     omit_pem_mount: bool = False,
+    compose_json: str | None = None,
+    compose_rc: int = 0,
 ) -> None:
     bin_dir.mkdir(exist_ok=True)
     docker_stub = bin_dir / "docker"
-    pem_output = (
-        "volumes: []\n"
-        if omit_pem_mount
-        else "volumes:\n  - /tmp/key.pem:/secrets/gitcordapp.pem:ro\n"
-    )
+    if compose_json is not None:
+        config_body = (
+            f"      cat <<'JSON'\n{compose_json}\nJSON\n"
+            f"      exit {compose_rc}\n"
+        )
+    elif omit_pem_mount:
+        env_only = json.dumps(
+            {
+                "services": {
+                    "bot": {
+                        "environment": {
+                            "GITHUB_APP_PRIVATE_KEY_PATH": "/secrets/gitcordapp.pem",
+                        },
+                        "volumes": [],
+                    }
+                }
+            }
+        )
+        config_body = (
+            f"      cat <<'JSON'\n{env_only}\nJSON\n"
+            f"      exit {compose_rc}\n"
+        )
+    else:
+        config_body = (
+            '      PEM_JSON="${GITCORD_PEM_HOST}"\n'
+            '      if command -v cygpath >/dev/null 2>&1; then\n'
+            '        PEM_JSON="$(cygpath -m "$PEM_JSON" 2>/dev/null || printf "%s" "$PEM_JSON")"\n'
+            '      fi\n'
+            '      cat <<JSON\n'
+            '{"services":{"bot":{"volumes":[{"type":"bind","source":"${PEM_JSON}","target":"/secrets/gitcordapp.pem","read_only":true}]}}}\n'
+            'JSON\n'
+            f"      exit {compose_rc}\n"
+        )
     docker_stub.write_text(
         "#!/usr/bin/env bash\n"
         f'LOG="{event_log.as_posix()}"\n'
@@ -258,8 +289,7 @@ def _write_handover_docker_stub(
         '        exit 1\n'
         '      fi\n'
         '      echo "compose-config:has-env" >>"$LOG"\n'
-        f'      cat <<\'YAML\'\n{pem_output}YAML\n'
-        '      exit 0\n'
+        f"{config_body}"
         '      ;;\n'
         '    *" down "*)\n'
         '      echo "compose-down" >>"$LOG"\n'
@@ -337,7 +367,8 @@ def test_cmd_restore_pem_validation_fails_before_db_replacement(tmp_path: Path) 
         check=False,
     )
     assert res.returncode != 0
-    assert "does not mount /secrets/gitcordapp.pem" in res.stderr
+    assert "does not mount" in res.stderr
+    assert "/secrets/gitcordapp.pem" in res.stderr
 
     events = event_log.read_text(encoding="utf-8").splitlines()
     assert "compose-config:has-env" in events
@@ -382,14 +413,242 @@ def test_start_stacks_rejects_empty_or_whitespace_pem_host(
     tmp_path: Path, pem_value: str
 ) -> None:
     repo = _setup_clean_clone_repo(tmp_path)
+    assert (repo / "docker-compose.github-app.yml").is_file()
     event_log = tmp_path / "events.log"
     bin_dir = tmp_path / "bin"
     _write_handover_docker_stub(bin_dir, event_log)
 
+    proc_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GITCORD_PEM_HOST", "GITHUB_APP_PRIVATE_KEY_PATH"}
+    }
     cmd = (
         f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
         f'source "{(repo / "scripts" / "gitcord-handover").as_posix()}" && '
+        f'cd "{repo.as_posix()}" && '
         f'start_stacks "{pem_value}"'
+    )
+    res = subprocess.run(
+        [BASH_BIN, "-c", cmd],
+        env=proc_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "GITCORD_PEM_HOST is not set" in res.stderr
+    events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
+    assert "compose-up" not in events
+
+
+@pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
+@pytest.mark.parametrize(
+    ("case_name", "payload", "compose_rc", "expect_ok"),
+    [
+        (
+            "valid_ro_bind_mount",
+            json.dumps(
+                {
+                    "services": {
+                        "bot": {
+                            "volumes": [
+                                {
+                                    "type": "bind",
+                                    "source": "/tmp/expected.pem",
+                                    "target": "/secrets/gitcordapp.pem",
+                                    "read_only": True,
+                                }
+                            ]
+                        }
+                    }
+                }
+            ),
+            0,
+            True,
+        ),
+        (
+            "env_only_empty_volumes",
+            json.dumps(
+                {
+                    "services": {
+                        "bot": {
+                            "environment": {
+                                "GITHUB_APP_PRIVATE_KEY_PATH": "/secrets/gitcordapp.pem"
+                            },
+                            "volumes": [],
+                        }
+                    }
+                }
+            ),
+            0,
+            False,
+        ),
+        (
+            "missing_bot_service",
+            json.dumps({"services": {}}),
+            0,
+            False,
+        ),
+        (
+            "missing_volumes",
+            json.dumps({"services": {"bot": {}}}),
+            0,
+            False,
+        ),
+        (
+            "wrong_target",
+            json.dumps(
+                {
+                    "services": {
+                        "bot": {
+                            "volumes": [
+                                {
+                                    "type": "bind",
+                                    "source": "/tmp/expected.pem",
+                                    "target": "/secrets/other.pem",
+                                    "read_only": True,
+                                }
+                            ]
+                        }
+                    }
+                }
+            ),
+            0,
+            False,
+        ),
+        (
+            "wrong_source",
+            json.dumps(
+                {
+                    "services": {
+                        "bot": {
+                            "volumes": [
+                                {
+                                    "type": "bind",
+                                    "source": "/tmp/other.pem",
+                                    "target": "/secrets/gitcordapp.pem",
+                                    "read_only": True,
+                                }
+                            ]
+                        }
+                    }
+                }
+            ),
+            0,
+            False,
+        ),
+        (
+            "writable_mount",
+            json.dumps(
+                {
+                    "services": {
+                        "bot": {
+                            "volumes": [
+                                {
+                                    "type": "bind",
+                                    "source": "/tmp/expected.pem",
+                                    "target": "/secrets/gitcordapp.pem",
+                                    "read_only": False,
+                                }
+                            ]
+                        }
+                    }
+                }
+            ),
+            0,
+            False,
+        ),
+        (
+            "non_bind_mount",
+            json.dumps(
+                {
+                    "services": {
+                        "bot": {
+                            "volumes": [
+                                {
+                                    "type": "volume",
+                                    "source": "/tmp/expected.pem",
+                                    "target": "/secrets/gitcordapp.pem",
+                                    "read_only": True,
+                                }
+                            ]
+                        }
+                    }
+                }
+            ),
+            0,
+            False,
+        ),
+        (
+            "mount_only_on_other_service",
+            json.dumps(
+                {
+                    "services": {
+                        "bot": {"volumes": []},
+                        "sync-scheduler": {
+                            "volumes": [
+                                {
+                                    "type": "bind",
+                                    "source": "/tmp/expected.pem",
+                                    "target": "/secrets/gitcordapp.pem",
+                                    "read_only": True,
+                                }
+                            ]
+                        },
+                    }
+                }
+            ),
+            0,
+            False,
+        ),
+        ("invalid_json", "{not-json", 0, False),
+        ("compose_failure", "{}", 1, False),
+    ],
+)
+def test_require_aossie_pem_mount_validates_structured_json(
+    tmp_path: Path,
+    case_name: str,
+    payload: str,
+    compose_rc: int,
+    expect_ok: bool,
+) -> None:
+    repo = _setup_clean_clone_repo(tmp_path)
+    (repo / ".env").write_text("GITHUB_TOKEN=ghp_dummy\n", encoding="utf-8")
+    event_log = tmp_path / "events.log"
+    bin_dir = tmp_path / "bin"
+    if case_name == "valid_ro_bind_mount":
+        expected_arg = (tmp_path / "expected.pem").as_posix()
+        payload = json.dumps(
+            {
+                "services": {
+                    "bot": {
+                        "volumes": [
+                            {
+                                "type": "bind",
+                                "source": expected_arg,
+                                "target": "/secrets/gitcordapp.pem",
+                                "read_only": True,
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+    else:
+        expected_arg = "/tmp/expected.pem"
+    _write_handover_docker_stub(
+        bin_dir,
+        event_log,
+        compose_json=payload,
+        compose_rc=compose_rc,
+    )
+    cmd = (
+        f'export PATH="$(cygpath -u "{bin_dir.as_posix()}" 2>/dev/null || printf "%s" "{bin_dir.as_posix()}"):$PATH" && '
+        f'source "{(repo / "scripts" / "gitcord-handover").as_posix()}" && '
+        f'cd "{repo.as_posix()}" && '
+        f'require_aossie_pem_mount "{expected_arg}"'
     )
     res = subprocess.run(
         [BASH_BIN, "-c", cmd],
@@ -398,10 +657,10 @@ def test_start_stacks_rejects_empty_or_whitespace_pem_host(
         timeout=20,
         check=False,
     )
-    assert res.returncode != 0
-    assert "AOSSIE handover requires GitHub App auth" in res.stderr
-    events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
-    assert "compose-up" not in events
+    if expect_ok:
+        assert res.returncode == 0, f"{case_name} failed: {res.stderr}"
+    else:
+        assert res.returncode != 0, f"{case_name} unexpectedly passed"
 
 
 @pytest.mark.skipif(BASH_BIN is None or shutil.which("tar") is None, reason="requires bash and tar")
