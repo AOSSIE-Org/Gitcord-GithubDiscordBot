@@ -838,9 +838,21 @@ class GitHubRestAdapter:
                             },
                         )
                     break
-                payload = response.json()
-                items = payload.get("items") if isinstance(payload, dict) else None
-                if not isinstance(items, list) or not items:
+                payload = self._parse_json_dict(
+                    response,
+                    context="GitHub search",
+                    extra={"github_user": author, "org": self._org, "log_label": log_label},
+                )
+                if payload is None:
+                    raise GitHubPaginationError(
+                        f"GitHub search returned unreadable JSON for {author}"
+                    )
+                items = payload.get("items")
+                if not isinstance(items, list):
+                    raise GitHubPaginationError(
+                        f"GitHub search returned non-list items for {author}"
+                    )
+                if not items:
                     break
                 for item in items:
                     if not isinstance(item, dict):
@@ -914,13 +926,23 @@ class GitHubRestAdapter:
                         },
                     )
                 return None
-            payload = response.json()
-            items = payload.get("items") if isinstance(payload, dict) else None
-            if not isinstance(items, list) or not items:
+            payload = self._parse_json_dict(
+                response,
+                context="GitHub search for author PRs in inactivity check",
+                extra={"github_user": author, "repo": repo_name, "org": self._org},
+            )
+            if payload is None:
+                return None
+            items = payload.get("items")
+            if not isinstance(items, list):
+                return None
+            if not items:
                 break
+            dict_items = 0
             for item in items:
                 if not isinstance(item, dict):
                     continue
+                dict_items += 1
                 pr_num = item.get("number")
                 if pr_num is None or pr_num in seen:
                     continue
@@ -936,6 +958,8 @@ class GitHubRestAdapter:
                     "created_at": item.get("created_at"),
                     "updated_at": item.get("updated_at"),
                 })
+            if dict_items == 0:
+                return None
             if len(items) < 100:
                 break
             page += 1
@@ -960,24 +984,54 @@ class GitHubRestAdapter:
         if response is None:
             return None
         if response.status_code == 200:
-            payload = response.json()
-            if isinstance(payload, dict):
+            payload = self._parse_json_dict(
+                response,
+                context="GitHub permission lookup",
+                extra={"org": org, "repo": repo_name, "github_user": user},
+            )
+            if payload is not None:
                 perm = payload.get("permission")
                 if isinstance(perm, str):
                     return perm.lower()
                 user_info = payload.get("user")
                 if isinstance(user_info, dict):
-                    perms = user_info.get("permissions") or {}
-                    for p in ("admin", "maintain", "push", "triage", "pull"):
-                        if perms.get(p):
-                            if p == "push":
-                                return "write"
-                            if p == "pull":
-                                return "read"
-                            return p
+                    perms = user_info.get("permissions")
+                    if isinstance(perms, dict):
+                        for p in ("admin", "maintain", "push", "triage", "pull"):
+                            if perms.get(p):
+                                if p == "push":
+                                    return "write"
+                                if p == "pull":
+                                    return "read"
+                                return p
         elif response.status_code == 404:
             return "none"
         return None
+
+    def _parse_json_dict(
+        self,
+        response: httpx.Response,
+        *,
+        context: str,
+        extra: dict | None = None,
+    ) -> dict | None:
+        """Decode response JSON and ensure it is a dict, logging a warning otherwise."""
+        log_extra = dict(extra or {})
+        try:
+            payload = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                f"{context} returned invalid JSON",
+                extra={**log_extra, "error": str(exc)},
+            )
+            return None
+        if not isinstance(payload, dict):
+            self._logger.warning(
+                f"{context} returned non-dict payload",
+                extra={**log_extra, "payload_type": type(payload).__name__},
+            )
+            return None
+        return payload
 
     def has_write_access(self, owner: str | None, repo: str, username: str) -> bool | None:
         """Check if user has write/maintainer access to repository.
