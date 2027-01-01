@@ -1313,3 +1313,106 @@ def test_list_review_requests_drops_affirmatively_removed_assignment(
     )
     rows = adapter.list_review_requests_for_user("alice")
     assert list(rows) == []
+
+
+@pytest.mark.parametrize(
+    "bad_repo",
+    ["AOSSIE-Org/Gitcord", "repo name", "repo$name", ".", "..", "*" * 2000],
+)
+def test_reviews_and_pr_commands_reject_invalid_repo_name_before_adapter_call(
+    monkeypatch, bad_repo: str
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import discord
+
+    from ghdcbot.bot import run_bot
+    from ghdcbot.config.models import IdentityMapping
+
+    mock_client = MagicMock()
+    mock_client.event = MagicMock(return_value=lambda f: f)
+    mock_client.run = MagicMock()
+    mock_tree = MagicMock()
+    commands_by_name = {}
+
+    def _fake_command(**kwargs):
+        def _decorator(fn):
+            cmd = MagicMock()
+            cmd.callback = fn
+            cmd.autocomplete = lambda param: (lambda afn: afn)
+            commands_by_name[kwargs.get("name")] = cmd
+            return cmd
+
+        return _decorator
+
+    mock_tree.command = _fake_command
+
+    mock_gh = MagicMock()
+    mock_storage = MagicMock()
+    mock_storage.list_verified_identity_mappings.return_value = [
+        IdentityMapping(discord_user_id="999", github_user="alice")
+    ]
+
+    bot_cfg = SimpleNamespace(
+        runtime=SimpleNamespace(
+            github_adapter="github_rest",
+            discord_adapter="discord_api",
+            storage_adapter="sqlite",
+            data_dir=".",
+            log_level="INFO",
+            mode="active",
+        ),
+        github=SimpleNamespace(
+            org="AOSSIE-Org",
+            token="tok",
+            api_base="https://api.github.com",
+            repos=None,
+        ),
+        discord=SimpleNamespace(token="dtok", guild_id="123456"),
+        identity=None,
+    )
+
+    monkeypatch.setattr("ghdcbot.bot.load_config", lambda _: bot_cfg)
+    monkeypatch.setattr("ghdcbot.bot.configure_logging", lambda _: None)
+    monkeypatch.setattr("ghdcbot.bot.resolve_github_token", lambda **_: "tok")
+    monkeypatch.setattr(
+        "ghdcbot.bot.build_adapter",
+        lambda name, **_: (
+            mock_gh
+            if name == "github_rest"
+            else (mock_storage if name == "sqlite" else MagicMock())
+        ),
+    )
+    monkeypatch.setattr("ghdcbot.bot.discord.Client", lambda **_: mock_client)
+    monkeypatch.setattr("ghdcbot.bot.app_commands.CommandTree", lambda _: mock_tree)
+
+    run_bot("dummy.yaml")
+
+    mock_interaction = MagicMock(spec=discord.Interaction)
+    mock_interaction.user = MagicMock(id=999, mention="<@999>")
+
+    sent_messages: list[str] = []
+
+    async def _defer(**kwargs):
+        return None
+
+    async def _send(msg="", **kwargs):
+        sent_messages.append(msg)
+
+    mock_interaction.response.defer = MagicMock(side_effect=_defer)
+    mock_interaction.followup.send = MagicMock(side_effect=_send)
+
+    asyncio.run(commands_by_name["reviews"].callback(mock_interaction, repo=bad_repo))
+    mock_gh.list_review_requests_for_user.assert_not_called()
+    assert len(sent_messages) == 1
+    assert len(sent_messages[0]) <= 2000
+    assert "without the owner prefix" in sent_messages[0]
+
+    sent_messages.clear()
+    asyncio.run(commands_by_name["pr"].callback(mock_interaction, repo=bad_repo))
+    mock_gh.list_pull_requests_for_author.assert_not_called()
+    assert len(sent_messages) == 1
+    assert len(sent_messages[0]) <= 2000
+    assert "without the owner prefix" in sent_messages[0]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -1402,6 +1403,10 @@ def run_bot(config_path: str) -> None:
             return
 
         if repo_name:
+            invalid_msg = _invalid_repo_name_error(repo_name)
+            if invalid_msg:
+                await interaction.followup.send(invalid_msg, ephemeral=True)
+                return
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
             if not is_repo_allowed(repo_filter, repo_name):
                 await interaction.followup.send(
@@ -1526,6 +1531,10 @@ def run_bot(config_path: str) -> None:
 
         repo_name = (repo or "").strip() or None
         if repo_name:
+            invalid_msg = _invalid_repo_name_error(repo_name)
+            if invalid_msg:
+                await interaction.followup.send(invalid_msg, ephemeral=True)
+                return
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
             if not is_repo_allowed(repo_filter, repo_name):
                 await interaction.followup.send(
@@ -3174,6 +3183,19 @@ def run_bot(config_path: str) -> None:
         logger.info("Bot ready; slash commands synced for guild %s: %s", guild_id, cmd_names)
 
     client.run(config.discord.token)
+
+
+def _invalid_repo_name_error(repo_name: str) -> str | None:
+    """Return an error message if repo_name is not a bare GitHub repository name."""
+    if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+        safe_repo = discord.utils.escape_markdown(repo_name)
+        if len(safe_repo) > 100:
+            safe_repo = safe_repo[:97].rstrip("\\") + "..."
+        return (
+            f"❌ Invalid repository name **{safe_repo}**. "
+            "Enter only the repository name without the owner prefix."
+        )
+    return None
 
 
 def main(config_path: str) -> None:
