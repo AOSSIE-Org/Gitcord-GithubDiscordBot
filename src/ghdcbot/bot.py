@@ -139,7 +139,7 @@ def _identity_status_lines(
     discord_user_id: str,
     viewing_self: bool,
     *,
-    stale_action: str = "Use `/verify-link` to refresh.",
+    stale_action: str = "Use `/link` to refresh.",
 ) -> list[str]:
     """Format GitHub verification status lines for /profile (and stale warnings)."""
     get_status = getattr(storage, "get_identity_status", None)
@@ -1110,7 +1110,7 @@ def run_bot(config_path: str) -> None:
         # Add warnings in the description if verification is stale
         if status.get("is_stale"):
             if viewing_self:
-                embed.description = "⚠️ **Warning:** Your identity verification is stale. Use `/verify-link` to refresh it."
+                embed.description = "⚠️ **Warning:** Your identity verification is stale. Use `/link` to refresh it."
             else:
                 embed.description = "⚠️ **Warning:** Their identity verification is stale."
 
@@ -1235,7 +1235,7 @@ def run_bot(config_path: str) -> None:
                     config,
                     discord_user_id,
                     viewing_self=True,
-                    stale_action="Use `/verify-link` to refresh it.",
+                    stale_action="Use `/link` to refresh it.",
                 ):
                     if line.startswith("⚠️"):
                         warning = f"\n\n{line}"

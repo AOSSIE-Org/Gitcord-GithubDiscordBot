@@ -494,7 +494,7 @@ def main() -> None:
                 print(f"Status: {status_label}")
                 print(f"Verified at: {verified_at}")
                 if status.get("is_stale"):
-                    print("Warning: Identity verification is stale. Use verify-link to refresh it.")
+                    print("Warning: Identity verification is stale. Use link to refresh it.")
             else:
                 logging.getLogger("CLI").error("Unknown identity command: %s", args.identity_command)
                 raise SystemExit(1)

@@ -575,6 +575,7 @@ class SqliteStorage:
 
         Stale refresh:
         - If already verified for same pair and stale (per max_age_days), allow creating new claim to refresh.
+          The link stays verified and keeps its verified_at until the new code is confirmed.
         """
         now = datetime.now(timezone.utc)
         expires_utc = _ensure_utc(expires_at)
@@ -647,11 +648,10 @@ class SqliteStorage:
                 ON CONFLICT(discord_user_id, github_user_normalized)
                 DO UPDATE SET
                     github_user = excluded.github_user,
-                    verified = 0,
                     verification_code = excluded.verification_code,
                     expires_at = excluded.expires_at,
                     created_at = excluded.created_at,
-                    verified_at = NULL,
+                    verified_at = CASE WHEN verified = 1 THEN verified_at ELSE NULL END,
                     unlinked_at = NULL
                 """,
                 (
@@ -686,7 +686,14 @@ class SqliteStorage:
         github_user: str,
         *,
         expected_verification_code: str | None = None,
+        refresh: bool = False,
     ) -> None:
+        """Mark a link verified.
+
+        With expected_verification_code, the row must still be waiting for that code, so an
+        /unlink or a newer /link during the GitHub lookup wins. The row must be pending, or
+        still verified when refresh is set (a stale link stays verified while it is refreshed).
+        """
         gh_norm = github_user.strip().lower()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -713,6 +720,7 @@ class SqliteStorage:
             now_dt = datetime.now(timezone.utc)
             now = now_dt.isoformat()
             if expected_verification_code is not None:
+                was_verified = int(refresh)
                 cursor = conn.execute(
                     """
                     UPDATE identity_links
@@ -723,13 +731,13 @@ class SqliteStorage:
                         unlinked_at = NULL
                     WHERE discord_user_id = ?
                       AND github_user_normalized = ?
-                      AND verified = 0
+                      AND verified = ?
                       AND unlinked_at IS NULL
                       AND verification_code = ?
                       AND expires_at IS NOT NULL
                       AND expires_at > ?
                     """,
-                    (now, discord_user_id, gh_norm, expected_verification_code, now),
+                    (now, discord_user_id, gh_norm, was_verified, expected_verification_code, now),
                 )
                 if cursor.rowcount != 1:
                     current = conn.execute(
@@ -744,11 +752,13 @@ class SqliteStorage:
                         current
                         and int(current["verified"] or 0) == 1
                         and current["unlinked_at"] is None
+                        and current["verification_code"] is None
                     ):
+                        # Another request already confirmed it.
                         return
                     if (
                         current
-                        and int(current["verified"] or 0) == 0
+                        and int(current["verified"] or 0) == was_verified
                         and current["unlinked_at"] is None
                         and current["verification_code"] == expected_verification_code
                         and (
@@ -794,14 +804,16 @@ class SqliteStorage:
         """Unlink the verified identity for this Discord user (set verified=0, unlinked_at=now).
         Rows are never deleted. Returns unlink info for audit, or None if no verified link.
         Raises ValueError if inside cooldown window.
-        Read-check-write is done in a single connection to avoid TOCTOU races.
+        Read-check-write is done under one write lock, so a /link or a refresh can't change the
+        row in between.
         """
         from datetime import timedelta
 
         self.init_schema()
-        now = datetime.now(timezone.utc)
-        now_iso = now.isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = datetime.now(timezone.utc)
+            now_iso = now.isoformat()
             row = conn.execute(
                 """
                 SELECT discord_user_id, github_user, verified_at
@@ -833,7 +845,10 @@ class SqliteStorage:
             conn.execute(
                 """
                 UPDATE identity_links
-                SET verified = 0, unlinked_at = ?
+                SET verified = 0,
+                    unlinked_at = ?,
+                    verification_code = NULL,
+                    expires_at = NULL
                 WHERE discord_user_id = ? AND github_user = ?
                 """,
                 (now_iso, discord_user_id, github_user),

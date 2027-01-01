@@ -83,10 +83,12 @@ class IdentityLinkService:
         row = self._storage.get_identity_link(discord_user_id, github_user)
         if not row:
             raise ValueError("No identity claim found for this Discord user and GitHub user")
-        if int(row.get("verified") or 0) == 1:
+        code = row.get("verification_code")
+        # A verified row only has a code while a stale link is being refreshed.
+        is_refresh = int(row.get("verified") or 0) == 1
+        if is_refresh and not code:
             return True, "already-verified"
 
-        code = row.get("verification_code")
         expires_at_raw = row.get("expires_at")
         if not code or not expires_at_raw:
             raise ValueError("Identity claim is missing verification_code or expires_at")
@@ -155,6 +157,7 @@ class IdentityLinkService:
                 discord_user_id,
                 github_user,
                 expected_verification_code=code,
+                refresh=is_refresh,
             )
         except IdentityClaimExpiredError:
             return _record_expired()

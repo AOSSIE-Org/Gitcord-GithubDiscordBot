@@ -13,6 +13,7 @@ from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.bot import (
     IdentityVerificationView,
     VERIFICATION_CODE_REMOVAL_NOTE,
+    _identity_status_lines,
     build_identity_verification_embed,
     github_profile_settings_url,
 )
@@ -718,6 +719,171 @@ def test_create_claim_allows_refresh_when_stale(tmp_path: Path) -> None:
     # Should be recent (within last minute)
     age = (datetime.now(timezone.utc) - verified_at).total_seconds()
     assert age < 60
+
+
+def _stale_link_with_refresh_claim(tmp_path: Path) -> tuple[SqliteStorage, str]:
+    """Link d1 to alice, age the link by 31 days, then start a refresh with /link."""
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    svc.create_claim("d1", "alice")
+    svc.verify_claim("d1", "alice")
+    old_time = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    with storage._connect() as conn:
+        conn.execute("UPDATE identity_links SET verified_at = ?", (old_time,))
+    svc.create_claim("d1", "alice", max_age_days=30)
+    return storage, old_time
+
+
+def _assert_still_linked_and_stale(storage: SqliteStorage, old_time: str) -> None:
+    mappings = storage.list_verified_identity_mappings()
+    assert [(m.discord_user_id, m.github_user) for m in mappings] == [("d1", "alice")]
+    status = storage.get_identity_status("d1", max_age_days=30)
+    assert status["status"] == "verified_stale"
+    assert status["verified_at"] == old_time
+
+
+def test_stale_link_stays_verified_until_refresh_is_confirmed(tmp_path: Path) -> None:
+    storage, old_time = _stale_link_with_refresh_claim(tmp_path)
+    _assert_still_linked_and_stale(storage, old_time)
+
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    assert svc.verify_claim("d1", "alice") == (True, "bio")
+    assert storage.get_identity_status("d1", max_age_days=30)["status"] == "verified"
+    assert svc.verify_claim("d1", "alice") == (True, "already-verified")
+
+
+def test_unfinished_refresh_keeps_the_stale_link(tmp_path: Path) -> None:
+    storage, old_time = _stale_link_with_refresh_claim(tmp_path)
+
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(False))
+    assert svc.verify_claim("d1", "alice") == (False, None)
+    _assert_still_linked_and_stale(storage, old_time)
+
+    expired = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    with storage._connect() as conn:
+        conn.execute("UPDATE identity_links SET expires_at = ?", (expired,))
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    assert svc.verify_claim("d1", "alice") == (False, "expired")
+    _assert_still_linked_and_stale(storage, old_time)
+
+
+def test_unlink_discards_a_pending_refresh_code(tmp_path: Path) -> None:
+    storage, _ = _stale_link_with_refresh_claim(tmp_path)
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+
+    svc.unlink("d1")
+
+    with pytest.raises(ValueError, match="missing verification_code"):
+        svc.verify_claim("d1", "alice")
+    assert storage.list_verified_identity_mappings() == []
+
+
+def test_link_cannot_change_the_row_while_unlink_is_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from contextlib import contextmanager
+
+    storage, _ = _stale_link_with_refresh_claim(tmp_path)
+    original_connect = storage._connect
+    attempts: list[str] = []
+
+    class _LinkAfterLookup:
+        """Act like a /link with other username casing, right after /unlink reads the row."""
+
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+
+        def execute(self, sql: str, *args):
+            result = self._conn.execute(sql, *args)
+            if "SELECT discord_user_id, github_user, verified_at" in sql:
+                other = sqlite3.connect(storage._db_path, timeout=0)
+                try:
+                    with other:
+                        other.execute("UPDATE identity_links SET github_user = 'Alice'")
+                    attempts.append("changed")
+                except sqlite3.OperationalError:
+                    attempts.append("blocked")
+                finally:
+                    other.close()
+            return result
+
+    @contextmanager
+    def _connect():
+        with original_connect() as conn:
+            yield _LinkAfterLookup(conn)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(storage, "_connect", _connect)
+        patched.setattr(storage, "init_schema", lambda: None)
+        assert storage.unlink_identity("d1", cooldown_hours=0) is not None
+
+    assert attempts == ["blocked"]
+    assert storage.list_verified_identity_mappings() == []
+
+
+@pytest.mark.parametrize("command", ["unlink", "link"])
+def test_refresh_does_not_override_a_command_run_during_the_lookup(tmp_path: Path, command: str) -> None:
+    storage, old_time = _stale_link_with_refresh_claim(tmp_path)
+
+    class _CommandDuringLookup:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:  # noqa: ARG002
+            if command == "unlink":
+                svc.unlink("d1")
+            else:
+                svc.create_claim("d1", "alice", max_age_days=30)
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_CommandDuringLookup())
+
+    with pytest.raises(ValueError, match="changed or was replaced"):
+        svc.verify_claim("d1", "alice")
+
+    if command == "unlink":
+        assert storage.list_verified_identity_mappings() == []
+    else:
+        _assert_still_linked_and_stale(storage, old_time)
+
+
+def test_refresh_code_that_expires_during_the_lookup_keeps_the_stale_link(tmp_path: Path) -> None:
+    storage, old_time = _stale_link_with_refresh_claim(tmp_path)
+
+    class _ExpiresDuringLookup:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:  # noqa: ARG002
+            expired = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+            with storage._connect() as conn:
+                conn.execute("UPDATE identity_links SET expires_at = ?", (expired,))
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_ExpiresDuringLookup())
+
+    assert svc.verify_claim("d1", "alice") == (False, "expired")
+    _assert_still_linked_and_stale(storage, old_time)
+
+
+def test_second_verify_during_the_same_refresh_also_succeeds(tmp_path: Path) -> None:
+    storage, _ = _stale_link_with_refresh_claim(tmp_path)
+    other = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+
+    class _VerifiedDuringLookup:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:  # noqa: ARG002
+            assert other.verify_claim("d1", "alice") == (True, "bio")
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_VerifiedDuringLookup())
+
+    assert svc.verify_claim("d1", "alice") == (True, "bio")
+    assert storage.get_identity_status("d1", max_age_days=30)["status"] == "verified"
+
+
+def test_stale_warning_points_to_link(tmp_path: Path) -> None:
+    storage, _ = _stale_link_with_refresh_claim(tmp_path)
+    config = SimpleNamespace(identity=SimpleNamespace(verified_max_age_days=30))
+
+    warning = _identity_status_lines(storage, config, "d1", viewing_self=True)[-1]
+
+    assert "Use `/link` to refresh" in warning
 
 
 def test_create_claim_rejects_refresh_when_not_stale(tmp_path: Path) -> None:
