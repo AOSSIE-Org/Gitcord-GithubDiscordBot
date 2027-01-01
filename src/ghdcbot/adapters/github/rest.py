@@ -1479,6 +1479,108 @@ class GitHubRestAdapter:
         )
         return False
 
+    def _issue_nodes(self, query: str, node_ids: list[str]) -> list[dict]:
+        base = self._api_base.rstrip("/")
+        if base.endswith("/api/v3"):
+            base = base.removesuffix("/v3")
+        try:
+            response = self._client.post(
+                f"{base}/graphql",
+                json={"query": query, "variables": {"ids": node_ids}},
+                timeout=5.0,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            self._logger.debug("Issue metadata lookup unavailable", exc_info=True)
+            return []
+        if not isinstance(payload, dict) or payload.get("errors"):
+            return []
+        data = payload.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
+            return []
+
+        return [node for node in data["nodes"] if isinstance(node, dict)]
+
+    def recent_issue_comments(
+        self, owner: str, repo: str, node_ids: list[str]
+    ) -> dict[int, list[dict]]:
+        """Read the last ten comments for each of up to five recommendations."""
+        if not node_ids:
+            return {}
+        query = """
+        query RecommendationComments($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on Issue {
+              number
+              repository { nameWithOwner }
+              comments(last: 10) {
+                nodes { createdAt body author { __typename login } }
+              }
+            }
+          }
+        }
+        """
+        expected = f"{owner}/{repo}".casefold()
+        result = {}
+        for node in self._issue_nodes(query, node_ids[:5]):
+            repository = node.get("repository")
+            if not isinstance(repository, dict):
+                continue
+            if str(repository.get("nameWithOwner")).casefold() != expected:
+                continue
+            number = node.get("number")
+            connection = node.get("comments")
+            comments = connection.get("nodes") if isinstance(connection, dict) else None
+            if type(number) is int and isinstance(comments, list):
+                result[number] = comments[-10:]
+        return result
+
+    def linked_open_prs(
+        self, owner: str, repo: str, node_ids: list[str]
+    ) -> dict[int, list[dict]]:
+        """Fetch closing PRs for one page of REST issues in a single optional request."""
+        if not node_ids:
+            return {}
+        query = """
+        query LinkedOpenPRs($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on Issue {
+              number
+              repository { nameWithOwner }
+              closedByPullRequestsReferences(first: 3, includeClosedPrs: false) {
+                pageInfo { hasNextPage }
+                nodes { number state url author { login } repository { nameWithOwner } }
+              }
+            }
+          }
+        }
+        """
+        nodes = self._issue_nodes(query, node_ids)
+        expected = f"{owner}/{repo}".casefold()
+
+        def in_repo(item: object) -> bool:
+            repository = item.get("repository") if isinstance(item, dict) else None
+            return (
+                isinstance(repository, dict)
+                and str(repository.get("nameWithOwner")).casefold() == expected
+            )
+
+        result = {}
+        for issue in nodes:
+            if not in_repo(issue) or not isinstance(issue.get("number"), int):
+                continue
+            connection = issue.get("closedByPullRequestsReferences")
+            prs = connection.get("nodes") if isinstance(connection, dict) else None
+            if not isinstance(prs, list):
+                continue
+            matches = [pr for pr in prs[:3] if in_repo(pr) and pr.get("state") == "OPEN"]
+            page = connection.get("pageInfo")
+            # A missing key tells the command to warn about an incomplete lookup.
+            if matches or (isinstance(page, dict) and page.get("hasNextPage") is False):
+                result[issue["number"]] = matches
+        return result
+
     def list_repo_open_issues(
         self,
         owner: str,
