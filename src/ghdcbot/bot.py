@@ -2197,8 +2197,25 @@ def run_bot(config_path: str) -> None:
         await sync_lock.acquire()
         lock_handed_off = False
         worker_waiter_cancelled = False
+        worker_error_reported = False
+        worker_task: asyncio.Task[None] | None = None
         status_msg = None
         orchestrator = None
+
+        def _report_cancelled_worker_failure(task: asyncio.Task[None]) -> None:
+            nonlocal worker_error_reported
+            if worker_error_reported or not worker_waiter_cancelled or not task.done():
+                return
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is None:
+                return
+            worker_error_reported = True
+            logger.error(
+                "Background sync failed after command cancellation",
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
         try:
             # Build orchestrator and run once
             from ghdcbot.engine.orchestrator import Orchestrator
@@ -2300,13 +2317,7 @@ def run_bot(config_path: str) -> None:
                         )
                     finally:
                         _release_sync_lock()
-                if not task.cancelled():
-                    exc = task.exception()
-                    if exc is not None and worker_waiter_cancelled:
-                        logger.error(
-                            "Background sync failed after command cancellation",
-                            exc_info=(type(exc), exc, exc.__traceback__),
-                        )
+                _report_cancelled_worker_failure(task)
 
             worker_task.add_done_callback(_on_worker_done)
             lock_handed_off = True
@@ -2338,6 +2349,8 @@ def run_bot(config_path: str) -> None:
         except asyncio.CancelledError:
             if lock_handed_off:
                 worker_waiter_cancelled = True
+                if worker_task is not None:
+                    _report_cancelled_worker_failure(worker_task)
             elif orchestrator is not None:
                 orchestrator.close()
             raise

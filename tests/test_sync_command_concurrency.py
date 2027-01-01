@@ -512,3 +512,63 @@ async def test_sync_cmd_recovers_and_disables_queued_worker_on_thread_start_fail
         await task2
         assert close_calls == 2
         assert "Sync complete" in status2.edit.call_args.kwargs["content"]
+
+
+@pytest.mark.asyncio
+async def test_sync_cmd_logs_worker_failure_once_when_cancel_races_completion(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sync_cmd = _capture_sync_cmd(tmp_path)
+    run_calls = 0
+    close_calls = 0
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def run_once(self) -> None:
+            nonlocal run_calls
+            run_calls += 1
+            if run_calls == 1:
+                raise RuntimeError("boom racing cancel")
+
+        def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    async def _shield_cancels_after_worker_done(fut):
+        # Let worker_task finish and run _on_worker_done while
+        # worker_waiter_cancelled is still False, then cancel sync_cmd.
+        try:
+            await fut
+        except RuntimeError:
+            pass
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError
+
+    inter1, _status1 = _make_sync_interaction()
+    inter2, status2 = _make_sync_interaction()
+
+    with (
+        patch.object(bot_mod, "build_adapter", return_value=MagicMock()),
+        patch("ghdcbot.engine.orchestrator.Orchestrator", FakeOrchestrator),
+        patch.object(bot_mod.asyncio, "shield", side_effect=_shield_cancels_after_worker_done),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await sync_cmd(inter1)
+
+    captured_err = capsys.readouterr().err
+    assert captured_err.count("Background sync failed after command cancellation") == 1
+    assert "boom racing cancel" in captured_err
+    assert close_calls == 1
+
+    with (
+        patch.object(bot_mod, "build_adapter", return_value=MagicMock()),
+        patch("ghdcbot.engine.orchestrator.Orchestrator", FakeOrchestrator),
+    ):
+        await sync_cmd(inter2)
+    assert run_calls == 2
+    assert close_calls == 2
+    status2.edit.assert_awaited_once()
+    assert "Sync complete" in status2.edit.call_args.kwargs["content"]
