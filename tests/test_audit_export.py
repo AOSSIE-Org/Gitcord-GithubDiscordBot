@@ -261,8 +261,10 @@ def test_storage_list_audit_events_empty_when_no_file(tmp_path: Path) -> None:
     assert events == []
 
 
-def test_cli_export_audit_csv_no_filters(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_export_audit_csv_no_filters(tmp_path: Path, capsysbinary: pytest.CaptureFixture[bytes]) -> None:
     from ghdcbot.cli import main
+    import csv
+    import io
     import sys
     import json
     # Create config and audit events
@@ -304,20 +306,60 @@ assignments:
             "timestamp": "2026-01-01T00:00:00+00:00",
             "context": {"github_user": "alice"},
         },
+        {
+            "actor_type": "discord_user",
+            "actor_id": "456",
+            "event_type": "identity_verified",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "context": {"github_user": "bob"},
+        },
     ]
     with audit_path.open("w", encoding="utf-8") as f:
         for e in events:
             f.write(json.dumps(e) + "\n")
+            
     original_argv = sys.argv
     try:
-        sys.argv = ["ghdcbot", "--config", str(config_path), "export-audit", "--format", "csv"]
+        # Test CSV file output.
+        output_path = tmp_path / "audit.csv"
+        sys.argv = [
+            "ghdcbot",
+            "--config",
+            str(config_path),
+            "export-audit",
+            "--format",
+            "csv",
+            "--output",
+            str(output_path),
+        ]
+        main()
+
+        file_content = output_path.read_bytes().decode("utf-8")
+        file_rows = list(csv.reader(io.StringIO(file_content, newline="")))
+
+        assert len(file_rows) == 3
+        assert all(len(row) == 7 for row in file_rows)
+
+        # Test CSV stdout output.
+        sys.argv = [
+            "ghdcbot",
+            "--config",
+            str(config_path),
+            "export-audit",
+            "--format",
+            "csv",
+        ]
         main()
     finally:
         sys.argv = original_argv
-    out, _ = capsys.readouterr()
-    assert "ts,event_type,github_user" in out
-    assert "alice" in out
+    out = capsysbinary.readouterr().out.decode("utf-8")
 
+    rows = list(csv.reader(io.StringIO(out, newline="")))
+
+    assert len(rows) == 3
+    assert all(len(row) == 7 for row in rows)
+    assert "alice" in out
+    assert "bob" in out
 
 def test_cli_export_audit_json_filtered_by_user(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from ghdcbot.cli import main
@@ -372,6 +414,7 @@ assignments:
     with audit_path.open("w", encoding="utf-8") as f:
         for e in events:
             f.write(json.dumps(e) + "\n")
+
     original_argv = sys.argv
     try:
         sys.argv = ["ghdcbot", "--config", str(config_path), "export-audit", "--format", "json", "--user", "alice"]

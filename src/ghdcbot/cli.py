@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import sys
 from pathlib import Path
 
 from ghdcbot.config.loader import load_config
@@ -230,9 +231,15 @@ def main() -> None:
             else:  # md
                 out = format_audit_markdown(filtered)
             if args.output:
-                Path(args.output).write_text(out, encoding="utf-8")
+                if args.format == "csv":
+                    Path(args.output).write_bytes(out.encode("utf-8"))
+                else:
+                    Path(args.output).write_text(out, encoding="utf-8")
             else:
-                print(out)
+                if args.format == "csv":
+                    sys.stdout.buffer.write(out.encode("utf-8"))
+                else:
+                    print(out)
         elif args.command == "identity":
             config = load_config(args.config)
             configure_logging(config.runtime.log_level)
