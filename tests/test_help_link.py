@@ -489,3 +489,40 @@ def test_on_timeout_handles_already_deleted_channel_message() -> None:
     # Should not raise exception
     asyncio.run(view.on_timeout())
     assert store.get_active("t1") is None
+
+
+def test_modal_with_leading_at_passes_normalized_username_to_verify_view(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    svc = IdentityLinkService(storage=storage, github_identity=_GitHubIdentityAlways(True, "bio"))
+    store = HelpLinkSessionStore()
+    session = store.create(mentor_discord_id="m1", target_discord_id="12345")
+    modal = HelpLinkUsernameModal(
+        service=svc,
+        storage=storage,
+        target_discord_id="12345",
+        session_id=session.session_id,
+        profile_settings_url="https://github.com/settings/profile",
+        verification_view_factory=IdentityVerificationView,
+        build_verification_embed=build_identity_verification_embed,
+        session_store=store,
+    )
+    modal.github_username._value = "@octocat"
+
+    interaction = _FakeButtonInteraction("12345")
+    asyncio.run(modal.on_submit(interaction))
+
+    sent = interaction.followup.messages[0]
+    view = sent["view"]
+    assert isinstance(view, IdentityVerificationView)
+    assert view.github_user == "octocat"
+
+    from unittest.mock import AsyncMock, MagicMock
+
+    verify_interaction = MagicMock()
+    verify_interaction.user.id = 12345
+    verify_interaction.response.defer = AsyncMock()
+    verify_interaction.response.is_done.return_value = True
+    verify_interaction.edit_original_response = AsyncMock()
+    asyncio.run(view.verify_identity(verify_interaction))
+    assert storage.get_identity_status("12345")["status"] == "verified"

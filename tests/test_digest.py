@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -86,6 +86,35 @@ def test_digest_week_key_iso() -> None:
     assert digest_week_key("AOSSIE-Org", when) == f"weekly_digest:AOSSIE-Org:{year}-W{week:02d}"
 
 
+def test_digest_normalizes_non_utc_datetimes(tmp_path) -> None:
+    utc_dt = datetime(2026, 12, 27, 19, 30, tzinfo=UTC)  # Sunday 19:30 UTC (2026-W52)
+    ist_dt = utc_dt.astimezone(timezone(timedelta(hours=5, minutes=30)))  # Monday 01:00 +05:30
+
+    cfg = DigestConfig(enabled=True, channel_id="chan-1", weekday_utc=6, hour_utc=18)
+    assert digest_is_due(cfg, ist_dt) is True
+    assert digest_week_key("AOSSIE-Org", ist_dt) == digest_week_key("AOSSIE-Org", utc_dt)
+
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+    writer = _MockDiscord()
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True
+    )
+    assert (
+        maybe_post_weekly_digest(
+            storage=storage,
+            discord_writer=writer,  # type: ignore[arg-type]
+            policy=policy,
+            org="AOSSIE-Org",
+            digest_config=cfg,
+            now=ist_dt,
+        )
+        is True
+    )
+    assert storage.was_notification_sent("weekly_digest:AOSSIE-Org:2026-W52") is True
+    assert "Period: 2026-12-20 → 2026-12-27 (UTC)" in writer.messages[0][2][0]["description"]
+
+
 def test_build_digest_pulse_and_still_open() -> None:
     now = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
     events = [
@@ -154,6 +183,44 @@ def test_build_digest_report_quiet_week_and_bot_filter(tmp_path) -> None:
     assert "Needs attention" in embed["description"]
     assert "open PRs Gitcord is tracking" in embed["description"]
 
+def test_build_digest_report_reads_contributions_once(tmp_path, monkeypatch) -> None:
+    storage = SqliteStorage(tmp_path / "state.db")
+    storage.init_schema()
+
+    end = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+    start = end - timedelta(days=7)
+    mid = end - timedelta(days=1)
+
+    storage.record_contributions(
+        [
+            _ev("alice", "pr_merged", "RepoA", mid, pr_number=1),
+            _ev("alice", "issue_opened", "RepoA", mid, issue_number=2),
+        ]
+    )
+
+    original_list_contributions = storage.list_contributions
+    read_count = 0
+
+    def counted_list_contributions(since):
+        nonlocal read_count
+        read_count += 1
+        return original_list_contributions(since)
+
+    monkeypatch.setattr(storage, "list_contributions", counted_list_contributions)
+
+    report = build_digest_report(
+        storage,
+        org="AOSSIE-Org",
+        period_start=start,
+        period_end=end,
+        top_n=5,
+    )
+
+    assert read_count == 1
+    assert report.pulse.prs_merged == 1
+    assert [(item.github_user, item.prs_merged) for item in report.top_contributors] == [
+        ("alice", 1),
+    ]
 
 def test_quiet_week_message(tmp_path) -> None:
     storage = SqliteStorage(tmp_path / "state.db")
@@ -415,13 +482,15 @@ def test_digest_preview_cli_does_not_modify_database(tmp_path, monkeypatch, caps
     )
     db = data_dir / "state.db"
     before = hashlib.sha256(db.read_bytes()).hexdigest()
-    files_before = sorted(p.name for p in data_dir.iterdir())
+    # Read-only opens on a WAL-mode DB create -wal/-shm sidecars; ignore them here
+    # since the test's intent is that state.db content itself is not modified.
+    files_before = sorted(p.name for p in data_dir.iterdir() if not p.name.endswith(("-wal", "-shm")))
 
     _run_cli(monkeypatch, _preview_config(tmp_path, data_dir))
 
     assert "1. `alice` — 1 merged" in capsys.readouterr().out
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
-    assert sorted(p.name for p in data_dir.iterdir()) == files_before
+    assert sorted(p.name for p in data_dir.iterdir() if not p.name.endswith(("-wal", "-shm"))) == files_before
 
 
 def test_digest_preview_cli_missing_db_creates_nothing(tmp_path, monkeypatch) -> None:
@@ -480,3 +549,16 @@ def test_digest_plain_title_unchanged() -> None:
     line = _digest_line_for_title("fix: handle  `None`\nin parser")
     assert " fix: handle 'None' in parser — open 3 days" in line
 
+
+
+def test_digest_groups_repository_casing_variants() -> None:
+    now = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
+    events = [
+        _ev("alice", "pr_opened", "Gitcord", now, pr_number=10),
+        _ev("bob", "issue_opened", "Gitcord", now, issue_number=11),
+        _ev("alice", "pr_merged", "gitcord", now, pr_number=10),
+        _ev("carol", "pr_opened", "Other", now, pr_number=10),
+    ]
+
+    counts = (count_new_prs_still_open(events), build_digest_pulse(events).active_repos)
+    assert counts == (1, 1)

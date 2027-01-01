@@ -6,7 +6,7 @@ Unit tests for X/Twitter, LinkedIn, Bluesky, and Mastodon profile validators
 
 import pytest
 
-from ghdcbot.core.social_models import LinkedInProfile, parse_linkedin_profile_url
+from ghdcbot.core.social_models import LinkedInProfile, XProfile, parse_linkedin_profile_url
 from ghdcbot.core.social_validators import (
     XProfileValidator,
     LinkedInProfileValidator,
@@ -164,6 +164,40 @@ class TestXProfileValidator:
         result = validator.validate("user123")
         
         assert result["normalized"] == "user123"
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Alice", "alice"),
+            ("@Alice", "alice"),
+            ("https://x.com/Alice", "alice"),
+            ("https://twitter.com/AlIcE_123", "alice_123"),
+        ],
+    )
+    def test_lowercase_username_normalization(self, raw, expected):
+        """Should lowercase mixed-case usernames and display URLs"""
+        validator = XProfileValidator()
+        result = validator.validate(raw)
+
+        assert result["normalized"] == expected
+        assert result["display"] == f"https://x.com/{expected}"
+        assert result["platform"] == "x"
+
+    def test_x_profile_model_lowercases_username(self):
+        """XProfile model should normalize username to lowercase"""
+        profile = XProfile(username="Alice_123")
+
+        assert profile.username == "alice_123"
+        assert profile.display_url() == "https://x.com/alice_123"
+
+    @pytest.mark.parametrize("raw", ["\u0130", "\u0130" * 15])
+    def test_reject_username_invalid_after_lowercasing(self, raw):
+        """Should reject inputs whose lowercased form violates length or character rules"""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate(raw)
+        with pytest.raises(ValueError):
+            XProfile(username=raw)
 
 
 class TestLinkedInProfileValidator:
@@ -536,6 +570,63 @@ class TestBlueskyProfileValidator:
         with pytest.raises(ValueError):
             validator.validate("")
 
+    def test_validate_url_normalization(self):
+        """Should accept http(s), www, bare bsky.app URLs and strip trailing slash/query/fragment"""
+        validator = BlueskyProfileValidator()
+
+        for raw in (
+            "https://bsky.app/profile/user.bsky.social/",
+            "http://www.bsky.app/profile/user.bsky.social?ref=1#bio",
+            "bsky.app/profile/user.bsky.social",
+            "alice.example.com",
+        ):
+            result = validator.validate(raw)
+            expected = "alice.example.com" if raw == "alice.example.com" else "user.bsky.social"
+            assert result["normalized"] == expected
+            assert result["display"] == f"https://bsky.app/profile/{expected}"
+
+    def test_validate_did_handle(self):
+        """Should accept valid ATProto DID handles directly and via bsky.app URL"""
+        validator = BlueskyProfileValidator()
+        did = "did:plc:z72i7hdynmk6r22z27h6tvur"
+        long_did = f"did:web:{'a' * 60}.{'b' * 60}.{'c' * 60}.{'d' * 30}.com"
+
+        assert validator.validate(did)["normalized"] == did
+        assert validator.validate(f"https://bsky.app/profile/{did}")["normalized"] == did
+        assert validator.validate(long_did)["normalized"] == long_did
+
+    @pytest.mark.parametrize(
+        "bad_input",
+        [
+            "https://evil.com/bsky.app/profile/user.bsky.social",
+            "https://bsky.app.evil.com/profile/user.bsky.social",
+            "https://bsky.app@evil.com/profile/user.bsky.social",
+            "javascript:alert(1)//bsky.app/profile/user.bsky.social",
+            "ftp://bsky.app/profile/user.bsky.social",
+            "https://bsky.app/profile/user.bsky.social/post/3k2",
+            "https://bsky.app//profile/user.bsky.social",
+            "https://bsky.app/profile/user.bsky.social;extra",
+            "bsky.app/pro\nfile/user.bsky.social",
+            "https://bsky.app/profile/",
+            "https://bsky.app:99999/profile/user.bsky.social",
+            "[click](https://evil.com)",
+            "<https://evil.com>",
+            "user name.bsky.social",
+            "singleword",
+            "-bad.bsky.social",
+            "alice.example-",
+            "did:web:example.com:",
+            "did:web:example.com%",
+            f"did:plc:{'a' * 2045}",
+        ],
+    )
+    def test_reject_spoofed_malformed_or_markdown_bluesky_inputs(self, bad_input):
+        """Should reject spoofed hosts, non-http schemes, post URLs, and Markdown payloads."""
+        validator = BlueskyProfileValidator()
+
+        with pytest.raises(ValueError):
+            validator.validate(bad_input)
+
 
 class TestMastodonProfileValidator:
     """Tests for Mastodon profile validator"""
@@ -562,6 +653,48 @@ class TestMastodonProfileValidator:
         
         with pytest.raises(ValueError):
             validator.validate("just_username")
+
+    def test_validate_mastodon_url_and_instance_normalization(self):
+        """Should normalize instance casing and strip trailing slash, query, and fragment."""
+        validator = MastodonProfileValidator()
+
+        url_res = validator.validate("https://Mastodon.Social/@Alice_1/?ref=1#bio")
+        assert url_res["normalized"] == "Alice_1@mastodon.social"
+        assert url_res["display"] == "Mastodon: Alice_1@mastodon.social"
+
+        handle_res = validator.validate("@Alice_1@FOSSTODON.ORG")
+        assert handle_res["normalized"] == "Alice_1@fosstodon.org"
+
+    @pytest.mark.parametrize(
+        "bad_input",
+        [
+            "https://attacker@mastodon.social/@alice",
+            "https://mastodon.social/@alice/123456",
+            "https://mastodon.social/users/@alice",
+            "https://mastodon.social//@alice",
+            "https://mastodon.social/@alice;extra",
+            "https://mastodon.social/@al\tice",
+            "https://mastodon.social/@",
+            "https://mastodon.social:8443/@alice",
+            "https://mastodon.social:99999/@alice",
+            "https://localhost/@alice",
+            "https://foo.example-/@alice",
+            "javascript://mastodon.social/@alice",
+            "ftp://mastodon.social/@alice",
+            "@[click](https://evil.com)@evil.com",
+            "@alice@foo.example-",
+            "@alice@",
+            "@@mastodon.social",
+            "@a@b@c",
+            "@alice@mastodon.social/extra",
+        ],
+    )
+    def test_reject_spoofed_malformed_or_markdown_mastodon_inputs(self, bad_input):
+        """Should reject userinfo phishing, status/nested paths, bad schemes, and Markdown."""
+        validator = MastodonProfileValidator()
+
+        with pytest.raises(ValueError):
+            validator.validate(bad_input)
 
 
 class TestGetValidator:

@@ -287,11 +287,13 @@ Start with defaults in the template:
 
 Optional blocks (`notifications`, `repos` filter, weekly `discord.digest`) are commented in `config/example.yaml` — enable only when needed. The weekly digest is auto-only (no slash command) and is **not** the same as `activity_channel_id`; see [docs/DOCKER.md](docs/DOCKER.md#weekly-maintainer-digest-optional).
 
+**Workload- & OOO-aware review routing (`assignments.workload_aware_review_routing`):** defaults to `false` (legacy round-robin). To enable safely, set `assignments.workload_aware_review_routing: true` while `runtime.mode: "dry-run"` and inspect `reports/audit.json` / `audit.md` before switching to `active`. When enabled, Gitcord skips draft PRs and PRs with existing `requested_reviewers` or `requested_teams`, excludes verified contributors with an active `/ooo` window, and picks the lowest-load eligible reviewer (where workload counts open-PR `requested_reviewers` entries plus plans made in the same run, not submitted-but-unfinished reviews). If OOO lookup, verified identity lookup, or open-PR listing fails or is incomplete, review planning is suppressed fail-closed for that run and recorded in `review_planning_suppressed_reasons` in `reports/audit.json` (in `dry-run` and `observer` modes) or in `<data_dir>/audit_events.jsonl` (in `active` mode with SQLite storage).
+
 **Reference configs** (not used automatically): `config/examples/` (e.g. AOSSIE sample, remote bootstrap templates).
 
 ### 6.3 Validate setup (recommended)
 
-Before your first sync or bot start, run the read-only preflight check. It loads config, verifies tokens against GitHub and Discord, checks guild access, and (when `enable_discord_role_updates: true`) confirms configured Discord roles exist.
+Before your first sync or bot start, run the read-only preflight check. It loads config, verifies credentials against GitHub (PAT or GitHub App) and Discord, checks guild access, and (when `enable_discord_role_updates: true`) confirms configured Discord roles exist.
 
 **Docker:**
 
@@ -309,15 +311,22 @@ Example success output:
 
 ```text
 ✓ Config file loaded
+  config/config.yaml
 ✓ YAML valid and schema OK
 ✓ GITHUB_TOKEN configured
-✓ DISCORD_TOKEN configured
 ✓ GitHub authentication successful
-✓ Discord authentication successful
+  Authenticated as octocat.
 ✓ Organization accessible
+  example-org
 ✓ Repositories visible
+  5+ repo(s) visible (e.g. repo-one, repo-two, repo-three...)
+✓ DISCORD_TOKEN configured
+✓ Discord authentication successful
+  Bot user: Gitcord
 ✓ Guild found
-✓ Role "Contributor" found
+  Guild: Example Server
+✓ Role "Maintainer" found
+✓ Role "Mentor" found
 
 Validation passed.
 ```
@@ -383,7 +392,7 @@ nohup ghdcbot --config config/config.yaml bot > bot.log 2>&1 &
 
 ### 7.3 Smoke-test slash commands
 
-**Contributors:** `/link`, `/verify-link`, `/profile` (optional Discord member), `/summary` (optional Discord member for another verified contributor), `/open-prs`, `/pr`, `/create-issue` (requires verified link and `github.permissions.write: true`; optionally gateable via `discord.command_permissions.create-issue`), `/unlink`, `/connect-social`, `/disconnect-social`
+**Contributors:** `/link`, `/verify-link`, `/profile` (optional Discord member), `/summary` (optional Discord member for another verified contributor), `/open-prs`, `/pr`, `/reviews` (self-lookup for verified users; optional `contributor`, `repo`, `page`; viewing another member's queue is gated via `discord.command_permissions.reviews`, falling back to `assignments.issue_assignees`), `/create-issue` (requires verified link and `github.permissions.write: true`; optionally gateable via `discord.command_permissions.create-issue`), `/unlink`, `/connect-social`, `/disconnect-social`
 
 **Mentors** (need `Mentor` role or `discord.command_permissions`): `/sync`, `/pr-channel set|remove|list` (connect a repo to a channel/thread for PR and issue posts; uses the `sync` rule unless `pr-channel` is set — see [docs/DOCKER.md](docs/DOCKER.md#connect-repos-to-channels-from-discord-pr-channel))
 
@@ -474,11 +483,13 @@ Run `ghdcbot --config config/config.yaml validate` (or the Docker equivalent) af
 
 | Message | Fix |
 |---------|-----|
-| `GITHUB_TOKEN is missing` | Add token to `.env` |
-| `GitHub authentication failed` | Regenerate PAT; confirm org access |
+| `Missing required environment variable: GITHUB_TOKEN` | Add token to `.env`. With GitHub App auth only, remove `github.token` from the config or set `GITHUB_TOKEN=` (empty); no PAT is needed |
+| `GitHub credentials not configured` | Set `GITHUB_TOKEN` or the GitHub App env vars. If the App IDs are set but the private key is missing, add the key or unset the App IDs; a PAT is not used while they are set |
+| `Invalid GITHUB_TOKEN` / `GitHub authentication failed` | Regenerate PAT; confirm org access |
+| `Organization not accessible` | Fix `github.org`; grant the token/App access to the org |
 | `Discord authentication failed` | Reset bot token in Developer Portal |
 | `Guild not found` | Re-invite bot; fix `discord.guild_id` |
-| `Role "…" not found` | Create role in Discord or fix YAML spelling |
+| `Role "…" not found` | Create role in Discord or fix YAML spelling. Roles in `assignments` and `discord.command_permissions` must match exactly, including capitalisation |
 
 ### Identity linking (`/link`, `/verify-link`)
 
@@ -533,7 +544,7 @@ Keep `data_dir: "/data"` in config; do not remove the `gitcord_data` volume.
 
 ### Discord slash commands
 
-**Contributors:** `/link`, `/verify-link`, `/profile` (optional Discord member), `/summary` (optional Discord member), `/open-prs`, `/pr`, `/unlink`, `/connect-social`, `/disconnect-social`
+**Contributors:** `/link`, `/verify-link`, `/profile` (optional Discord member), `/summary` (optional Discord member), `/open-prs`, `/pr`, `/reviews` (self-lookup for verified users; optional `contributor`, `repo`, `page`; viewing another member's queue is gated via `discord.command_permissions.reviews`, falling back to `assignments.issue_assignees`), `/unlink`, `/connect-social`, `/disconnect-social`
 
 **Mentors:** `/sync`, `/pr-channel set|remove|list`
 

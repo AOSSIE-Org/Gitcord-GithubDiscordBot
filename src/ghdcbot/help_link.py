@@ -241,7 +241,7 @@ class HelpLinkUsernameModal(discord.ui.Modal, title="Link your GitHub"):
             service=self.service,
             storage=self.storage,
             discord_user_id=self.target_discord_id,
-            github_user=github_username,
+            github_user=claim.github_user,
             profile_settings_url=self.profile_settings_url,
         )
         self.session_store.clear_if_match(self.target_discord_id, self.session_id)

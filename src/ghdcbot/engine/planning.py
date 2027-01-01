@@ -88,7 +88,9 @@ def plan_merge_based_roles(
     
     plans: list[DiscordRolePlan] = []
     for mapping in sorted(identity_mappings, key=lambda m: m.discord_user_id):
-        current_roles = set(member_roles.get(mapping.discord_user_id, []))
+        current_roles_lower = {
+            role.strip().lower() for role in member_roles.get(mapping.discord_user_id, [])
+        }
         merged_count = merged_pr_counts.get(mapping.github_user, 0)
         
         # Find highest eligible role (promotion-only)
@@ -98,8 +100,10 @@ def plan_merge_based_roles(
             if merged_count >= rule.min_merged_prs
         }
         
-        # Only add roles that user doesn't have yet (promotion-only)
-        roles_to_add = eligible_roles - current_roles
+        # Only add roles that user doesn't have yet (promotion-only, case-insensitive)
+        roles_to_add = {
+            role for role in eligible_roles if role.strip().lower() not in current_roles_lower
+        }
         if roles_to_add:
             # Build role -> threshold mapping for selection
             role_threshold_map = {rule.discord_role: rule.min_merged_prs for rule in sorted_rules}
@@ -160,7 +164,7 @@ def plan_discord_roles(
     """
     score_lookup = {score.github_user: score.points for score in scores}
     role_thresholds = sorted(role_mappings, key=lambda r: r.min_score)
-    managed_roles = {mapping.discord_role for mapping in role_thresholds}
+    managed_roles_lower = {mapping.discord_role.strip().lower() for mapping in role_thresholds}
 
     plans: list[DiscordRolePlan] = []
     
@@ -192,7 +196,8 @@ def plan_discord_roles(
     repo_based_roles: dict[str, set[str]] = {}
     
     for mapping in sorted(identity_list, key=lambda m: m.discord_user_id):
-        current_roles = set(member_roles.get(mapping.discord_user_id, []))
+        current_roles = list(member_roles.get(mapping.discord_user_id, []))
+        current_roles_lower = {role.strip().lower() for role in current_roles}
         points = score_lookup.get(mapping.github_user, 0)
         
         # Score-based roles
@@ -204,6 +209,7 @@ def plan_discord_roles(
         score_based_roles[mapping.discord_user_id] = score_desired
         
         # Merge-based roles (if enabled) - only highest eligible role
+        selected_merge_rule = None
         if (
             merge_role_rules
             and merge_role_rules.enabled
@@ -214,13 +220,14 @@ def plan_discord_roles(
                 merge_role_rules.rules, key=lambda rule: rule.min_merged_prs
             )
             # Find highest eligible role (deterministic: last in sorted rules)
-            eligible_merge_roles = [
-                rule.discord_role
+            eligible_merge_rules = [
+                rule
                 for rule in sorted_merge_rules
                 if merged_count >= rule.min_merged_prs
             ]
             # Highest eligible role is the last one (rules sorted by threshold ascending)
-            merge_desired = {eligible_merge_roles[-1]} if eligible_merge_roles else set()
+            selected_merge_rule = eligible_merge_rules[-1] if eligible_merge_rules else None
+            merge_desired = {selected_merge_rule.discord_role} if selected_merge_rule else set()
             merge_based_roles[mapping.discord_user_id] = merge_desired
         else:
             merge_based_roles[mapping.discord_user_id] = set()
@@ -233,18 +240,26 @@ def plan_discord_roles(
         repo_based_roles[mapping.discord_user_id] = repo_contributor_desired
         
         # Final desired roles = score | merge | repo-contributor
-        final_desired_roles = (
+        score_lower = {r.strip().lower() for r in score_based_roles[mapping.discord_user_id]}
+        merge_lower = {r.strip().lower() for r in merge_based_roles[mapping.discord_user_id]}
+        repo_lower = {r.strip().lower() for r in repo_based_roles[mapping.discord_user_id]}
+        desired_by_lower: dict[str, str] = {}
+        for role in sorted(
             score_based_roles[mapping.discord_user_id]
             | merge_based_roles[mapping.discord_user_id]
             | repo_based_roles[mapping.discord_user_id]
-        )
+        ):
+            desired_by_lower.setdefault(role.strip().lower(), role)
         
-        # Determine decision reason for each role
-        for role in sorted(final_desired_roles - current_roles):
+        # Determine decision reason for each role (case-insensitive against current roles)
+        for role_key, role in sorted(
+            ((k, v) for k, v in desired_by_lower.items() if k not in current_roles_lower),
+            key=lambda item: item[1],
+        ):
             # Determine which system granted this role
-            score_granted = role in score_based_roles[mapping.discord_user_id]
-            merge_granted = role in merge_based_roles[mapping.discord_user_id]
-            repo_granted = role in repo_based_roles[mapping.discord_user_id]
+            score_granted = role_key in score_lower
+            merge_granted = role_key in merge_lower
+            repo_granted = role_key in repo_lower
             
             if score_granted and merge_granted and repo_granted:
                 decision_reason = "score_role_rules,merge_role_rules,repo_contributor_roles"
@@ -272,21 +287,23 @@ def plan_discord_roles(
                 source["score_threshold"] = next(
                     mapping_cfg.min_score
                     for mapping_cfg in role_thresholds
-                    if mapping_cfg.discord_role == role
+                    if mapping_cfg.discord_role.strip().lower() == role_key
+                    and points >= mapping_cfg.min_score
                 )
             
-            if merge_granted:
+            if merge_granted and selected_merge_rule is not None:
                 merged_count = merged_pr_counts.get(mapping.github_user, 0)
                 source["merged_pr_count"] = merged_count
-                source["merge_threshold"] = next(
-                    rule.min_merged_prs
-                    for rule in merge_role_rules.rules
-                    if rule.discord_role == role
-                )
+                source["merge_threshold"] = selected_merge_rule.min_merged_prs
             
             if repo_granted and repo_contributor_roles:
                 # Which repo(s) granted this role (may be multiple repos mapping to same role)
-                granting_repos = granting_by_role.get(role, [])
+                granting_repos = [
+                    repo_name
+                    for r_name, repos in granting_by_role.items()
+                    if r_name.strip().lower() == role_key
+                    for repo_name in repos
+                ]
                 source["repo"] = granting_repos[0] if len(granting_repos) == 1 else granting_repos
             
             # Reason string for audit/report
@@ -310,10 +327,15 @@ def plan_discord_roles(
             )
         
         # Remove roles only if score-based says so; never remove merge-granted or repo-contributor roles
-        merge_granted_roles = merge_based_roles.get(mapping.discord_user_id, set())
-        repo_granted_roles = repo_based_roles.get(mapping.discord_user_id, set())
-        removal_candidates = (current_roles & managed_roles) - score_desired - merge_granted_roles - repo_granted_roles
-        for role in sorted(removal_candidates):
+        removal_candidates = sorted(
+            {
+                role
+                for role in current_roles
+                if role.strip().lower() in managed_roles_lower
+                and role.strip().lower() not in desired_by_lower
+            }
+        )
+        for role in removal_candidates:
             plans.append(
                 DiscordRolePlan(
                     discord_user_id=mapping.discord_user_id,
@@ -326,7 +348,7 @@ def plan_discord_roles(
                         "threshold": next(
                             mapping_cfg.min_score
                             for mapping_cfg in role_thresholds
-                            if mapping_cfg.discord_role == role
+                            if mapping_cfg.discord_role.strip().lower() == role.strip().lower()
                         ),
                         "decision_reason": "score_role_rules",
                     },
@@ -343,6 +365,10 @@ def plan_github_assignments(
     role_to_github_users: dict[str, list[str]],
     issue_roles: Sequence[str],
     review_roles: Sequence[str],
+    *,
+    workload_aware: bool = False,
+    ooo_github_users: Iterable[str] | None = None,
+    existing_review_loads: dict[str, int] | None = None,
 ) -> list[GitHubAssignmentPlan]:
     """Compute GitHub assignment plans from role-based eligibility."""
     issue_candidates = _eligible_users(role_to_github_users, issue_roles)
@@ -350,7 +376,15 @@ def plan_github_assignments(
 
     plans: list[GitHubAssignmentPlan] = []
     plans.extend(_plan_issue_assignments(issues, issue_candidates))
-    plans.extend(_plan_review_requests(pull_requests, review_candidates))
+    plans.extend(
+        _plan_review_requests(
+            pull_requests,
+            review_candidates,
+            workload_aware=workload_aware,
+            ooo_github_users=ooo_github_users,
+            existing_review_loads=existing_review_loads,
+        )
+    )
 
     _log_plan_counts("github_assignment", plans)
     return plans
@@ -383,30 +417,135 @@ def _plan_issue_assignments(
     return plans
 
 
-def _plan_review_requests(
-    pull_requests: Iterable[dict], candidates: list[str]
-) -> list[GitHubAssignmentPlan]:
-    if not candidates:
-        return []
+def _extract_requested_reviewer_logins(pr: dict) -> list[str]:
+    raw = pr.get("requested_reviewers") or []
+    logins: list[str] = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            login = entry.get("login")
+            if isinstance(login, str) and login.strip():
+                logins.append(login.strip())
+        elif isinstance(entry, str) and entry.strip():
+            logins.append(entry.strip())
+    return logins
 
-    plans: list[GitHubAssignmentPlan] = []
-    for idx, pr in enumerate(sorted(pull_requests, key=_stable_pr_key)):
-        author = pr.get("author")
-        reviewer = _select_reviewer(candidates, idx, author)
+
+def _has_existing_review_requests(pr: dict) -> bool:
+    """True when a PR already has pending individual or team review requests."""
+    if _extract_requested_reviewer_logins(pr):
+        return True
+    if pr.get("has_requested_teams"):
+        return True
+    return bool(pr.get("requested_teams"))
+
+
+def _select_workload_review_assignments(
+    pull_requests: Iterable[dict],
+    candidates: list[str],
+    *,
+    ooo_github_users: Iterable[str] | None = None,
+    existing_review_loads: dict[str, int] | None = None,
+) -> tuple[list[tuple[dict, str, int]], int]:
+    """Run one workload-aware review selection pass, returning (selections, excluded_ooo_count)."""
+    if not candidates:
+        return [], 0
+
+    pr_list = list(pull_requests)
+    ooo_lower = {u.strip().lower() for u in (ooo_github_users or ()) if isinstance(u, str) and u.strip()}
+    available_candidates = [u for u in candidates if u.strip().lower() not in ooo_lower]
+    excluded_ooo_count = len(
+        {
+            u.strip().lower()
+            for u in candidates
+            if isinstance(u, str) and u.strip() and u.strip().lower() in ooo_lower
+        }
+    )
+    if not available_candidates:
+        return [], excluded_ooo_count
+
+    loads: dict[str, int] = {
+        k.strip().lower(): max(0, int(v))
+        for k, v in (existing_review_loads or {}).items()
+        if isinstance(k, str) and k.strip()
+    }
+    for pr in pr_list:
+        for reviewer in _extract_requested_reviewer_logins(pr):
+            key = reviewer.lower()
+            loads[key] = loads.get(key, 0) + 1
+
+    selections: list[tuple[dict, str, int]] = []
+    for pr in sorted(pr_list, key=_stable_pr_key):
+        if pr.get("draft") or _has_existing_review_requests(pr):
+            continue
+        reviewer = _select_reviewer_by_load(available_candidates, loads, pr.get("author"))
         if reviewer is None:
             continue
-        plans.append(
-            GitHubAssignmentPlan(
-                repo=pr["repo"],
-                target_number=pr["number"],
-                target_type="pull_request",
-                assignee=reviewer,
-                action="request_review",
-                reason="Role-based review assignment",
-                source={"eligible_role_users": candidates, "author": author},
+        rev_key = reviewer.strip().lower()
+        prior_load = loads.get(rev_key, 0)
+        loads[rev_key] = prior_load + 1
+        selections.append((pr, reviewer, prior_load))
+    return selections, excluded_ooo_count
+
+
+def _plan_review_requests(
+    pull_requests: Iterable[dict],
+    candidates: list[str],
+    *,
+    workload_aware: bool = False,
+    ooo_github_users: Iterable[str] | None = None,
+    existing_review_loads: dict[str, int] | None = None,
+) -> list[GitHubAssignmentPlan]:
+    if not workload_aware:
+        if not candidates:
+            return []
+        plans: list[GitHubAssignmentPlan] = []
+        for idx, pr in enumerate(sorted(pull_requests, key=_stable_pr_key)):
+            author = pr.get("author")
+            non_author = [user for user in candidates if not same_github_user(user, author)]
+            if not non_author:
+                continue
+            reviewer = non_author[idx % len(non_author)]
+            plans.append(
+                GitHubAssignmentPlan(
+                    repo=pr["repo"],
+                    target_number=pr["number"],
+                    target_type="pull_request",
+                    assignee=reviewer,
+                    action="request_review",
+                    reason="Role-based review assignment",
+                    source={
+                        "eligible_role_users": candidates,
+                        "author": author,
+                        "selection_strategy": "round_robin",
+                    },
+                )
             )
+        return plans
+
+    selections, excluded_ooo_count = _select_workload_review_assignments(
+        pull_requests,
+        candidates,
+        ooo_github_users=ooo_github_users,
+        existing_review_loads=existing_review_loads,
+    )
+    return [
+        GitHubAssignmentPlan(
+            repo=pr["repo"],
+            target_number=pr["number"],
+            target_type="pull_request",
+            assignee=reviewer,
+            action="request_review",
+            reason="Workload-aware role-based review assignment",
+            source={
+                "eligible_role_users": candidates,
+                "author": pr.get("author"),
+                "selection_strategy": "workload_aware",
+                "active_review_load": prior_load,
+                "excluded_ooo_count": excluded_ooo_count,
+            },
         )
-    return plans
+        for pr, reviewer, prior_load in selections
+    ]
 
 
 def _eligible_users(
@@ -419,14 +558,18 @@ def _eligible_users(
     return sorted(set(eligible))
 
 
-def _select_reviewer(candidates: list[str], index: int, author: str | None) -> str | None:
+def _select_reviewer_by_load(
+    candidates: list[str],
+    loads: dict[str, int],
+    author: str | None,
+) -> str | None:
     if not candidates:
         return None
     # GitHub logins are case-insensitive, and role mappings keep the case they were typed in.
     ordered = [user for user in candidates if not same_github_user(user, author)]
     if not ordered:
         return None
-    return ordered[index % len(ordered)]
+    return min(ordered, key=lambda user: (loads.get(user.strip().lower(), 0), user.strip().lower()))
 
 
 def _stable_issue_key(issue: dict) -> tuple:

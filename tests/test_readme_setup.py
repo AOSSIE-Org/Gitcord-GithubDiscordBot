@@ -8,6 +8,7 @@ completes without error, and audit reports are written.
 
 from pathlib import Path
 
+import httpx
 import pytest
 
 from ghdcbot.cli import build_orchestrator
@@ -57,8 +58,21 @@ def test_readme_setup_run_once_completes_and_writes_reports(
     Simulate README flow: env vars set, config like example.yaml with isolated
     data_dir, run run-once. Asserts no crash and audit reports exist.
     """
+    # Empty values also prevent load_dotenv() from restoring local App settings.
+    for name in (
+        "GITHUB_APP_ID",
+        "GITHUB_APP_INSTALLATION_ID",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+    ):
+        monkeypatch.setenv(name, "")
     monkeypatch.setenv("GITHUB_TOKEN", "test-token-github")
     monkeypatch.setenv("DISCORD_TOKEN", "test-token-discord")
+
+    def unauthorized(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", unauthorized)
 
     # Use isolated data_dir (README uses /tmp/ghdcbot-state; we use tmp_path)
     config_content = EXAMPLE_CONFIG_PATH.read_text(encoding="utf-8")

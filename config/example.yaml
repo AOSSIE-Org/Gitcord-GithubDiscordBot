@@ -93,6 +93,10 @@ assignments:
   # Fallback for slash-command access if discord.command_permissions is omitted; also used for org issue assignment planning.
   issue_assignees:
     - "Mentor"
+  # Default false (legacy round-robin). Enable after verifying in dry-run mode:
+  # skips drafts/already-requested PRs, excludes active /ooo users, balances by
+  # open-PR requested_reviewers count, and fails closed if OOO/identity/PR reads fail.
+  workload_aware_review_routing: false
   # Optional: roles required for a contributor to be "eligible" for issue assignment (empty = any verified user)
   issue_request_eligible_roles: []
 

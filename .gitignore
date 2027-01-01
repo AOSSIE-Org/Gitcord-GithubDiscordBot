@@ -12,6 +12,7 @@ __pycache__/
 /tmp/
 
 data/
+snapshots/
 # Local developer runtime configs (use config/example.yaml or docker-example.yaml as template)
 config/config.yaml
 config/*-local.yaml

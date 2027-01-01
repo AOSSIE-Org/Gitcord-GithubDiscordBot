@@ -112,6 +112,16 @@ class TestHealthIndicator:
         h = _make_health(mergeable=False)
         assert h.health_indicator == "blocked"
 
+    def test_needs_attention_mergeable_unknown(self) -> None:
+        """mergeable=None → needs attention."""
+        h = _make_health(
+            ci_status="passing",
+            mergeable=None,
+            review_state="approved",
+            has_coderabbit_comments=False,
+        )
+        assert h.health_indicator == "needs_attention"
+
     def test_blocked_changes_requested(self) -> None:
         """Changes requested → blocked."""
         h = _make_health(
@@ -184,6 +194,20 @@ class TestComputeCIStatus:
             {"status": "completed", "conclusion": "failure"},
         ]
         assert _compute_ci_status(runs) == "failing"
+
+    def test_mixed_success_and_in_progress_returns_pending(self) -> None:
+        runs = [
+            {"status": "completed", "conclusion": "success"},
+            {"status": "in_progress", "conclusion": None},
+        ]
+        assert _compute_ci_status(runs) == "pending"
+
+    def test_mixed_success_and_waiting_returns_pending(self) -> None:
+        runs = [
+            {"status": "completed", "conclusion": "success"},
+            {"status": "waiting", "conclusion": None},
+        ]
+        assert _compute_ci_status(runs) == "pending"
 
 
 # ===================================================================
@@ -258,6 +282,16 @@ class TestCodeRabbitDetection:
         }
         assert _is_active_coderabbit_comment(comment, ["coderabbitai[bot]"], head_sha="abc123") is False
 
+    def test_inline_bracket_x_prose_remains_active(self) -> None:
+        from ghdcbot.engine.pr_status import _is_active_coderabbit_comment
+        comment = {
+            "user": {"login": "coderabbitai[bot]"},
+            "position": 5,
+            "commit_id": "abc123",
+            "body": "Avoid `items[x]` here.",
+        }
+        assert _is_active_coderabbit_comment(comment, ["coderabbitai[bot]"], head_sha="abc123") is True
+
 
 # ===================================================================
 # fetch_pr_health
@@ -287,6 +321,22 @@ class TestFetchPRHealth:
         assert health.has_coderabbit_comments is False
         assert health.health_indicator == "safe_to_merge"
 
+    @pytest.mark.parametrize("conclusions", [("timed_out",), ("success", "timed_out")])
+    def test_timed_out_check_blocks_approved_pr(self, conclusions: tuple[str, ...]) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_review_threads.return_value = []
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": result} for result in conclusions
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+
+        assert health is not None
+        assert health.ci_status == "failing"
+        assert health.health_indicator == "blocked"
+
     def test_not_found(self) -> None:
         """PR not found returns None."""
         adapter = MagicMock()
@@ -308,6 +358,54 @@ class TestFetchPRHealth:
         assert health is not None
         assert health.ci_status == "failing"
         assert health.health_indicator == "blocked"
+
+    def test_failed_reviews_read_returns_unavailable_health(self) -> None:
+        """When get_pull_request_reviews returns None (failed), fetch_pr_health marks data_unavailable."""
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = None
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+        assert health.review_state == "unknown"
+
+    def test_incomplete_reviews_read_returns_unavailable_health(self) -> None:
+        """When get_pull_request_reviews returns an incomplete list, fetch_pr_health marks data_unavailable."""
+        from ghdcbot.adapters.github.rest import ReviewList
+
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = ReviewList(
+            [{"state": "APPROVED"}], incomplete=True
+        )
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
+    def test_successful_empty_reviews_returns_awaiting_review(self) -> None:
+        """When get_pull_request_reviews returns [] (successful empty read), review_state is awaiting_review."""
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = []
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.review_state == "awaiting_review"
+        assert health.approved_count == 0
+        assert health.changes_requested_count == 0
+        assert health.health_indicator == "needs_attention"
 
     def test_coderabbit_comments_detected(self) -> None:
         adapter = MagicMock()
@@ -357,6 +455,20 @@ class TestFetchPRHealth:
         assert health is not None
         assert health.mergeable is False
         assert health.health_indicator == "blocked"
+
+    def test_mergeable_unknown_needs_attention(self) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data(mergeable=None)
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.mergeable is None
+        assert health.health_indicator == "needs_attention"
 
     def test_draft_pr(self) -> None:
         adapter = MagicMock()
@@ -511,6 +623,38 @@ class TestFetchPRHealth:
         adapter.get_pull_request_review_threads.assert_called_once_with("org", "my-repo", 7)
         adapter.get_pull_request_review_comments.assert_called_once_with("org", "my-repo", 7)
 
+    def test_review_threads_graphql_incomplete_or_truncated_returns_unavailable_health(self) -> None:
+        """When get_pull_request_review_threads returns an incomplete or truncated list, health is marked unavailable."""
+        from ghdcbot.adapters.github.rest import ReviewThreadList
+
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        # Incomplete threads list
+        adapter.get_pull_request_review_threads.return_value = ReviewThreadList(
+            [{"is_resolved": True, "is_outdated": False, "authors": ["coderabbitai"]}],
+            incomplete=True,
+        )
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
+        # Truncated threads list
+        adapter.get_pull_request_review_threads.return_value = ReviewThreadList(
+            [{"is_resolved": True, "is_outdated": False, "authors": ["coderabbitai"]}],
+            truncated=True,
+        )
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
     def test_review_threads_graphql_fallback_when_threads_raise(self) -> None:
         """When get_pull_request_review_threads raises an exception, falls back to REST comments."""
         adapter = MagicMock()
@@ -619,11 +763,13 @@ class TestReviewThreadsGraphQLAdapter:
             "is_resolved": False,
             "is_outdated": False,
             "authors": ["dev1", "coderabbitai[bot]"],
+            "comment_ids": [],
         }
         assert threads[1] == {
             "is_resolved": True,
             "is_outdated": False,
             "authors": ["coderabbitai"],
+            "comment_ids": [],
         }
         assert mock_client.post.call_count == 3
 
@@ -720,6 +866,7 @@ class TestReviewThreadsGraphQLAdapter:
                 "is_resolved": False,
                 "is_outdated": False,
                 "authors": ["coderabbitai[bot]"],
+                "comment_ids": [],
             }
         ]
 
@@ -857,6 +1004,7 @@ class TestFetchAllOpenPRHealth:
     def test_pagination_skip(self) -> None:
         """skip parameter skips the first N PRs."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "a", "number": 1},
             {"repo": "b", "number": 2},
@@ -874,6 +1022,7 @@ class TestFetchAllOpenPRHealth:
     def test_max_prs_cap(self) -> None:
         """At most max_prs are returned."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         prs = [{"repo": f"repo-{i}", "number": i} for i in range(10)]
         adapter.list_open_pull_requests.return_value = prs
         adapter.get_pull_request.return_value = _make_pr_data()
@@ -885,8 +1034,118 @@ class TestFetchAllOpenPRHealth:
         assert total == 10
         assert len(results) == 3
 
+    def test_snapshot_is_reused_across_30_pr_batches(self) -> None:
+        """One snapshot preserves all 30 PRs even if the live list changes."""
+        prs = [{"repo": "repo", "number": i} for i in range(1, 31)]
+        adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
+        adapter.list_open_pull_requests.return_value = prs
+        adapter.get_pull_request.side_effect = lambda _owner, repo, number: _make_pr_data(
+            repo=repo,
+            number=number,
+            state="closed" if number == 26 else "open",
+        )
+        adapter.get_pull_request_reviews.return_value = []
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        snapshot: list[dict] = []
+        batch_1, total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=0,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=False,
+        )
+
+        adapter.list_open_pull_requests.return_value = prs[1:]
+
+        batch_2, total_2 = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=25,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=True,
+        )
+
+        all_results = batch_1 + batch_2
+        assert adapter.list_open_pull_requests.call_count == 1
+        assert total == 30
+        assert total_2 == 30
+        assert len(batch_1) == 25
+        assert len(batch_2) == 5
+        assert {status.number for status in all_results} == set(range(1, 31))
+
+    def test_snapshot_respects_smaller_and_exact_batch_boundaries(self) -> None:
+        """Smaller lists stay single-batch and 25 PRs do not trigger an empty batch."""
+        adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
+        prs = [{"repo": "repo", "number": i} for i in range(1, 26)]
+        adapter.list_open_pull_requests.return_value = prs
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = []
+        adapter.get_pull_request_check_runs.return_value = []
+        adapter.get_pull_request_review_comments.return_value = []
+
+        snapshot: list[dict] = []
+        results, total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=0,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=False,
+        )
+        empty_results, empty_total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=25,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=True,
+        )
+
+        assert adapter.list_open_pull_requests.call_count == 1
+        assert total == 25
+        assert len(results) == 25
+        assert empty_results == []
+        assert empty_total == 25
+
+    def test_empty_snapshot_is_listed_once_and_reused(self) -> None:
+        """An empty snapshot is populated once, then reused across repeated calls."""
+        adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
+        adapter.list_open_pull_requests.return_value = []
+        snapshot: list[dict] = []
+
+        first_results, first_total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=0,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=False,
+        )
+        second_results, second_total = fetch_all_open_pr_health(
+            adapter,
+            "org",
+            max_prs=25,
+            skip=25,
+            open_pr_snapshot=snapshot,
+            open_pr_snapshot_initialized=True,
+        )
+
+        assert adapter.list_open_pull_requests.call_count == 1
+        assert first_results == []
+        assert first_total == 0
+        assert second_results == []
+        assert second_total == 0
+
     def test_empty_org(self) -> None:
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = []
 
         results, total = fetch_all_open_pr_health(adapter, "org")
@@ -896,6 +1155,7 @@ class TestFetchAllOpenPRHealth:
     def test_individual_pr_failure_skipped(self) -> None:
         """If one PR fails, others still succeed."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "a", "number": 1},
             {"repo": "b", "number": 2},
@@ -922,6 +1182,7 @@ class TestFetchAllOpenPRHealth:
     def test_repo_filter_case_insensitive(self) -> None:
         """Repo filter is case-insensitive and strips whitespace."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "Gitcord-Bot", "number": 1},
             {"repo": "Other-Repo", "number": 2},
@@ -984,6 +1245,23 @@ class TestFormatSinglePRStatus:
         assert "Changes Requested" in result
         assert "Blocked" in result
 
+    def test_unknown_mergeable_format(self) -> None:
+        h = _make_health(
+            ci_status="passing",
+            mergeable=None,
+            review_state="approved",
+            has_coderabbit_comments=False,
+        )
+        result = format_single_pr_status(h, "org")
+
+        assert "**Mergeable:** Unknown" in result
+        assert "Needs Attention" in result
+        assert "Safe to Merge" not in result
+
+        all_text = "\n".join(format_all_pr_status([h], "org", skip=0, total=1))
+        assert "safe to merge" not in all_text.lower()
+        assert "1 need attention" in all_text
+
     def test_draft_format(self) -> None:
         h = _make_health(is_draft=True)
         result = format_single_pr_status(h, "org")
@@ -1018,6 +1296,17 @@ class TestFormatAllPRStatus:
         msgs = format_all_pr_status([], "org", skip=0, total=0)
         assert len(msgs) == 1
         assert "No open PRs" in msgs[0]
+
+        msgs_zero_all = format_all_pr_status([], "org", skip=0, total=0, total_all=0)
+        assert len(msgs_zero_all) == 1
+        assert "No open PRs" in msgs_zero_all[0]
+
+    def test_empty_health_load_failure_with_positive_total_all(self) -> None:
+        msgs = format_all_pr_status([], "org", skip=0, total=0, total_all=5)
+        assert len(msgs) == 1
+        assert "5 open PRs" in msgs[0]
+        assert "could not be loaded" in msgs[0]
+        assert "retry" in msgs[0].lower()
 
     def test_empty_out_of_range(self) -> None:
         msgs = format_all_pr_status([], "org", skip=50, total=30)
@@ -2110,6 +2399,80 @@ class TestRepoRecommendationAndAutocomplete:
         assert "Bug in context engine" in msg
         assert "Closed 🔴" in msg
 
+    @pytest.mark.asyncio
+    async def test_pr_status_modal_reports_unavailable_not_missing_when_reviews_fail(self) -> None:
+        """When reviews read fails on an existing PR, PRStatusModal reports Unavailable (never 'not found')."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from ghdcbot.bot import PRStatusModal
+        from ghdcbot.config.models import (
+            BotConfig,
+            DiscordConfig,
+            GitHubConfig,
+            RepoFilterConfig,
+            RuntimeConfig,
+        )
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                repos=RepoFilterConfig(mode="allow", names=["Knowledge-Agent"]),
+            ),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        mock_github = MagicMock()
+        mock_github.get_pull_request.return_value = _make_pr_data(number=42)
+        mock_github.get_pull_request_reviews.return_value = None
+        mock_github.get_pull_request_check_runs.return_value = []
+
+        modal = PRStatusModal(repo="Knowledge-Agent", config=cfg, github_adapter=mock_github)
+        modal.pr_number._value = "42"
+
+        mock_interaction = MagicMock()
+        mock_interaction.user.id = 999
+        mock_interaction.response.defer = AsyncMock()
+        mock_interaction.followup.send = AsyncMock()
+
+        await modal.on_submit(mock_interaction)
+
+        mock_interaction.followup.send.assert_awaited_once()
+        msg = mock_interaction.followup.send.call_args[0][0]
+        assert "not found or inaccessible" not in msg
+        assert "Unavailable" in msg
+        assert "Knowledge-Agent#42" in msg
+
+    def test_rest_comments_fallback_none_marks_data_unavailable(self) -> None:
+        """When GraphQL threads fail and REST review comments also return None, health is unavailable."""
+        from ghdcbot.adapters.github.rest import GitHubPaginationError, GitHubRestAdapter
+
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_threads.return_value = None
+        adapter.get_pull_request_review_comments.return_value = None
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.data_unavailable is True
+        assert health.health_indicator == "unavailable"
+
+        # Adapter returns None on GitHubPaginationError and [] on empty success
+        rest_adapter = GitHubRestAdapter("token", "org", "https://api.github.com")
+        rest_adapter._paginate = MagicMock(side_effect=GitHubPaginationError("boom"))  # type: ignore[method-assign]
+        assert rest_adapter.get_pull_request_review_comments("org", "my-repo", 7) is None
+        rest_adapter._paginate = MagicMock(return_value=iter([]))  # type: ignore[method-assign]
+        assert rest_adapter.get_pull_request_review_comments("org", "my-repo", 7) == []
+
 
 # ===================================================================
 # /pr-status view: per-user cooldown on button and modal fetches
@@ -2280,3 +2643,469 @@ async def test_repo_suggestions_without_discovery_support() -> None:
 
     config = {"github": {"repos": {"mode": "allow", "names": ["configured"]}}}
     assert await get_repo_suggestions(config, object(), "conf") == ["configured"]
+
+
+# ===================================================================
+# PR status UI navigation, interactive filtering, and dropdown tests
+# ===================================================================
+
+
+class TestPRStatusUINavigation:
+    def test_format_all_pr_status_with_health_filter(self) -> None:
+        statuses = [
+            _make_health(repo="repo1", number=1, ci_status="failing"),
+            _make_health(repo="repo2", number=2, review_state="approved"),
+            _make_health(repo="repo3", number=3, ci_status="failing"),
+        ]
+        msgs = format_all_pr_status(statuses, "org", skip=0, total=3, filter_health="blocked")
+        combined = "\n".join(msgs)
+
+        assert "Filtered: 🔴 Blocked" in combined
+        assert "Showing 2 of 3 open PRs" in combined
+        assert "2 blocked" in combined
+        assert "1 safe to merge" in combined
+        assert "repo1#1" in combined
+        assert "repo3#3" in combined
+        assert "repo2#2" not in combined
+
+    def test_format_all_pr_status_clickable_markdown_link(self) -> None:
+        statuses = [
+            _make_health(
+                repo="my-repo",
+                number=42,
+                title="Super feature",
+                html_url="https://github.com/org/my-repo/pull/42",
+            )
+        ]
+        msgs = format_all_pr_status(statuses, "org", skip=0, total=1)
+        combined = "\n".join(msgs)
+
+        assert "[my-repo#42](<https://github.com/org/my-repo/pull/42>)" in combined
+        assert "Super feature" in combined
+        assert "> CI ✅ · Reviews ✅" in combined
+
+    @pytest.mark.asyncio
+    async def test_pr_status_view_components_and_dropdown(self) -> None:
+        import discord
+
+        from ghdcbot.pr_status_dashboard import PRSelectDropdown, PRStatusView
+
+        cfg = MagicMock()
+        cfg.github.org = "org"
+        view = PRStatusView("my-repo", cfg, MagicMock())
+        view.statuses = [
+            _make_health(repo="my-repo", number=10, ci_status="failing"),
+            _make_health(repo="my-repo", number=20, review_state="approved"),
+        ]
+        view.total = 2
+        view._build_components()
+
+        dropdowns = [c for c in view.children if isinstance(c, PRSelectDropdown)]
+        assert len(dropdowns) == 1
+        assert len(dropdowns[0].options) == 2
+        assert dropdowns[0].options[0].value == "my-repo:10"
+        assert dropdowns[0].options[1].value == "my-repo:20"
+
+        buttons = [c for c in view.children if isinstance(c, discord.ui.Button)]
+        labels = [b.label for b in buttons if b.label]
+        assert any("All" in lbl for lbl in labels)
+        assert any("Blocked" in lbl for lbl in labels)
+        assert any("Safe" in lbl for lbl in labels)
+        assert any("Refresh" in lbl for lbl in labels)
+        assert any("Custom PR #" in lbl for lbl in labels)
+
+    @pytest.mark.asyncio
+    async def test_pr_select_dropdown_callback_displays_details(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from ghdcbot.pr_status_dashboard import PRDetailView, PRSelectDropdown, PRStatusView
+
+        cfg = MagicMock()
+        cfg.github.org = "org"
+        view = PRStatusView("my-repo", cfg, MagicMock())
+        status = _make_health(repo="my-repo", number=10, ci_status="failing")
+        view.statuses = [status]
+        view.total = 1
+        view._build_components()
+
+        dropdown = next(c for c in view.children if isinstance(c, PRSelectDropdown))
+        dropdown._values = [dropdown.options[0].value]
+
+        interaction = MagicMock()
+        interaction.response.edit_message = AsyncMock()
+
+        await dropdown.callback(interaction)
+
+        interaction.response.edit_message.assert_awaited_once()
+        kwargs = interaction.response.edit_message.call_args.kwargs
+        embed = kwargs.get("embed")
+        text = embed.title if embed else kwargs.get("content", "")
+        assert "my-repo#10" in text
+        assert isinstance(kwargs["view"], PRDetailView)
+
+    @pytest.mark.asyncio
+    async def test_pr_detail_view_back_to_dashboard(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from ghdcbot.pr_status_dashboard import PRDetailView, PRStatusView
+
+        cfg = MagicMock()
+        cfg.github.org = "org"
+        view = PRStatusView("my-repo", cfg, MagicMock())
+        status = _make_health(repo="my-repo", number=10, ci_status="failing")
+        view.statuses = [status]
+        view.total = 1
+        view._build_components()
+
+        detail_view = PRDetailView(status, view)
+        interaction = MagicMock()
+        interaction.response.edit_message = AsyncMock()
+
+        await detail_view._on_back(interaction)
+
+        interaction.response.edit_message.assert_awaited_once()
+        kwargs = interaction.response.edit_message.call_args.kwargs
+        embed = kwargs.get("embed")
+        text = embed.title if embed else kwargs.get("content", "")
+        assert "PR Status Dashboard" in text
+        assert kwargs["view"] is view
+
+    @pytest.mark.asyncio
+    async def test_filter_button_in_memory_toggle(self) -> None:
+        from unittest.mock import AsyncMock
+
+        import discord
+
+        from ghdcbot.pr_status_dashboard import PRStatusView
+
+        cfg = MagicMock()
+        cfg.github.org = "org"
+        view = PRStatusView("my-repo", cfg, MagicMock())
+        view.statuses = [
+            _make_health(repo="my-repo", number=10, ci_status="failing"),
+            _make_health(repo="my-repo", number=20, review_state="approved"),
+        ]
+        view.total = 2
+        view.display_skip = 1
+        view._build_components()
+
+        blocked_button = next(
+            c for c in view.children if isinstance(c, discord.ui.Button) and "Blocked" in (c.label or "")
+        )
+
+        interaction = MagicMock()
+        interaction.response.edit_message = AsyncMock()
+
+        await blocked_button.callback(interaction)
+
+        assert view.active_filter == "blocked"
+        assert view.display_skip == 0
+        interaction.response.edit_message.assert_awaited_once()
+        kwargs = interaction.response.edit_message.call_args.kwargs
+        embed = kwargs.get("embed")
+        assert "Filtered: 🔴 Blocked" in embed.title
+        assert "my-repo#10" in embed.description
+        assert "my-repo#20" not in embed.description
+
+        # Clicking Blocked again toggles filter back off
+        blocked_button_active = next(
+            c for c in view.children if isinstance(c, discord.ui.Button) and "Blocked" in (c.label or "")
+        )
+        interaction2 = MagicMock()
+        interaction2.response.edit_message = AsyncMock()
+        await blocked_button_active.callback(interaction2)
+        assert view.active_filter is None
+
+    @pytest.mark.asyncio
+    async def test_pr_status_cmd_initial_card_and_show_all(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import discord
+
+        from ghdcbot.bot import run_bot
+        from ghdcbot.config.models import BotConfig, DiscordConfig, GitHubConfig, RuntimeConfig
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(org="test-org"),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        captured = []
+        orig_tree_init = discord.app_commands.CommandTree.__init__
+
+        def mock_tree_init(tree_self: Any, client: Any) -> None:
+            captured.append(tree_self)
+            orig_tree_init(tree_self, client)
+
+        with (
+            patch("ghdcbot.bot.load_config", return_value=cfg),
+            patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+            patch("ghdcbot.bot.build_adapter"),
+            patch("ghdcbot.bot.GitHubIdentityReader"),
+            patch("ghdcbot.bot.IdentityLinkService"),
+            patch("ghdcbot.bot.SocialProfileService"),
+            patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+            patch("discord.Client.run", side_effect=SystemExit(0)),
+        ):
+            try:
+                run_bot("dummy.yaml")
+            except SystemExit:
+                pass
+
+        pr_status_cmd = next(
+            c for c in captured[0].get_commands(guild=discord.Object(id=123)) if c.name == "pr-status"
+        )
+
+        interaction = MagicMock()
+        interaction.response.send_message = AsyncMock()
+        interaction.original_response = AsyncMock()
+
+        await pr_status_cmd.callback(interaction, repo="test-repo", pr_number=None)
+        interaction.response.send_message.assert_awaited_once()
+        _, kwargs = interaction.response.send_message.await_args
+        assert isinstance(kwargs.get("embed"), discord.Embed)
+        initial_view = kwargs.get("view")
+        assert initial_view is not None
+
+        buttons = [item for item in initial_view.children if isinstance(item, discord.ui.Button)]
+        assert any(b.label == "Show All Open PRs" for b in buttons)
+        assert any(b.label == "Check Specific PR" for b in buttons)
+
+        with patch.object(initial_view, "_send_dashboard", new_callable=AsyncMock) as mock_send:
+            await initial_view.show_all(interaction)
+            mock_send.assert_awaited_once_with(interaction, skip=0)
+
+    @pytest.mark.asyncio
+    async def test_pr_status_cmd_with_pr_number(self, pr_status_guard) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import discord
+
+        from ghdcbot.bot import run_bot
+        from ghdcbot.config.models import BotConfig, DiscordConfig, GitHubConfig, RuntimeConfig
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(org="test-org"),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        captured = []
+        orig_tree_init = discord.app_commands.CommandTree.__init__
+
+        def mock_tree_init(tree_self: Any, client: Any) -> None:
+            captured.append(tree_self)
+            orig_tree_init(tree_self, client)
+
+        with (
+            patch("ghdcbot.bot.load_config", return_value=cfg),
+            patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+            patch("ghdcbot.bot.build_adapter"),
+            patch("ghdcbot.bot.GitHubIdentityReader"),
+            patch("ghdcbot.bot.IdentityLinkService"),
+            patch("ghdcbot.bot.SocialProfileService"),
+            patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+            patch("discord.Client.run", side_effect=SystemExit(0)),
+        ):
+            try:
+                run_bot("dummy.yaml")
+            except SystemExit:
+                pass
+
+        pr_status_cmd = next(
+            c for c in captured[0].get_commands(guild=discord.Object(id=123)) if c.name == "pr-status"
+        )
+
+        # Invalid non-positive PR number rejected before claiming fetch guard
+        bad_interaction = MagicMock()
+        bad_interaction.user.id = 999
+        bad_interaction.response.send_message = AsyncMock()
+        await pr_status_cmd.callback(bad_interaction, repo="test-repo", pr_number=0)
+        bad_interaction.response.send_message.assert_awaited_once()
+        assert "positive integer" in bad_interaction.response.send_message.call_args.args[0]
+
+        interaction = MagicMock()
+        interaction.user.id = 999
+        interaction.response.defer = AsyncMock()
+
+        with patch("ghdcbot.bot.PRStatusModal._lookup", new_callable=AsyncMock) as mock_lookup:
+            await pr_status_cmd.callback(interaction, repo="test-repo", pr_number=141)
+            mock_lookup.assert_awaited_once_with(interaction, 141, use_embed=True)
+        assert pr_status_guard._pr_status_in_flight == set()
+
+    @pytest.mark.asyncio
+    async def test_pr_status_cmd_landing_rejects_disallowed_repo(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import discord
+
+        from ghdcbot.bot import run_bot
+        from ghdcbot.config.models import (
+            BotConfig,
+            DiscordConfig,
+            GitHubConfig,
+            RepoFilterConfig,
+            RuntimeConfig,
+        )
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                repos=RepoFilterConfig(mode="allow", names=["allowed-repo"]),
+            ),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        captured = []
+        orig_tree_init = discord.app_commands.CommandTree.__init__
+
+        def mock_tree_init(tree_self: Any, client: Any) -> None:
+            captured.append(tree_self)
+            orig_tree_init(tree_self, client)
+
+        with (
+            patch("ghdcbot.bot.load_config", return_value=cfg),
+            patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+            patch("ghdcbot.bot.build_adapter"),
+            patch("ghdcbot.bot.GitHubIdentityReader"),
+            patch("ghdcbot.bot.IdentityLinkService"),
+            patch("ghdcbot.bot.SocialProfileService"),
+            patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+            patch("discord.Client.run", side_effect=SystemExit(0)),
+        ):
+            try:
+                run_bot("dummy.yaml")
+            except SystemExit:
+                pass
+
+        pr_status_cmd = next(
+            c for c in captured[0].get_commands(guild=discord.Object(id=123)) if c.name == "pr-status"
+        )
+
+        interaction = MagicMock()
+        interaction.response.send_message = AsyncMock()
+
+        await pr_status_cmd.callback(interaction, repo="secret-repo", pr_number=None)
+        interaction.response.send_message.assert_awaited_once()
+        msg = interaction.response.send_message.call_args.args[0]
+        assert "not allowed" in msg
+        assert "secret-repo" in msg
+        assert interaction.response.send_message.call_args.kwargs["ephemeral"] is True
+
+    @pytest.mark.asyncio
+    async def test_pr_status_cmd_with_pr_number_sends_single_pr_embed_and_fallback(
+        self, pr_status_guard
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import discord
+
+        from ghdcbot.bot import run_bot
+        from ghdcbot.config.models import (
+            BotConfig,
+            DiscordConfig,
+            GitHubConfig,
+            RepoFilterConfig,
+            RuntimeConfig,
+        )
+
+        cfg = BotConfig(
+            runtime=RuntimeConfig(
+                data_dir="./data",
+                github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+                discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+                storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+            ),
+            github=GitHubConfig(
+                org="test-org",
+                repos=RepoFilterConfig(mode="allow", names=["test-repo"]),
+            ),
+            discord=DiscordConfig(guild_id="123", token="fake"),
+        )
+
+        captured = []
+        orig_tree_init = discord.app_commands.CommandTree.__init__
+
+        def mock_tree_init(tree_self: Any, client: Any) -> None:
+            captured.append(tree_self)
+            orig_tree_init(tree_self, client)
+
+        with (
+            patch("ghdcbot.bot.load_config", return_value=cfg),
+            patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+            patch("ghdcbot.bot.build_adapter"),
+            patch("ghdcbot.bot.GitHubIdentityReader"),
+            patch("ghdcbot.bot.IdentityLinkService"),
+            patch("ghdcbot.bot.SocialProfileService"),
+            patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+            patch("discord.Client.run", side_effect=SystemExit(0)),
+        ):
+            try:
+                run_bot("dummy.yaml")
+            except SystemExit:
+                pass
+
+        pr_status_cmd = next(
+            c for c in captured[0].get_commands(guild=discord.Object(id=123)) if c.name == "pr-status"
+        )
+
+        health = _make_health(
+            repo="test-repo",
+            number=141,
+            title="Fix [link](https://evil.example) @everyone",
+            ci_status="passing",
+            review_state="approved",
+        )
+
+        # Primary path: sends single-PR embed
+        interaction = MagicMock()
+        interaction.user.id = 1001
+        interaction.response.defer = AsyncMock()
+        interaction.followup.send = AsyncMock()
+
+        with patch("ghdcbot.bot.fetch_pr_health", return_value=health):
+            await pr_status_cmd.callback(interaction, repo="test-repo", pr_number=141)
+
+        interaction.followup.send.assert_awaited_once()
+        kwargs = interaction.followup.send.call_args.kwargs
+        embed = kwargs["embed"]
+        assert isinstance(embed, discord.Embed)
+        assert "test-repo#141" in embed.title
+        assert "@everyone" not in embed.description
+        assert "@\u200beveryone" in embed.description
+        assert "](https://evil.example)" not in embed.description
+        assert kwargs["ephemeral"] is True
+
+        # Fallback path: embed send fails -> plain text with suppress_embeds=True
+        pr_status_guard._pr_status_last_fetch.clear()
+        interaction_fb = MagicMock()
+        interaction_fb.user.id = 1001
+        interaction_fb.response.defer = AsyncMock()
+        interaction_fb.followup.send = AsyncMock(side_effect=[RuntimeError("embed fail"), None])
+
+        with patch("ghdcbot.bot.fetch_pr_health", return_value=health):
+            await pr_status_cmd.callback(interaction_fb, repo="test-repo", pr_number=141)
+
+        assert interaction_fb.followup.send.await_count == 2
+        fb_call = interaction_fb.followup.send.call_args_list[1]
+        assert fb_call.kwargs["ephemeral"] is True
+        assert fb_call.kwargs["suppress_embeds"] is True
+        assert "test-repo#141" in fb_call.args[0]
+        assert "@everyone" not in fb_call.args[0]

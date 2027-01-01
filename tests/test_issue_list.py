@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from ghdcbot.engine.issue_list import (
+    _chunk_message_lines,
     clamp_issue_limit,
     filter_open_issues,
     format_issue_list_messages,
@@ -12,6 +15,163 @@ from ghdcbot.engine.issue_list import (
     normalize_issue_labels,
     resolve_repo_for_issue,
 )
+
+
+def test_chunk_message_lines_reproduced_character_limit():
+    messages = _chunk_message_lines(["A" * 100, "B" * 1890], max_chars=1900)
+
+    assert len(messages) == 2
+    assert len(messages[0]) == 100
+    assert messages[1] == "B" * 1890
+    assert len(messages[1]) <= 1900
+
+
+def test_chunk_message_lines_full_chunk_preserves_continuation_marker():
+    messages = _chunk_message_lines(["A" * 1900, "", "B"], max_chars=1900)
+
+    assert messages == ["A" * 1900, "*(continued)*\nB"]
+    assert all(len(message) <= 1900 for message in messages)
+
+
+def test_chunk_message_lines_multiple_blank_separators_preserve_marker():
+    messages = _chunk_message_lines(
+        ["A" * 1900, "", "", "B"],
+        max_chars=1900,
+    )
+
+    assert messages == ["A" * 1900, "*(continued)*\nB"]
+    assert all(message != "*(continued)*" for message in messages)
+    assert all(len(message) <= 1900 for message in messages)
+
+
+def test_chunk_message_lines_preserves_interior_blank_line():
+    messages = _chunk_message_lines(["header", "", "issue"], max_chars=100)
+
+    assert messages == ["header\n\nissue"]
+
+
+def test_format_issue_list_messages_preserves_blank_lines_between_entries():
+    issues = [
+        {
+            "number": 1,
+            "title": "First",
+            "html_url": "https://github.com/org/repo/issues/1",
+            "state": "open",
+            "user": {"login": "alice"},
+            "comments": 0,
+            "labels": [],
+        },
+        {
+            "number": 2,
+            "title": "Second",
+            "html_url": "https://github.com/org/repo/issues/2",
+            "state": "open",
+            "user": {"login": "bob"},
+            "comments": 0,
+            "labels": [],
+        },
+    ]
+
+    messages = format_issue_list_messages(issues, org="org", repo="repo", limit=2)
+
+    assert len(messages) == 1
+    assert "\n\n• [#1]" in messages[0]
+    assert "\n\n• [#2]" in messages[0]
+
+
+def test_chunk_message_lines_continuation_marker_close_to_boundary():
+    messages = _chunk_message_lines(["A" * 14, "BB"], max_chars=16)
+
+    assert len(messages) == 2
+    assert messages[1].startswith("*(continued)*")
+    assert len(messages[1]) == 16
+    assert messages[1].endswith("BB")
+    assert messages[1] != "*(continued)*"
+
+
+def test_chunk_message_lines_truncates_individually_long_line():
+    messages = _chunk_message_lines(["A" * 30], max_chars=20)
+
+    assert messages == ["A" * 19 + "…"]
+
+
+def test_chunk_message_lines_multiple_chunks():
+    messages = _chunk_message_lines(
+        ["A" * 20, "B" * 20, "C" * 20],
+        max_chars=30,
+    )
+
+    assert len(messages) == 3
+    assert messages[0] == "A" * 20
+    assert messages[1] == "B" * 20
+    assert messages[2] == "C" * 20
+    assert all(message != "*(continued)*" for message in messages)
+    assert all(len(message) <= 30 for message in messages)
+
+
+def test_chunk_message_lines_discards_blank_at_chunk_boundary():
+    messages = _chunk_message_lines(
+        ["A" * 20, "", "B" * 20],
+        max_chars=30,
+    )
+
+    assert len(messages) == 2
+    assert messages == ["A" * 20, "B" * 20]
+    assert all(message != "*(continued)*" for message in messages)
+    assert all(len(message) <= 30 for message in messages)
+
+
+def test_chunk_message_lines_skips_empty_lines_without_marker_only_chunk():
+    messages = _chunk_message_lines(
+        ["A" * 20, "B" * 20, ""],
+        max_chars=30,
+    )
+
+    assert len(messages) == 2
+    assert "A" * 20 in messages[0]
+    assert "B" * 20 in messages[1]
+    assert all(message != "*(continued)*" for message in messages)
+    assert all(len(message) <= 30 for message in messages)
+
+
+def test_chunk_message_lines_never_exceeds_custom_limit():
+    cases = [
+        ([], 20),
+        (["A" * 100, "B" * 1890], 1900),
+        (["A" * 50, "B" * 50, "C" * 50], 30),
+        (["A" * 20], 1),
+        (["A" * 20, "B" * 20], 14),
+        (["A", "B", "C"], 5),
+    ]
+
+    for lines, max_chars in cases:
+        messages = _chunk_message_lines(lines, max_chars=max_chars)
+        assert all(len(message) <= max_chars for message in messages)
+
+
+def test_chunk_message_lines_continuation_marker_uses_available_space():
+    messages = _chunk_message_lines(["A" * 14, "", "BB"], max_chars=16)
+
+    assert messages == ["A" * 14, "*(continued)*\nBB"]
+    assert all(len(message) <= 16 for message in messages)
+
+
+@pytest.mark.parametrize("max_chars", [0, -1])
+def test_chunk_message_lines_rejects_non_positive_limit(max_chars):
+    with pytest.raises(ValueError, match="max_chars must be at least 1"):
+        _chunk_message_lines(["A"], max_chars=max_chars)
+
+
+def test_chunk_message_lines_supports_one_character_limit():
+    assert _chunk_message_lines(["AA", "BB"], max_chars=1) == ["…", "…"]
+
+
+def test_chunk_message_lines_supports_normal_positive_limit():
+    messages = _chunk_message_lines(["alpha", "beta", "gamma"], max_chars=12)
+
+    assert len(messages) == 2
+    assert messages == ["alpha\nbeta", "gamma"]
+    assert all(len(message) <= 12 for message in messages)
 
 
 def test_clamp_issue_limit():
@@ -778,3 +938,148 @@ def test_issue_cmd_passes_label_and_unassigned_filters() -> None:
     assert sent_text == (
         "No open issues found in **Devr.AI** with label **good first issue,bug** and no assignee."
     )
+
+
+def test_resolve_repo_for_issue_falls_back_to_parent_channel_in_thread(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import discord
+
+    from ghdcbot.bot import run_bot
+    from ghdcbot.engine.issue_list import resolve_repo_for_issue
+
+    cfg = SimpleNamespace(
+        github=SimpleNamespace(repos=SimpleNamespace(mode="allow", names=["repo-a", "repo-b"])),
+        discord=SimpleNamespace(pr_open_channels={"repo-a": "111222333"}),
+    )
+
+    resolved, err = resolve_repo_for_issue(
+        cfg,
+        channel_id="999888777",
+        channel_name="bug-discussion",
+        parent_channel_id="111222333",
+        parent_channel_name="general",
+    )
+    assert err is None
+    assert resolved == "repo-a"
+
+    resolved_by_name, err_by_name = resolve_repo_for_issue(
+        cfg,
+        channel_id="999888777",
+        channel_name="bug-discussion",
+        parent_channel_id="444555666",
+        parent_channel_name="repo-b",
+    )
+    assert err_by_name is None
+    assert resolved_by_name == "repo-b"
+
+    # End-to-end check through /issue slash command callback inside a Discord thread
+    captured_tree = None
+    mock_client = MagicMock()
+    mock_client.event = MagicMock(return_value=lambda f: f)
+    mock_client.run = MagicMock()
+    mock_tree = MagicMock()
+
+    def _capture_tree(client):
+        nonlocal captured_tree
+        captured_tree = mock_tree
+        return mock_tree
+
+    commands_by_name = {}
+
+    def _fake_command(**kwargs):
+        def _decorator(fn):
+            cmd = MagicMock()
+            cmd.callback = fn
+            cmd.autocomplete = lambda param: (lambda afn: afn)
+            commands_by_name[kwargs.get("name")] = cmd
+            return cmd
+        return _decorator
+
+    mock_tree.command = _fake_command
+
+    mock_gh = MagicMock()
+    mock_gh.list_repo_open_issues.return_value = []
+
+    bot_cfg = SimpleNamespace(
+        runtime=SimpleNamespace(
+            github_adapter="github_rest",
+            discord_adapter="discord_api",
+            storage_adapter="sqlite",
+            data_dir=".",
+            log_level="INFO",
+            mode="active",
+        ),
+        github=SimpleNamespace(
+            org="test-org",
+            token="tok",
+            api_base="https://api.github.com",
+            repos=SimpleNamespace(mode="allow", names=["repo-a", "repo-b"]),
+        ),
+        discord=SimpleNamespace(
+            token="dtok",
+            guild_id="123456",
+            pr_open_channels={"repo-a": "111222333"},
+        ),
+        identity=None,
+    )
+
+    monkeypatch.setattr("ghdcbot.bot.load_config", lambda _: bot_cfg)
+    monkeypatch.setattr("ghdcbot.bot.configure_logging", lambda _: None)
+    monkeypatch.setattr("ghdcbot.bot.resolve_github_token", lambda **_: "tok")
+    monkeypatch.setattr(
+        "ghdcbot.bot.build_adapter",
+        lambda name, **_: mock_gh if name == "github_rest" else MagicMock(),
+    )
+    monkeypatch.setattr("ghdcbot.bot.discord.Client", lambda **_: mock_client)
+    monkeypatch.setattr("ghdcbot.bot.app_commands.CommandTree", _capture_tree)
+
+    run_bot("dummy.yaml")
+    issue_cmd = commands_by_name["issue"]
+
+    mock_interaction = MagicMock(spec=discord.Interaction)
+    mock_interaction.user = MagicMock(id=999)
+    mock_interaction.channel_id = 999888777
+    mock_interaction.channel = SimpleNamespace(
+        id=999888777,
+        name="bug-discussion",
+        parent_id=111222333,
+        parent=SimpleNamespace(name="general"),
+    )
+
+    async def _defer(**kwargs):
+        return None
+
+    async def _send(*args, **kwargs):
+        return None
+
+    mock_interaction.response.defer = MagicMock(side_effect=_defer)
+    mock_interaction.followup.send = MagicMock(side_effect=_send)
+
+    asyncio.run(issue_cmd.callback(mock_interaction, limit=5))
+    mock_gh.list_repo_open_issues.assert_called_once_with("test-org", "repo-a", 5)
+
+    # Also verify uncached parent (parent is None, parent_id still populated)
+    mock_gh.list_repo_open_issues.reset_mock()
+    mock_interaction.channel = SimpleNamespace(
+        id=999888777,
+        name="bug-discussion",
+        parent_id=111222333,
+        parent=None,
+    )
+    asyncio.run(issue_cmd.callback(mock_interaction, limit=5))
+    mock_gh.list_repo_open_issues.assert_called_once_with("test-org", "repo-a", 5)
+
+    # Thread name takes precedence over parent channel ID when both match different repos
+    resolved_conflict, err_conflict = resolve_repo_for_issue(
+        cfg,
+        channel_id="999888777",
+        channel_name="repo-b",
+        parent_channel_id="111222333",
+        parent_channel_name="general",
+    )
+    assert err_conflict is None
+    assert resolved_conflict == "repo-b"
+

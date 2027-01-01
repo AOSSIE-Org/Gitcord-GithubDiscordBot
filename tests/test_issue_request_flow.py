@@ -380,6 +380,31 @@ def test_group_pending_requests_by_repo_skips_missing_owner_repo() -> None:
     assert result[0]["owner"] == "org" and result[0]["repo"] == "r1"
 
 
+def test_group_pending_requests_by_repo_mixed_naive_and_aware_timestamps() -> None:
+    """Mixed naive, UTC, and non-UTC offset timestamps normalize to UTC without TypeError."""
+    pending = [
+        {"owner": "org", "repo": "r1", "request_id": "1", "created_at": "2026-01-01T00:00:00"},
+        {"owner": "org", "repo": "r1", "request_id": "2", "created_at": "2026-01-02T00:00:00Z"},
+        {"owner": "org", "repo": "r1", "request_id": "3", "created_at": "2026-01-01T02:00:00+05:30"},
+    ]
+    result = group_pending_requests_by_repo(pending)
+    assert len(result) == 1
+    assert result[0]["count"] == 3
+    assert result[0]["oldest_created_at"] == datetime(2025, 12, 31, 20, 30, tzinfo=timezone.utc)
+
+
+def test_group_pending_requests_by_repo_mixed_naive_and_aware_datetimes() -> None:
+    """Mixed naive and aware datetime objects compare safely as UTC."""
+    pending = [
+        {"owner": "org", "repo": "r1", "request_id": "1", "created_at": datetime(2026, 1, 1, 12, 0)},
+        {"owner": "org", "repo": "r1", "request_id": "2", "created_at": datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)},
+    ]
+    result = group_pending_requests_by_repo(pending)
+    assert len(result) == 1
+    assert result[0]["count"] == 2
+    assert result[0]["oldest_created_at"] == datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
 def test_build_repo_selection_embed_required_content() -> None:
     """Repo selection embed has title and repo lines."""
     now = datetime(2025, 1, 15, tzinfo=timezone.utc)

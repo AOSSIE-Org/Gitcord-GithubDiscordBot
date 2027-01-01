@@ -10,7 +10,8 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +22,32 @@ logger = logging.getLogger(__name__)
 
 # Refresh a few minutes before GitHub's ~1h expiry.
 _TOKEN_REFRESH_SKEW_SECONDS = 120
+_TOKEN_DEADLINE_LOCAL = threading.local()
+
+
+@contextmanager
+def token_mint_deadline(timeout_seconds: float | None) -> Iterator[None]:
+    """Bound GitHub App token mint HTTP calls within the calling thread's deadline."""
+    if timeout_seconds is None:
+        yield
+        return
+    prev = getattr(_TOKEN_DEADLINE_LOCAL, "deadline", None)
+    new_deadline = time.monotonic() + max(0.0, timeout_seconds)
+    _TOKEN_DEADLINE_LOCAL.deadline = new_deadline if prev is None else min(prev, new_deadline)
+    try:
+        yield
+    finally:
+        _TOKEN_DEADLINE_LOCAL.deadline = prev
+
+
+def _remaining_mint_timeout(default: float = 30.0) -> float:
+    deadline = getattr(_TOKEN_DEADLINE_LOCAL, "deadline", None)
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError("GitHub App token mint aborted: command deadline exceeded")
+    return min(default, remaining)
 
 # One provider per (app_id, installation_id, api_base) so mint/refresh is shared.
 _provider_cache: GitHubAppTokenProvider | None = None
@@ -65,14 +92,26 @@ class GitHubAppTokenProvider:
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "GitcordApp",
         }
-        with httpx.Client(timeout=30.0) as client:
+        mint_timeout = _remaining_mint_timeout(30.0)
+        with httpx.Client(timeout=mint_timeout) as client:
             response = client.post(url, headers=headers)
         if response.status_code not in {200, 201}:
             raise RuntimeError(
                 f"GitHub App installation token failed "
                 f"(status={response.status_code}): {response.text[:300]}"
             )
-        data = response.json()
+        try:
+            data = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise RuntimeError(
+                f"GitHub App installation token response contained invalid JSON "
+                f"(status={response.status_code})"
+            ) from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(  # noqa: TRY004
+                f"GitHub App installation token response had unexpected payload type "
+                f"{type(data).__name__} (status={response.status_code})"
+            )
         token = data.get("token")
         if not token or not isinstance(token, str):
             raise RuntimeError("GitHub App installation token response missing token")
@@ -190,8 +229,22 @@ def build_github_httpx_client(
     *,
     api_base: str,
     timeout: float = 30.0,
+    allow_insecure_http: bool = False,
 ) -> httpx.Client:
     """Build an httpx client for GitHub REST (PAT string or App token getter)."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(api_base)
+    scheme = parsed.scheme.lower()
+    if scheme != "https" and not allow_insecure_http:
+        safe_host = parsed.hostname or ""
+        if ":" in safe_host and not safe_host.startswith("["):
+            safe_host = f"[{safe_host}]"
+        safe_netloc = f"{safe_host}:{parsed.port}" if parsed.port else safe_host
+        safe_target = f"{scheme}://{safe_netloc}" if (scheme or safe_netloc) else "<redacted>"
+        raise ValueError(
+            f"Refusing to send GitHub credentials over non-HTTPS api_base ({safe_target})"
+        )
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",

@@ -38,8 +38,9 @@ def filter_audit_events(
         filtered = [
             e
             for e in filtered
-            if _parse_timestamp(e.get("timestamp", "")) != max_datetime
-            and _parse_timestamp(e.get("timestamp", "")) >= from_time_utc
+            if (ts := _try_parse_timestamp(e.get("timestamp", ""))) is not None
+            and ts != max_datetime
+            and ts >= from_time_utc
         ]
     if to_time:
         to_time_utc = _ensure_utc(to_time)
@@ -47,8 +48,9 @@ def filter_audit_events(
         filtered = [
             e
             for e in filtered
-            if _parse_timestamp(e.get("timestamp", "")) != max_datetime
-            and _parse_timestamp(e.get("timestamp", "")) <= to_time_utc
+            if (ts := _try_parse_timestamp(e.get("timestamp", ""))) is not None
+            and ts != max_datetime
+            and ts <= to_time_utc
         ]
     return filtered
 
@@ -88,6 +90,17 @@ def format_audit_csv(events: list[dict]) -> str:
     return buf.getvalue()
 
 
+def _md_cell(value: object) -> str:
+    r"""Make a value safe inside one Markdown table cell (no extra columns or lines).
+
+    Backslashes are escaped first: a value that already contains ``\|`` would otherwise turn
+    into ``\\|``, which a GFM renderer reads as a literal backslash followed by an unescaped
+    pipe, splitting the row.
+    """
+    text = str(value).replace("\\", "\\\\").replace("|", "\\|")
+    return " ".join(text.splitlines())
+
+
 def format_audit_markdown(events: list[dict]) -> str:
     """Format audit events as Markdown table, grouped by event_type.
     
@@ -105,7 +118,7 @@ def format_audit_markdown(events: list[dict]) -> str:
     # Sort event types, then sort events within each group by timestamp
     lines = ["# Audit Events\n"]
     for event_type in sorted(by_type.keys()):
-        group_events = sorted(by_type[event_type], key=lambda x: x.get("timestamp", ""))
+        group_events = sorted(by_type[event_type], key=_markdown_time_key)
         lines.append(f"## {event_type}\n")
         lines.append("| Timestamp | Actor | GitHub User | Details |")
         lines.append("|-----------|-------|-------------|---------|")
@@ -121,9 +134,23 @@ def format_audit_markdown(events: list[dict]) -> str:
                     details_parts.append(f"{k}={v}")
             details = ", ".join(details_parts) or "—"
             ts = e.get("timestamp", "")
-            lines.append(f"| {ts} | {actor} | {github_user} | {details} |")
+            lines.append(
+                f"| {_md_cell(ts)} | {_md_cell(actor)} | {_md_cell(github_user)} | {_md_cell(details)} |"
+            )
         lines.append("")
     return "\n".join(lines)
+
+
+def _markdown_time_key(event: dict) -> tuple[bool, datetime | None]:
+    """Sort by instant, keeping undated or unparseable rows in the report."""
+    timestamp = event.get("timestamp")
+    if isinstance(timestamp, str) and timestamp:
+        try:
+            return False, _parse_timestamp(timestamp)
+        except (ValueError, OverflowError):
+            # Older records can contain free-form timestamps.
+            pass
+    return True, None
 
 
 def _normalize_context(event: dict) -> dict:
@@ -133,9 +160,17 @@ def _normalize_context(event: dict) -> dict:
 
 
 def _event_users(event: dict) -> set[str]:
-    """Lowercased actor ID, GitHub login and Discord user ID that an event is about."""
+    """Lowercased actor ID, GitHub login(s) and Discord user ID(s) that an event is about."""
     context = _normalize_context(event)
-    values = (event.get("actor_id"), context.get("github_user"), context.get("discord_user_id"))
+    values: list[object] = [
+        event.get("actor_id"),
+        context.get("github_user"),
+        context.get("discord_user_id"),
+    ]
+    for key in ("assignees", "discord_ids"):
+        items = context.get(key)
+        if isinstance(items, (list, tuple, set)):
+            values.extend(items)
     return {str(value).strip().lower() for value in values if value}
 
 
@@ -144,6 +179,16 @@ def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _try_parse_timestamp(value: object) -> datetime | None:
+    """Parse an audit event timestamp, returning None if non-string or malformed."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return _parse_timestamp(value)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _parse_timestamp(value: str) -> datetime:

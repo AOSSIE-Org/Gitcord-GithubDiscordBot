@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from ghdcbot.adapters.github.identity import GitHubIdentityReader, VerificationMatch
-from ghdcbot.adapters.storage.sqlite import SqliteStorage
+from ghdcbot.adapters.storage.sqlite import IdentityClaimExpiredError, SqliteStorage
 
 # Letters, digits and hyphens only. Hyphen placement is deliberately not checked:
 # some older GitHub accounts have leading, trailing or doubled hyphens.
@@ -96,8 +96,7 @@ class IdentityLinkService:
             expires_at = expires_at.replace(tzinfo=timezone.utc)
         expires_at = expires_at.astimezone(timezone.utc)
 
-        now = datetime.now(timezone.utc)
-        if expires_at <= now:
+        def _record_expired() -> tuple[bool, str]:
             append_audit = getattr(self._storage, "append_audit_event", None)
             if callable(append_audit):
                 append_audit({
@@ -112,7 +111,30 @@ class IdentityLinkService:
             )
             return False, "expired"
 
+        now = datetime.now(timezone.utc)
+        if expires_at <= now:
+            return _record_expired()
+
         match: VerificationMatch = self._github.search_verification_code(github_user, code)
+        if match.error is not None:
+            append_audit = getattr(self._storage, "append_audit_event", None)
+            if callable(append_audit):
+                append_audit({
+                    "actor_type": "discord_user",
+                    "actor_id": discord_user_id,
+                    "event_type": "identity_verification_failed",
+                    "context": {"github_user": github_user, "reason": match.error},
+                })
+            self._logger.warning(
+                "Identity verification lookup failed",
+                extra={
+                    "discord_user_id": discord_user_id,
+                    "github_user": github_user,
+                    "reason": match.error,
+                },
+            )
+            return False, match.error
+
         if not match.found:
             append_audit = getattr(self._storage, "append_audit_event", None)
             if callable(append_audit):
@@ -128,7 +150,14 @@ class IdentityLinkService:
             )
             return False, None
 
-        self._storage.mark_identity_verified(discord_user_id, github_user)
+        try:
+            self._storage.mark_identity_verified(
+                discord_user_id,
+                github_user,
+                expected_verification_code=code,
+            )
+        except IdentityClaimExpiredError:
+            return _record_expired()
         append_audit = getattr(self._storage, "append_audit_event", None)
         if callable(append_audit):
             append_audit({

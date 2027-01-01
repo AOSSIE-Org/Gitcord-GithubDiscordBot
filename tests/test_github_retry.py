@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import httpx
 
-from ghdcbot.adapters.github.rest import GitHubRestAdapter
+from ghdcbot.adapters.github.rest import (
+    GitHubRestAdapter,
+    _check_pr_ci_status,
+    _detect_reverted_pr,
+)
 
 
 class _SequenceMockClient:
@@ -208,3 +214,135 @@ def test_create_issue_comment_read_timeout_returns_true(caplog) -> None:
     assert result is True
     assert client.call_count == 1
     assert any("outcome uncertain; treating as success" in r.message for r in caplog.records)
+
+
+def _rate_limit_429() -> httpx.Response:
+    return httpx.Response(
+        429,
+        headers={"Retry-After": "1", "X-RateLimit-Remaining": "0"},
+    )
+
+
+def test_fetch_issue_difficulty_labels_uses_request_pipeline(monkeypatch) -> None:
+    client = _SequenceMockClient(
+        [
+            _rate_limit_429(),
+            httpx.Response(
+                200,
+                json={"labels": [{"name": "Difficulty: Hard"}, {"name": "bug"}]},
+                headers={"X-RateLimit-Remaining": "99"},
+            ),
+            _status_response(404),
+            _status_response(403),
+        ]
+    )
+    adapter = _adapter_with_client(client)
+    monkeypatch.setattr("ghdcbot.adapters.github.rest.time.sleep", lambda _s: None)
+
+    labels = adapter._fetch_issue_difficulty_labels("AOSSIE", "Gitcord", [10, 11, 12])
+
+    assert labels == ["difficulty: hard", "bug"]
+    assert client.call_count == 4
+    assert adapter._sync_request_count == 4
+
+
+def test_detect_reverted_pr_commits_uses_request_pipeline(monkeypatch) -> None:
+    client = _SequenceMockClient(
+        [
+            _rate_limit_429(),
+            httpx.Response(
+                200,
+                json=[{"commit": {"message": "Revert #42 after regression"}}],
+                headers={"X-RateLimit-Remaining": "99"},
+            ),
+        ]
+    )
+    adapter = _adapter_with_client(client)
+    monkeypatch.setattr("ghdcbot.adapters.github.rest.time.sleep", lambda _s: None)
+
+    reverted = _detect_reverted_pr(
+        {"number": 99, "title": "Follow-up fix", "body": ""},
+        "AOSSIE",
+        "Gitcord",
+        adapter._request,
+    )
+
+    assert reverted == 42
+    assert client.call_count == 2
+    assert adapter._sync_request_count == 2
+
+
+def test_check_pr_ci_status_uses_request_pipeline(monkeypatch) -> None:
+    client = _SequenceMockClient(
+        [
+            _status_response(503),
+            httpx.Response(
+                200,
+                json={"check_runs": [{"conclusion": "success"}]},
+                headers={"X-RateLimit-Remaining": "99"},
+            ),
+            _rate_limit_429(),
+            httpx.Response(
+                200,
+                json={"state": "failure"},
+                headers={"X-RateLimit-Remaining": "98"},
+            ),
+        ]
+    )
+    adapter = _adapter_with_client(client)
+    monkeypatch.setattr("ghdcbot.adapters.github.rest.time.sleep", lambda _s: None)
+
+    failed = _check_pr_ci_status(
+        {"number": 7, "merged_at": "2026-11-20T12:00:00Z", "merge_commit_sha": "abc123"},
+        "AOSSIE",
+        "Gitcord",
+        adapter._request,
+    )
+
+    assert failed is True
+    assert client.call_count == 4
+    assert adapter._sync_request_count == 4
+
+
+def test_ingest_reverted_pr_lookup_uses_request_pipeline(monkeypatch) -> None:
+    since = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    reverting_pr = {
+        "number": 50,
+        "title": "Revert #42",
+        "body": "",
+        "user": {"login": "alice"},
+        "created_at": "2026-11-10T10:00:00Z",
+        "updated_at": "2026-11-10T10:00:00Z",
+        "merged_at": None,
+    }
+    client = _SequenceMockClient(
+        [
+            _rate_limit_429(),
+            httpx.Response(
+                200,
+                json={
+                    "number": 42,
+                    "merged_at": "2026-11-05T08:00:00Z",
+                    "user": {"login": "bob"},
+                },
+                headers={"X-RateLimit-Remaining": "99"},
+            ),
+        ]
+    )
+    adapter = _adapter_with_client(client)
+    monkeypatch.setattr("ghdcbot.adapters.github.rest.time.sleep", lambda _s: None)
+    monkeypatch.setattr(adapter, "_paginate", lambda *_args, **_kwargs: iter([[reverting_pr]]))
+    monkeypatch.setattr(adapter, "_pull_request_reviews", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        adapter, "_pull_request_timeline_lifecycle_events", lambda *_args, **_kwargs: []
+    )
+
+    events, _, _, _ = adapter._collect_pull_request_events("AOSSIE", "Gitcord", since)
+
+    reverted_events = [e for e in events if e.event_type == "pr_reverted"]
+    assert len(reverted_events) == 1
+    assert reverted_events[0].github_user == "bob"
+    assert reverted_events[0].payload["pr_number"] == 42
+    assert reverted_events[0].payload["reverted_by_pr"] == 50
+    assert client.call_count == 2
+    assert adapter._sync_request_count == 2

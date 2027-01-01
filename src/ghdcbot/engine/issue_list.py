@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
@@ -63,11 +63,35 @@ def _suppress_discord_embed(url: str) -> str:
     return f"<{text}>"
 
 
+def _build_github_to_discord_map(storage: Any) -> dict[str, str] | None:
+    """Load verified GitHub->Discord mappings once to avoid N+1 SQLite queries."""
+    if storage is None:
+        return None
+    verified = getattr(storage, "list_verified_identity_mappings", None)
+    if not callable(verified):
+        return None
+    lookup: dict[str, str] = {}
+    for mapping in verified() or ():
+        gh = (
+            getattr(mapping, "github_user", None)
+            or (mapping.get("github_user") if isinstance(mapping, dict) else None)
+        )
+        discord_id = (
+            getattr(mapping, "discord_user_id", None)
+            or (mapping.get("discord_user_id") if isinstance(mapping, dict) else None)
+        )
+        if gh and discord_id:
+            lookup[str(gh).strip().removeprefix("@").strip().lower()] = str(discord_id)
+    return lookup
+
+
 def format_single_issue_entry(
     issue: dict,
     org: str,
     repo: str,
     storage: Any = None,
+    *,
+    github_to_discord: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Format a single issue into markdown lines.
 
@@ -86,7 +110,11 @@ def format_single_issue_entry(
     # Author resolution
     author = (issue.get("user") or {}).get("login") or "unknown"
     author_display = author
-    if storage is not None:
+    if github_to_discord is not None:
+        discord_id = github_to_discord.get(author.strip().removeprefix("@").strip().lower())
+        if discord_id:
+            author_display = f"<@{discord_id}> ({author})"
+    elif storage is not None:
         discord_id = resolve_github_to_discord(storage, author)
         if discord_id:
             author_display = f"<@{discord_id}> ({author})"
@@ -123,30 +151,70 @@ def _chunk_message_lines(lines: Sequence[str], *, max_chars: int = _MAX_MESSAGE_
     if not lines:
         return [""]
 
+    limit = int(max_chars)
+    if limit < 1:
+        raise ValueError("max_chars must be at least 1")
+
+    continuation = "*(continued)*"
+    non_empty_indexes = [index for index, line in enumerate(lines) if line]
+    if not non_empty_indexes:
+        return [""]
+    first_non_empty = non_empty_indexes[0]
+    last_non_empty = non_empty_indexes[-1]
+
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
+    pending_continuation = False
 
     def flush() -> None:
-        nonlocal current, current_len
+        nonlocal current, current_len, pending_continuation
         if not current:
             return
-        chunks.append("\n".join(current).rstrip())
+        chunks.append("\n".join(current).rstrip("\n"))
         current = []
         current_len = 0
+        pending_continuation = True
 
-    for raw_line in lines:
+    for index, raw_line in enumerate(lines):
         line = raw_line
-        if len(line) > max_chars:
-            line = line[: max_chars - 1] + "…"
+        if not line and (index <= first_non_empty or index >= last_non_empty):
+            continue
+        if not line:
+            if current and current_len + 1 <= limit:
+                current.append(line)
+                current_len += 1
+            else:
+                flush()
+            continue
+        if len(line) > limit:
+            line = line[: limit - 1] + "…" if limit > 1 else "…"
+
+        if pending_continuation:
+            pending_continuation = False
+            if len(continuation) + 1 + len(line) <= limit:
+                current = [continuation]
+                current_len = len(continuation)
+                current.append(line)
+                current_len += 1 + len(line)
+                continue
+            current = [line]
+            current_len = len(line)
+            continue
 
         add_len = len(line) + (1 if current else 0)
-        if current and current_len + add_len > max_chars:
+        if current and current_len + add_len > limit:
             flush()
-            cont = "*(continued)*"
-            current = [cont]
-            current_len = len(cont)
-            add_len = len(line) + 1
+            pending_continuation = False
+            if len(continuation) + 1 + len(line) <= limit:
+                current = [continuation]
+                current_len = len(continuation)
+                current.append(line)
+                current_len += 1 + len(line)
+                continue
+            current = [line]
+            current_len = len(line)
+            continue
 
         if current:
             current.append(line)
@@ -185,9 +253,18 @@ def format_issue_list_messages(
 
     header = f"Recent Open Issues in **{repo}** — last {len(issues)} (limit {n})"
     lines = [header, ""]
+    github_to_discord = _build_github_to_discord_map(storage)
 
     for issue in issues:
-        lines.extend(format_single_issue_entry(issue, org=org, repo=repo, storage=storage))
+        lines.extend(
+            format_single_issue_entry(
+                issue,
+                org=org,
+                repo=repo,
+                storage=storage,
+                github_to_discord=github_to_discord,
+            )
+        )
         lines.append("")
 
     while lines and lines[-1] == "":
@@ -201,13 +278,16 @@ def resolve_repo_for_issue(
     channel_id: int | str | None = None,
     channel_name: str | None = None,
     repo: str | None = None,
+    *,
+    parent_channel_id: int | str | None = None,
+    parent_channel_name: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve repository name for an issue listing query.
 
     Resolution order:
     1. Explicit ``repo`` argument (validated against config filters).
-    2. Matching channel in ``config.discord.pr_open_channels``.
-    3. Matching channel name with configured repositories.
+    2. Current channel (``pr_open_channels`` match, then channel name match).
+    3. Thread parent channel (``pr_open_channels`` match, then parent channel name match).
     4. Exactly one configured repository in Gitcord config.
     5. Returns error prompting user to specify repository.
     """
@@ -231,22 +311,31 @@ def resolve_repo_for_issue(
         if is_repo_allowed(repo_filter, candidate)
     ]
 
-    # 2. Check config.discord.pr_open_channels
-    if channel_id and config:
-        discord_cfg = cfg_get(config, "discord")
-        if discord_cfg:
-            pr_open_channels = cfg_get(discord_cfg, "pr_open_channels")
-            if isinstance(pr_open_channels, dict):
-                for r, cid in pr_open_channels.items():
-                    if str(cid) == str(channel_id) and is_repo_allowed(repo_filter, r):
-                        return r, None
+    discord_cfg = cfg_get(config, "discord") if config else None
+    pr_open_channels = cfg_get(discord_cfg, "pr_open_channels") if discord_cfg else None
 
-    # 3. Check channel_name matching configured repo
-    if channel_name:
-        clean_chan = channel_name.strip().lstrip("#").lower().replace("-", "_")
-        for r in configured_repos:
-            if r.lower().replace("-", "_") == clean_chan:
-                return r, None
+    def _match_channel(cid: int | str | None, raw_name: str | None) -> str | None:
+        if cid and isinstance(pr_open_channels, dict):
+            target_id = str(cid)
+            for r, mapped_cid in pr_open_channels.items():
+                if str(mapped_cid) == target_id and is_repo_allowed(repo_filter, r):
+                    return r
+        if raw_name:
+            clean_chan = raw_name.strip().lstrip("#").lower().replace("-", "_")
+            for r in configured_repos:
+                if r.lower().replace("-", "_") == clean_chan:
+                    return r
+        return None
+
+    # 2. Check current channel (ID in pr_open_channels, then channel_name),
+    # 3. Fall back to thread parent channel (parent_channel_id, then parent_channel_name).
+    for candidate_id, candidate_name in (
+        (channel_id, channel_name),
+        (parent_channel_id, parent_channel_name),
+    ):
+        matched = _match_channel(candidate_id, candidate_name)
+        if matched is not None:
+            return matched, None
 
     # 4. If exactly one repository is configured
     if len(configured_repos) == 1:

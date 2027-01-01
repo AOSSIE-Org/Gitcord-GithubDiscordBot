@@ -13,12 +13,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from ghdcbot.config.access import cfg_get
+from ghdcbot.engine.notifications import _sanitize_discord_title, is_completed_checklist_only
 from ghdcbot.engine.pr_context import current_review_states
 
 logger = logging.getLogger(__name__)
 
 # Backward compatibility alias for _cfg_get
 _cfg_get = cfg_get
+sanitize_discord_title = _sanitize_discord_title
 
 # Default CodeRabbit bot logins (matches notifications.py pattern).
 _DEFAULT_CODERABBIT_BOT_LOGINS = ["coderabbitai", "coderabbitai[bot]"]
@@ -127,7 +129,9 @@ async def get_repo_suggestions(config: Any, github_adapter: Any, current: str) -
     if callable(list_repos):
         try:
             # The adapter caches discovery; leave time to acknowledge autocomplete.
-            names = await asyncio.wait_for(asyncio.to_thread(list_repos), timeout=1.5)
+            discovered = await asyncio.wait_for(asyncio.to_thread(list_repos), timeout=1.5)
+            if discovered:
+                names = [*discovered, *names]
         except Exception:
             logger.warning("Repository autocomplete discovery failed; using config", exc_info=True)
     repo_filter = cfg_get(cfg_get(config, "github"), "repos")
@@ -256,14 +260,18 @@ class PRHealthStatus:
     coderabbit_comment_count: int
     is_draft: bool
     state: str = "open"  # "open" | "merged" | "closed"
+    data_unavailable: bool = False
+    ci_incomplete: bool = False
 
     @property
     def health_indicator(self) -> str:
-        """Compute overall health: safe_to_merge | needs_attention | blocked | draft | merged | closed."""
+        """Compute overall health: safe_to_merge | needs_attention | blocked | draft | merged | closed | unavailable."""
         if self.state == "merged":
             return "merged"
         if self.state == "closed":
             return "closed"
+        if self.data_unavailable:
+            return "unavailable"
         if self.is_draft:
             return "draft"
         # Blocked conditions: CI failing or merge conflicts
@@ -273,11 +281,12 @@ class PRHealthStatus:
             return "blocked"
         if self.review_state == "changes_requested":
             return "blocked"
-        # Safe to merge: CI passing/unknown, approved, mergeable, no CodeRabbit
+        # Safe to merge: CI passing/unknown (when fetch completed), approved, confirmed mergeable, no CodeRabbit
         if (
             self.review_state == "approved"
+            and not self.ci_incomplete
             and self.ci_status in ("passing", "unknown")
-            and self.mergeable is not False
+            and self.mergeable is True
             and not self.has_coderabbit_comments
         ):
             return "safe_to_merge"
@@ -330,11 +339,52 @@ def fetch_pr_health(
             state=state,
         )
 
+    # CI status from check runs
+    head_sha = (pr.get("head") or {}).get("sha")
+    ci_status = "unknown"
+    ci_incomplete = False
+    if head_sha:
+        check_runs = github_adapter.get_pull_request_check_runs(
+            owner, repo, head_sha
+        )
+        if check_runs is None:
+            ci_incomplete = True
+        else:
+            ci_incomplete = bool(getattr(check_runs, "is_incomplete", False))
+            computed_ci = _compute_ci_status(check_runs)
+            if ci_incomplete and computed_ci != "failing":
+                ci_status = "unknown"
+            else:
+                ci_status = computed_ci
+
     # Reviews (separate human reviews and bot reviews)
     bot_logins = coderabbit_bot_logins or _DEFAULT_CODERABBIT_BOT_LOGINS
     bot_logins_lower = [x.strip().lower() for x in bot_logins if x]
 
     reviews = github_adapter.get_pull_request_reviews(owner, repo, pr_number)
+    if reviews is None or getattr(reviews, "incomplete", False):
+        logger.warning(
+            "Failed or incomplete reviews read for PR health; returning unavailable health result",
+            extra={"repo": repo, "pr_number": pr_number},
+        )
+        return PRHealthStatus(
+            repo=repo,
+            number=pr_number,
+            title=(pr.get("title") or "Untitled").strip(),
+            author=user.get("login") or "unknown",
+            html_url=pr.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pr_number}",
+            ci_status=ci_status,
+            mergeable=pr.get("mergeable"),
+            review_state="unknown",
+            approved_count=0,
+            changes_requested_count=0,
+            has_coderabbit_comments=False,
+            coderabbit_comment_count=0,
+            is_draft=bool(pr.get("draft", False)),
+            state="open",
+            data_unavailable=True,
+        )
+
     human_reviews = [
         r for r in reviews
         if ((r.get("user") or {}).get("login") or "").strip().lower() not in bot_logins_lower
@@ -362,15 +412,6 @@ def fetch_pr_health(
     else:
         review_state = "awaiting_review"
 
-    # CI status from check runs
-    head_sha = (pr.get("head") or {}).get("sha")
-    ci_status = "unknown"
-    if head_sha:
-        check_runs = github_adapter.get_pull_request_check_runs(
-            owner, repo, head_sha
-        )
-        ci_status = _compute_ci_status(check_runs)
-
     # Check if latest CodeRabbit review is APPROVED
     coderabbit_approved = False
     if coderabbit_reviews:
@@ -381,6 +422,7 @@ def fetch_pr_health(
 
     # CodeRabbit inline review comments & unresolved review threads
     coderabbit_count = 0
+    comments_unavailable = False
     if not coderabbit_approved:
         # First check GraphQL review threads (returns list of threads if supported/available, None on error)
         get_threads = getattr(github_adapter, "get_pull_request_review_threads", None)
@@ -395,6 +437,31 @@ def fetch_pr_health(
                 )
                 raw_threads = None
         if isinstance(raw_threads, list):
+            if bool(
+                getattr(raw_threads, "incomplete", False)
+                or getattr(raw_threads, "truncated", False)
+            ):
+                logger.debug(
+                    "Incomplete review threads read for PR health; returning unavailable health result",
+                    extra={"repo": repo, "pr_number": pr_number},
+                )
+                return PRHealthStatus(
+                    repo=repo,
+                    number=pr_number,
+                    title=(pr.get("title") or "Untitled").strip(),
+                    author=user.get("login") or "unknown",
+                    html_url=pr.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pr_number}",
+                    ci_status=ci_status,
+                    mergeable=pr.get("mergeable"),
+                    review_state=review_state,
+                    approved_count=approved_count,
+                    changes_requested_count=changes_requested_count,
+                    has_coderabbit_comments=False,
+                    coderabbit_comment_count=0,
+                    is_draft=bool(pr.get("draft", False)),
+                    state="open",
+                    data_unavailable=True,
+                )
             for t in raw_threads:
                 if isinstance(t, dict):
                     authors = t.get("authors") or []
@@ -407,7 +474,9 @@ def fetch_pr_health(
             if callable(get_comments):
                 try:
                     comments = get_comments(owner, repo, pr_number)
-                    if isinstance(comments, list):
+                    if comments is None:
+                        comments_unavailable = True
+                    elif isinstance(comments, list):
                         coderabbit_count = sum(
                             1
                             for c in comments
@@ -415,6 +484,7 @@ def fetch_pr_health(
                             and _is_active_coderabbit_comment(c, bot_logins_lower, head_sha)
                         )
                 except Exception as exc:
+                    comments_unavailable = True
                     logger.debug(
                         "Failed to fetch review comments for PR health",
                         extra={"repo": repo, "pr_number": pr_number, "error": str(exc)},
@@ -436,6 +506,8 @@ def fetch_pr_health(
         coderabbit_comment_count=coderabbit_count,
         is_draft=bool(pr.get("draft", False)),
         state="open",
+        data_unavailable=comments_unavailable,
+        ci_incomplete=ci_incomplete,
     )
 
 
@@ -443,15 +515,53 @@ def fetch_all_open_pr_health(
     github_adapter: Any,
     org: str,
     coderabbit_bot_logins: list[str] | None = None,
-    max_prs: int = PR_STATUS_MAX_PRS,
+    max_prs: int | None = PR_STATUS_MAX_PRS,
     skip: int = 0,
     repo: str | None = None,
+    open_pr_snapshot: list[dict] | None = None,
+    open_pr_snapshot_initialized: bool = False,
 ) -> tuple[list[PRHealthStatus], int]:
-    """Fetch health for all open PRs in the configured org.
+    """Fetch health for open PRs in the configured org.
 
+    When ``max_prs`` is ``None``, fetches all open PRs from ``skip`` onward so
+    callers can filter and paginate across the complete org/repo set.
+    ``open_pr_snapshot`` is a mutable list holding the original open-PR snapshot.
+    ``open_pr_snapshot_initialized`` is False for the initial fetch and True for
+    subsequent calls that reuse the snapshot.
+    Without a snapshot, open PRs are listed normally for backward compatibility.
     Returns (health_list, total_open_count).
     """
-    all_open_prs = list(github_adapter.list_open_pull_requests())
+    if open_pr_snapshot is not None and open_pr_snapshot_initialized:
+        all_open_prs = list(open_pr_snapshot)
+    else:
+        incomplete_repos: frozenset[str] | None = None
+        with_status = getattr(github_adapter, "list_open_pull_requests_with_status", None)
+        if callable(with_status):
+            try:
+                res = with_status(repo=repo)
+            except TypeError:
+                res = with_status()
+            if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], bool):
+                all_open_prs, incomplete, incomplete_repos = list(res[0]), res[1], frozenset(res[2])
+            elif isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], bool):
+                all_open_prs, incomplete = list(res[0]), res[1]
+            else:
+                all_open_prs = list(github_adapter.list_open_pull_requests())
+                incomplete = True
+        else:
+            all_open_prs = list(github_adapter.list_open_pull_requests())
+            incomplete = False
+        if repo:
+            clean_repo = repo.strip().lower()
+            if incomplete_repos is not None:
+                if "*" in incomplete_repos or clean_repo in incomplete_repos:
+                    raise RuntimeError("Open pull request listing is incomplete; please retry.")
+            elif incomplete:
+                raise RuntimeError("Open pull request listing is incomplete; please retry.")
+        elif incomplete:
+            raise RuntimeError("Open pull request listing is incomplete; please retry.")
+        if open_pr_snapshot is not None:
+            open_pr_snapshot[:] = all_open_prs
     if repo:
         clean_repo = repo.strip().lower()
         all_open_prs = [
@@ -460,8 +570,11 @@ def fetch_all_open_pr_health(
         ]
     total = len(all_open_prs)
 
-    # Apply pagination
-    page_prs = all_open_prs[skip : skip + max_prs]
+    # Apply pagination (or take all from skip onward when max_prs is None)
+    if max_prs is None:
+        page_prs = all_open_prs[skip:] if skip > 0 else all_open_prs
+    else:
+        page_prs = all_open_prs[skip : skip + max_prs]
 
     def _fetch_one(pr: dict) -> PRHealthStatus | None:
         r = pr.get("repo")
@@ -500,7 +613,9 @@ _HEALTH_EMOJI = {
     "needs_attention": "🟡",
     "blocked": "🔴",
     "draft": "⬜",
+    "unavailable": "⚠️",
 }
+HEALTH_EMOJI = _HEALTH_EMOJI
 
 _CI_EMOJI = {
     "passing": "✅",
@@ -508,6 +623,7 @@ _CI_EMOJI = {
     "pending": "⏳",
     "unknown": "❓",
 }
+CI_EMOJI = _CI_EMOJI
 
 _CI_LABEL = {
     "passing": "Passing",
@@ -515,6 +631,7 @@ _CI_LABEL = {
     "pending": "In Progress",
     "unknown": "Unknown",
 }
+CI_LABEL = _CI_LABEL
 
 _REVIEW_EMOJI = {
     "approved": "✅",
@@ -522,6 +639,7 @@ _REVIEW_EMOJI = {
     "review_comment": "💬",
     "awaiting_review": "⏳",
 }
+REVIEW_EMOJI = _REVIEW_EMOJI
 
 _REVIEW_LABEL = {
     "approved": "Approved",
@@ -529,6 +647,7 @@ _REVIEW_LABEL = {
     "review_comment": "Comment Review",
     "awaiting_review": "Awaiting Review",
 }
+REVIEW_LABEL = _REVIEW_LABEL
 
 _HEALTH_LABEL = {
     "safe_to_merge": "🟢 Safe to Merge",
@@ -537,7 +656,9 @@ _HEALTH_LABEL = {
     "draft": "⬜ Draft",
     "merged": "🟣 Merged",
     "closed": "🔴 Closed",
+    "unavailable": "⚠️ Unavailable (review/thread data incomplete)",
 }
+HEALTH_LABEL = _HEALTH_LABEL
 
 # Sort priority: blocked first (maintainer needs to know what's stuck), then
 # needs_attention, then safe_to_merge, then drafts last.
@@ -546,7 +667,28 @@ _HEALTH_SORT_ORDER = {
     "needs_attention": 1,
     "safe_to_merge": 2,
     "draft": 3,
+    "unavailable": 4,
 }
+HEALTH_SORT_ORDER = _HEALTH_SORT_ORDER
+
+
+def sort_and_count_pr_statuses(
+    statuses: list[PRHealthStatus],
+    filter_health: str | None = None,
+) -> tuple[list[PRHealthStatus], dict[str, int], list[PRHealthStatus]]:
+    """Sort statuses by triage priority, count health buckets, and apply optional health filter."""
+    sorted_statuses = sorted(
+        statuses,
+        key=lambda s: (_HEALTH_SORT_ORDER.get(s.health_indicator, 99), s.repo, s.number),
+    )
+    counts = {"safe_to_merge": 0, "needs_attention": 0, "blocked": 0, "draft": 0, "unavailable": 0}
+    for s in sorted_statuses:
+        counts[s.health_indicator] = counts.get(s.health_indicator, 0) + 1
+    if filter_health:
+        filtered = [s for s in sorted_statuses if s.health_indicator == filter_health]
+    else:
+        filtered = sorted_statuses
+    return sorted_statuses, counts, filtered
 
 
 def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
@@ -554,7 +696,8 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
     lines: list[str] = []
 
     # Header
-    lines.append(f"**{status.repo}#{status.number}** — {_truncate(status.title, 80)}")
+    safe_title = _truncate(_sanitize_discord_title(status.title), 80)
+    lines.append(f"**{status.repo}#{status.number}** — {safe_title}")
     lines.append(f"👤 **Author:** {status.author}")
     lines.append("")
 
@@ -573,7 +716,9 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
     lines.append(f"{ci_emoji} **CI:** {ci_label}")
 
     # CodeRabbit
-    if status.has_coderabbit_comments:
+    if status.data_unavailable:
+        lines.append("⚠️ **CodeRabbit:** Unavailable (review/thread data incomplete)")
+    elif status.has_coderabbit_comments:
         lines.append(
             f"🟡 **CodeRabbit:** {status.coderabbit_comment_count} suggestion"
             f"{'s' if status.coderabbit_comment_count != 1 else ''} pending"
@@ -591,7 +736,11 @@ def format_single_pr_status(status: PRHealthStatus, org: str) -> str:
 
     # Reviews
     review_emoji = _REVIEW_EMOJI.get(status.review_state, "❓")
-    review_label = _REVIEW_LABEL.get(status.review_state, "Unknown")
+    review_label = (
+        "Unavailable (read failed or incomplete)"
+        if status.data_unavailable and status.review_state == "unknown"
+        else _REVIEW_LABEL.get(status.review_state, "Unknown")
+    )
     review_detail = review_label
     if status.approved_count > 0:
         review_detail += f" ({status.approved_count} approval{'s' if status.approved_count != 1 else ''})"
@@ -616,36 +765,83 @@ def format_all_pr_status(
     org: str,
     skip: int = 0,
     total: int = 0,
+    filter_health: str | None = None,
+    *,
+    all_counts: dict[str, int] | None = None,
+    total_all: int | None = None,
+    omitted_on_page: int = 0,
+    partial_loaded: int | None = None,
+    load_failed: bool = False,
 ) -> list[str]:
     """Format a triage-priority sorted summary for multiple PRs.
 
     Returns a list of message strings, each ≤2000 chars (Discord limit).
     """
     if not statuses:
-        if total == 0:
+        if filter_health:
+            filter_label = _HEALTH_LABEL.get(filter_health, filter_health)
+            overall_total = total_all if total_all is not None else total
+            return [
+                (
+                    f"📋 **PR Status Dashboard** *(Filtered: {filter_label})*\n\n"
+                    f"Showing 0 matching ({overall_total} total open)\n\n"
+                    f"*No PRs currently matching filter '{filter_label}'.*"
+                )
+            ]
+        overall_total = total_all if total_all is not None else total
+        if overall_total == 0:
             return ["📋 **PR Status Dashboard**\n\nNo open PRs found in configured repos."]
+        if total == 0 and total_all is not None and total_all > 0:
+            return [
+                (
+                    f"📋 **PR Status Dashboard**\n\n"
+                    f"Found {total_all} open PR{'s' if total_all != 1 else ''}, "
+                    "but PR health could not be loaded. "
+                    "Use **Refresh** or **Show All Open PRs** to retry."
+                )
+            ]
         return [
-            f"📋 **PR Status Dashboard**\n\n"
-            f"No PRs in range (skip={skip}, total={total}). "
-            f"Use **Show All Open PRs** to restart from the beginning."
+            (
+                f"📋 **PR Status Dashboard**\n\n"
+                f"No PRs in range (skip={skip}, total={total}). "
+                f"Use **Show All Open PRs** to restart from the beginning."
+            )
         ]
 
-    # Sort by triage priority
-    sorted_statuses = sorted(
-        statuses,
-        key=lambda s: (_HEALTH_SORT_ORDER.get(s.health_indicator, 99), s.repo, s.number),
+    _, page_counts, filtered_statuses = sort_and_count_pr_statuses(
+        statuses, filter_health=filter_health
     )
-
-    # Count by health
-    counts = {"safe_to_merge": 0, "needs_attention": 0, "blocked": 0, "draft": 0}
-    for s in sorted_statuses:
-        counts[s.health_indicator] = counts.get(s.health_indicator, 0) + 1
+    counts = all_counts if all_counts is not None else page_counts
+    overall_total = total_all if total_all is not None else total
 
     # Build header
+    header_title = "📋 **PR Status Dashboard**"
+    if filter_health:
+        filter_label = _HEALTH_LABEL.get(filter_health, filter_health)
+        header_title += f" *(Filtered: {filter_label})*"
+
+    if all_counts is not None and filter_health and filtered_statuses:
+        if total > len(filtered_statuses) or skip > 0:
+            showing_line = (
+                f"Showing {skip + 1}–{skip + len(filtered_statuses)} of {total} matching "
+                f"({overall_total} total open)"
+            )
+        else:
+            showing_line = f"Showing {len(filtered_statuses)} matching ({overall_total} total open)"
+    elif all_counts is not None and (total > len(filtered_statuses) or skip > 0) and filtered_statuses:
+        showing_line = (
+            f"Showing {skip + 1}–{skip + len(filtered_statuses)} of {total} "
+            f"open PR{'s' if total != 1 else ''}"
+        )
+    else:
+        showing_line = (
+            f"Showing {len(filtered_statuses)} of {total} open PR{'s' if total != 1 else ''}"
+        )
+
     header_lines = [
-        "📋 **PR Status Dashboard**",
+        header_title,
         "",
-        f"Showing {len(statuses)} of {total} open PR{'s' if total != 1 else ''}",
+        showing_line,
     ]
     summary_parts = []
     if counts["blocked"] > 0:
@@ -656,56 +852,82 @@ def format_all_pr_status(
         summary_parts.append(f"🟢 {counts['safe_to_merge']} safe to merge")
     if counts["draft"] > 0:
         summary_parts.append(f"⬜ {counts['draft']} draft")
+    if counts.get("unavailable", 0) > 0:
+        summary_parts.append(f"⚠️ {counts['unavailable']} unavailable")
     if summary_parts:
         header_lines.append(" · ".join(summary_parts))
+    if partial_loaded is not None and overall_total > partial_loaded:
+        if load_failed:
+            header_lines.append(
+                f"⚠️ Loaded {partial_loaded} of {overall_total} open PRs — "
+                "failed to load remaining PRs; counts and filters are partial. "
+                "Use **Refresh** to retry."
+            )
+        else:
+            header_lines.append(
+                f"⏳ Loaded {partial_loaded} of {overall_total} open PRs — "
+                "counts and filters are partial until loading completes."
+            )
     header_lines.append("")
 
     header = "\n".join(header_lines)
 
-    # Build PR lines
-    pr_lines: list[str] = []
-    for s in sorted_statuses:
-        health_emoji = _HEALTH_EMOJI.get(s.health_indicator, "❓")
-        detail_parts = []
+    if not filtered_statuses:
+        filter_label = _HEALTH_LABEL.get(filter_health, filter_health) if filter_health else ""
+        pr_lines = [f"*No PRs currently matching filter '{filter_label}'.*"]
+    else:
+        pr_lines = []
+        for s in filtered_statuses:
+            health_emoji = _HEALTH_EMOJI.get(s.health_indicator, "❓")
+            detail_parts = []
 
-        # CI
-        ci_emoji = _CI_EMOJI.get(s.ci_status, "❓")
-        detail_parts.append(f"CI {ci_emoji}")
+            ci_emoji = _CI_EMOJI.get(s.ci_status, "❓")
+            detail_parts.append(f"CI {ci_emoji}")
 
-        # Reviews
-        if s.review_state == "approved":
-            detail_parts.append("Reviews ✅")
-        elif s.review_state == "changes_requested":
-            detail_parts.append("Reviews: changes requested")
-        elif s.review_state == "awaiting_review":
-            detail_parts.append("Reviews: awaiting")
-        else:
-            detail_parts.append("Reviews: comment")
+            if s.data_unavailable and s.review_state == "unknown":
+                detail_parts.append("Reviews: unavailable")
+            elif s.review_state == "approved":
+                detail_parts.append("Reviews ✅")
+            elif s.review_state == "changes_requested":
+                detail_parts.append("Reviews: changes requested")
+            elif s.review_state == "awaiting_review":
+                detail_parts.append("Reviews: awaiting")
+            else:
+                detail_parts.append("Reviews: comment")
 
-        # Mergeable
-        if s.mergeable is False:
-            detail_parts.append("Conflicts ⚠️")
-        elif s.mergeable is True:
-            detail_parts.append("Mergeable ✅")
+            if s.mergeable is False:
+                detail_parts.append("Conflicts ⚠️")
+            elif s.mergeable is True:
+                detail_parts.append("Mergeable ✅")
 
-        # CodeRabbit
-        if s.has_coderabbit_comments:
-            detail_parts.append(f"CodeRabbit: {s.coderabbit_comment_count} pending")
+            if s.data_unavailable:
+                detail_parts.append("CodeRabbit: unavailable")
+            elif s.has_coderabbit_comments:
+                detail_parts.append(f"CodeRabbit: {s.coderabbit_comment_count} pending")
 
-        # Draft
-        if s.is_draft:
-            detail_parts.append("Draft")
+            if s.is_draft:
+                detail_parts.append("Draft")
 
-        detail = " · ".join(detail_parts)
-        title = _truncate(s.title, 50)
-        pr_lines.append(
-            f"{health_emoji} **{s.repo}#{s.number}** — \"{title}\" ({detail})"
-        )
+            detail = " · ".join(detail_parts)
+            title = _truncate(_sanitize_discord_title(s.title), 70)
+            url_part = f"<{s.html_url}>" if s.html_url else ""
+            repo_pr = f"{s.repo}#{s.number}"
+            link_md = f"[{repo_pr}]({url_part})" if url_part else repo_pr
+            pr_lines.append(
+                f"{health_emoji} **{link_md}** — {title}\n"
+                f"> {detail}"
+            )
 
     # Pagination footer
     footer_lines: list[str] = []
     shown_end = skip + len(statuses)
-    if shown_end < total:
+    if omitted_on_page > 0:
+        footer_lines.append("")
+        footer_lines.append(
+            f"*…{omitted_on_page} more PR(s) on this page not shown. "
+            "Use **More ▶** below to view them.*"
+        )
+    elif shown_end < total:
         footer_lines.append("")
         footer_lines.append(
             f"*…and {total - shown_end} more. "
@@ -729,14 +951,12 @@ def _compute_ci_status(check_runs: list[dict]) -> str:
     conclusions = [(cr.get("conclusion") or "").lower() for cr in check_runs]
     statuses = [(cr.get("status") or "").lower() for cr in check_runs]
 
-    if any(c == "failure" for c in conclusions):
+    if any(c in ("failure", "timed_out") for c in conclusions):
         return "failing"
-    if any(c == "success" for c in conclusions) and not any(
-        c == "failure" for c in conclusions
-    ):
-        return "passing"
-    if any(s in ("in_progress", "queued") for s in statuses):
+    if any(s in ("in_progress", "queued", "waiting", "requested", "pending") for s in statuses):
         return "pending"
+    if any(c == "success" for c in conclusions):
+        return "passing"
     return "unknown"
 
 
@@ -776,20 +996,21 @@ def _is_active_coderabbit_comment(
     if comment.get("resolved") is True or comment.get("is_resolved") is True:
         return False
 
-    # Body check: if CodeRabbit marked the item resolved
-    body = (comment.get("body") or "").strip()
-    if "[x]" in body and "[ ]" not in body:
-        # All checklist items were resolved
+    # Body check: if CodeRabbit marked all checklist items resolved without active text
+    if is_completed_checklist_only(comment.get("body") or ""):
         return False
 
     return True
 
 
-def _truncate(text: str, max_len: int) -> str:
+def truncate_text(text: str, max_len: int) -> str:
     """Truncate text with ellipsis if too long."""
     if len(text) <= max_len:
         return text
     return f"{text[: max_len - 3]}..."
+
+
+_truncate = truncate_text
 
 
 def _split_messages(
@@ -803,7 +1024,8 @@ def _split_messages(
     current = header
 
     for line in lines:
-        candidate = current + "\n" + line if current else line
+        sep = "\n\n" if current else ""
+        candidate = current + sep + line if current else line
         if len(candidate) > max_length and current:
             messages.append(current)
             current = line

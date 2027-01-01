@@ -72,6 +72,70 @@ def test_parse_pr_url_invalid() -> None:
     assert parse_pr_url("") is None
 
 
+def test_parse_pr_url_rejects_lookalike_and_unsafe_hosts() -> None:
+    assert parse_pr_url("https://notgithub.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://evil.com/github.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://github.com.evil.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://user@github.com/owner/repo/pull/1") is None
+    assert parse_pr_url("https://github.com:8443/owner/repo/pull/1") is None
+    assert parse_pr_url("ftp://github.com/owner/repo/pull/1") is None
+
+
+def test_parse_pr_url_rejects_malformed_paths() -> None:
+    assert parse_pr_url("https://github.com/owner/repo/pull/12abc") is None
+    assert parse_pr_url("https://github.com/owner/repo/pull/0") is None
+    assert parse_pr_url("https://github.com/../repo/pull/1") is None
+    assert parse_pr_url("https://github.com/owner/repo/pulls/1") is None
+
+
+def test_parse_pr_url_accepts_www_and_pr_subpages() -> None:
+    assert parse_pr_url("https://www.github.com/owner/repo/pull/5") == ("owner", "repo", 5)
+    assert parse_pr_url("https://github.com/owner/repo/pull/5/files") == ("owner", "repo", 5)
+    assert parse_pr_url("https://github.com/owner/repo/pull/5#issuecomment-1") == (
+        "owner",
+        "repo",
+        5,
+    )
+
+
+def test_parse_pr_url_finds_url_in_free_text() -> None:
+    pr = ("owner", "repo", 42)
+    url = "https://github.com/owner/repo/pull/42"
+    assert parse_pr_url(f"please review {url} thanks") == pr
+    assert parse_pr_url(f"see <{url}>") == pr
+    assert parse_pr_url(f"({url}).") == pr
+    assert parse_pr_url(f"**{url}**") == pr
+    assert parse_pr_url(f"[my PR]({url})") == pr
+    assert parse_pr_url(f"PR:{url}") == pr
+    assert parse_pr_url(f"||{url}||") == pr
+    assert parse_pr_url("https://notgithub.com/a/b/pull/1 https://github.com/a/b/pull/2") == (
+        "a",
+        "b",
+        2,
+    )
+    assert parse_pr_url("just chatting, no links here") is None
+
+
+def test_parse_pr_url_handles_markdown_underscores_and_identifier_edges() -> None:
+    pr = ("a", "b", 42)
+    url = "https://github.com/a/b/pull/42"
+    assert parse_pr_url(f"_{url}_") == pr
+    assert parse_pr_url(f"__{url}__") == pr
+    assert parse_pr_url(f"see __{url}__ please") == pr
+    assert parse_pr_url(f"`{url}`") == pr
+    assert parse_pr_url(f"{url}.") == pr
+    assert parse_pr_url(f"{url}, thanks") == pr
+    # Not a clean PR number.
+    assert parse_pr_url("https://github.com/a/b/pull/12-abc") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12.5") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12_abc") is None
+    assert parse_pr_url("https://github.com/a/b/pull/12abc") is None
+    # Match must not start inside another hostname.
+    assert parse_pr_url("https://\u2603github.com/a/b/pull/1") is None
+    assert parse_pr_url("a_github.com/a/b/pull/1") is None
+    assert parse_pr_url("xhttps://github.com/a/b/pull/1") is None
+
+
 def test_format_relative_time() -> None:
     """Test relative time formatting."""
     now = datetime.now(timezone.utc)
@@ -129,6 +193,33 @@ def test_format_idle_duration() -> None:
     
     # Unknown
     assert format_idle_duration(None, now) == "Unknown"
+
+
+def test_format_relative_time_normalizes_naive_datetimes() -> None:
+    """Naive timestamp or now inputs should default to UTC without raising TypeError."""
+    aware_now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+    naive_timestamp = datetime(2026, 12, 27, 10, 0, 0)
+    assert format_relative_time(naive_timestamp, aware_now) == "2 hours ago"
+
+    naive_now = datetime(2026, 12, 27, 12, 0, 0)
+    aware_timestamp = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+    assert format_relative_time(aware_timestamp, naive_now) == "2 hours ago"
+
+    # Non-UTC aware timestamp should compare accurately against UTC now.
+    offset_tz = timezone(timedelta(hours=2))
+    offset_timestamp = datetime(2026, 12, 27, 12, 0, 0, tzinfo=offset_tz)  # 10:00 UTC
+    assert format_relative_time(offset_timestamp, aware_now) == "2 hours ago"
+
+
+def test_format_idle_duration_normalizes_naive_datetimes() -> None:
+    """Naive last_commit_time or now inputs should default to UTC without raising TypeError."""
+    aware_now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+    naive_commit = datetime(2026, 12, 24, 12, 0, 0)
+    assert format_idle_duration(naive_commit, aware_now) == "Idle for 3 days"
+
+    naive_now = datetime(2026, 12, 27, 12, 0, 0)
+    aware_commit = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+    assert format_idle_duration(aware_commit, naive_now) == "Idle for 2 hours"
 
 
 def test_determine_mentor_signal() -> None:
@@ -344,6 +435,37 @@ def test_fetch_pr_context_ci_status() -> None:
     _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
     assert ci_status == "pending"
 
+    # Test mixed success + in_progress CI returns pending
+    mock_adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "in_progress", "conclusion": None},
+    ]
+    _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert ci_status == "pending"
+
+    # Test mixed success + waiting CI returns pending
+    mock_adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "waiting", "conclusion": None},
+    ]
+    _, _, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert ci_status == "pending"
+
+
+def test_timed_out_check_blocks_pr_preview_despite_success() -> None:
+    adapter = MagicMock()
+    adapter.get_pull_request.return_value = {"state": "open", "head": {"sha": "abc123"}}
+    adapter.get_pull_request_reviews.return_value = [_review("alice", "APPROVED")]
+    adapter.get_pull_request_check_runs.return_value = [
+        {"status": "completed", "conclusion": "success"},
+        {"status": "completed", "conclusion": "timed_out"},
+    ]
+
+    pr, reviews, ci_status, _ = fetch_pr_context(adapter, "owner", "repo", 123)
+
+    assert ci_status == "failing"
+    assert determine_mentor_signal(pr, reviews, ci_status, True) == "Blocked by CI"
+
 
 def test_build_pr_embed_empty_assignees() -> None:
     """Test embed handles empty assignees/reviewers."""
@@ -398,3 +520,39 @@ def test_build_pr_embed_long_title() -> None:
     
     title_field = next(f for f in embed["fields"] if f["name"] == "Title")
     assert len(title_field["value"]) <= 256  # Discord limit
+
+
+def test_fetch_pr_context_and_embed_preserve_unavailable_reviews() -> None:
+    """Failed or incomplete reviews stay None and render as unavailable instead of Waiting on reviewer."""
+    mock_adapter = MagicMock()
+    pr_data = {
+        "title": "Test PR",
+        "state": "open",
+        "draft": False,
+        "mergeable": True,
+        "user": {"login": "testuser"},
+        "assignees": [],
+        "requested_reviewers": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "html_url": "https://github.com/owner/repo/pull/123",
+        "head": {"sha": "abc123"},
+    }
+    mock_adapter.get_pull_request.return_value = pr_data
+    mock_adapter.get_pull_request_reviews.return_value = None
+    mock_adapter.get_pull_request_check_runs.return_value = []
+
+    pr, reviews, ci_status, _ = fetch_pr_context(mock_adapter, "owner", "repo", 123)
+    assert pr == pr_data
+    assert reviews is None
+
+    assert determine_mentor_signal(pr_data, reviews, ci_status, True) == "Reviews unavailable"
+    embed = build_pr_embed(
+        pr=pr_data,
+        owner="owner",
+        repo="repo",
+        reviews=reviews,
+        ci_status=ci_status,
+        last_commit_time=None,
+    )
+    checks_field = next(f for f in embed["fields"] if f["name"] == "Checks")
+    assert "Unavailable" in checks_field["value"]
