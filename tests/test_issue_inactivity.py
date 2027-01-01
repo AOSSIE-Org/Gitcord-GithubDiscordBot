@@ -3102,6 +3102,25 @@ class TestAuditLogged:
         assert _audit_logged([_LOGGED_CHECKIN], _CHECKIN, "Gitcord", 42, "alex")
 
     @pytest.mark.parametrize(
+        ("repo", "assignee"),
+        [
+            ("gitcord", "ALEX"),
+            ("GITCORD", "Alex"),
+            ("  Gitcord  ", "  alex  "),
+        ],
+        ids=["lower-repo-upper-user", "upper-repo-mixed-user", "whitespace"],
+    )
+    def test_matches_case_and_whitespace_variants(self, repo: str, assignee: str) -> None:
+        assert _audit_logged([_LOGGED_CHECKIN], _CHECKIN, repo, 42, assignee)
+
+    def test_matches_stored_event_case_and_whitespace_variants(self) -> None:
+        stored = {
+            "event_type": _CHECKIN,
+            "context": {"repo": "  GITCORD ", "issue_number": 42, "github_user": " Alex "},
+        }
+        assert _audit_logged([stored], _CHECKIN, "gitcord", 42, "alex")
+
+    @pytest.mark.parametrize(
         ("event_type", "repo", "issue_number", "assignee"),
         [
             ("issue_inactivity_escalated_dry_run", "Gitcord", 42, "alex"),

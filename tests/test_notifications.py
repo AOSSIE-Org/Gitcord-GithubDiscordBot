@@ -1,5 +1,6 @@
 """Tests for verified-only GitHub → Discord notifications."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, Thread
 from unittest.mock import MagicMock
@@ -12,6 +13,7 @@ from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.config.models import NotificationConfig
 from ghdcbot.core.models import ContributionEvent
 from ghdcbot.core.modes import MutationPolicy, RunMode
+from ghdcbot.engine.digest import build_digest_report
 from ghdcbot.engine.notifications import (
     _build_dedupe_key,
     _build_notification_message,
@@ -1976,6 +1978,104 @@ def test_sqlite_pr_channel_announcement_roundtrip(tmp_path) -> None:
     assert storage.get_pr_channel_announcement("RepoA", 3)["status"] == "merged"
 
 
+@pytest.mark.parametrize("event_type, status", [("pr_merged", "merged"), ("pr_closed", "closed")])
+def test_mixed_case_pr_lifecycle_tracks_digest(tmp_path, event_type, status) -> None:
+    storage = SqliteStorage(tmp_path)
+    storage.init_schema()
+    writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, update_pr_channel_on_lifecycle=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+    now = datetime.now(UTC)
+    opened_at = now - timedelta(hours=1)
+    for repo, number, message_id in [
+        ("RepoA", 3, "msg-3"),
+        ("RepoA", 4, "msg-4"),
+        ("RepoB", 3, "other-msg-3"),
+    ]:
+        storage.save_pr_channel_announcement(
+            repo=repo, pr_number=number, channel_id="chan", message_id=message_id,
+            pr_title="Test PR", author_github="alice", created_at=opened_at,
+        )
+    opened = ContributionEvent(
+        github_user="alice", event_type="pr_opened", repo="RepoA",
+        created_at=opened_at, payload={"pr_number": 3, "title": "Test PR"},
+    )
+    closed = ContributionEvent(
+        github_user="alice", event_type=event_type, repo="repoa", created_at=now,
+        payload={"pr_number": 3, "title": "Test PR", "merged_by": "mentor", "closed_by": "mentor"},
+    )
+    storage.record_contributions([opened, closed])
+
+    assert update_pr_channel_announcement_for_event(
+        closed, storage, writer, policy, config, "Org"
+    )
+    assert storage.get_pr_channel_announcement("REPOA", 3)["status"] == status
+    assert storage.get_pr_channel_announcement("RepoA", 3)["repo"] == "RepoA"
+    assert writer.messages_edited[0][:2] == ("chan", "msg-3")
+    assert not update_pr_channel_announcement_for_event(
+        closed, storage, writer, policy, config, "Org"
+    )
+    assert len(writer.messages_edited) == 1
+
+    report = build_digest_report(
+        storage, org="Org", period_start=now - timedelta(days=1),
+        period_end=now, top_n=5,
+    )
+    assert report.attention.new_prs_still_open == 0
+    assert report.attention.open_tracked_prs == 2
+    assert {(pr.repo, pr.pr_number) for pr in report.attention.oldest_open} == {
+        ("RepoA", 4), ("RepoB", 3),
+    }
+
+    if event_type == "pr_closed":
+        reopened = ContributionEvent(
+            github_user="alice", event_type="pr_reopened", repo="REPOA",
+            created_at=now + timedelta(seconds=1), payload={"pr_number": 3, "title": "Test PR"},
+        )
+        assert update_pr_channel_announcement_for_event(
+            reopened, storage, writer, policy, config, "Org"
+        )
+        assert storage.get_pr_channel_announcement("RepoA", 3)["status"] == "open"
+        assert writer.messages_edited[-1][:2] == ("chan", "msg-3")
+
+
+def test_mixed_case_ambiguous_pr_announcement_is_not_guessed(tmp_path, caplog) -> None:
+    storage = SqliteStorage(tmp_path)
+    storage.init_schema()
+    for repo, message_id in [("RepoA", "original"), ("repoa", "duplicate")]:
+        storage.save_pr_channel_announcement(
+            repo=repo, pr_number=3, channel_id="chan", message_id=message_id,
+            pr_title="PR", author_github="alice",
+        )
+    # Legacy duplicates may each track a real Discord message. Do not guess which
+    # message a non-exact alias refers to or mark both messages after editing one.
+    assert storage.get_pr_channel_announcement("REPOA", 3) is None
+    assert "Ambiguous case-insensitive PR announcement" in caplog.text
+    assert storage.get_pr_channel_announcement("RepoA", 3)["message_id"] == "original"
+    assert storage.get_pr_channel_announcement("repoa", 3)["message_id"] == "duplicate"
+
+    writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, update_pr_channel_on_lifecycle=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+    merged = ContributionEvent(
+        github_user="alice", event_type="pr_merged", repo="REPOA",
+        created_at=datetime.now(UTC), payload={"pr_number": 3, "title": "PR", "merged_by": "mentor"},
+    )
+    assert not update_pr_channel_announcement_for_event(
+        merged, storage, writer, policy, config, "Org"
+    )
+    assert writer.messages_edited == []
+    assert storage.count_pr_channel_announcements() == 2
+
+    merged = replace(merged, repo="RepoA")
+    assert update_pr_channel_announcement_for_event(
+        merged, storage, writer, policy, config, "Org"
+    )
+    assert [edit[:2] for edit in writer.messages_edited] == [("chan", "original")]
+    assert storage.get_pr_channel_announcement("RepoA", 3)["status"] == "merged"
+    assert storage.get_pr_channel_announcement("repoa", 3)["status"] == "open"
+
+
 def _issue_opened_event(
     *,
     github_user: str = "alice",
@@ -3736,3 +3836,89 @@ def test_issue_opened_channel_notification_matches_repo_key_case_insensitively()
 
     assert result is True
     assert discord_writer.messages_sent[0][0] == "1465995983791063140"
+
+
+def _review_requested_event(requested_at: str) -> ContributionEvent:
+    return ContributionEvent(
+        github_user="Bob",
+        event_type="pr_review_requested",
+        repo="Gitcord",
+        created_at=datetime.fromisoformat(requested_at),
+        payload={
+            "pr_number": 30,
+            "title": "Add review DMs",
+            "pr_title": "Add review DMs",
+            "pr_author": "alice",
+            "requested_at": requested_at,
+            "requested_by": "alice",
+        },
+    )
+
+
+def _dispatch_review_requested(
+    events: list[ContributionEvent], *, enabled: bool = True
+) -> tuple[MockStorage, MockDiscordWriter]:
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    storage = MockStorage()
+    storage.verified_mappings = [{"discord_user_id": "discord-bob", "github_user": "bob"}]
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_requested=enabled)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+    for event in events:
+        _send_notifications_for_new_events([event], storage, discord_writer, policy, config, "AOSSIE-Org")
+    return storage, discord_writer
+
+
+def test_sync_sends_pr_review_requested_dm_to_reviewer() -> None:
+    _, discord_writer = _dispatch_review_requested([_review_requested_event("2024-01-05T10:00:00Z")])
+
+    assert len(discord_writer.dms_sent) == 1
+    assert discord_writer.dms_sent[0][0] == "discord-bob"
+    assert "PR Review Requested" in discord_writer.dms_sent[0][1]
+
+
+def test_sync_does_not_repeat_pr_review_requested_dm() -> None:
+    event = _review_requested_event("2024-01-05T10:00:00Z")
+    _, discord_writer = _dispatch_review_requested([event, event])
+
+    assert len(discord_writer.dms_sent) == 1
+
+
+def test_sync_sends_new_dm_when_review_requested_again() -> None:
+    _, discord_writer = _dispatch_review_requested(
+        [
+            _review_requested_event("2024-01-05T10:00:00Z"),
+            _review_requested_event("2024-01-08T10:00:00Z"),
+        ]
+    )
+
+    assert len(discord_writer.dms_sent) == 2
+
+
+def test_sync_skips_pr_review_requested_when_disabled() -> None:
+    _, discord_writer = _dispatch_review_requested(
+        [_review_requested_event("2024-01-05T10:00:00Z")], enabled=False
+    )
+
+    assert discord_writer.dms_sent == []
+
+
+def test_sync_skips_pr_review_requested_for_unlinked_reviewer() -> None:
+    from ghdcbot.engine.orchestrator import _send_notifications_for_new_events
+
+    storage = MockStorage()
+    discord_writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, pr_review_requested=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+
+    _send_notifications_for_new_events(
+        [_review_requested_event("2024-01-05T10:00:00Z")],
+        storage,
+        discord_writer,
+        policy,
+        config,
+        "AOSSIE-Org",
+    )
+
+    assert discord_writer.dms_sent == []

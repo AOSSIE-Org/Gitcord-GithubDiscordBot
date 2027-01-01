@@ -167,9 +167,13 @@ class GitHubRestAdapter:
         # Repos whose event discovery hit a fetch failure during the current sync. The
         # orchestrator must not advance the sync cursor past these repos' events.
         self._sync_incomplete_repos: set[str] = set()
+        # Page reads that failed; callers compare it before and after a fetch to see if it was cut short.
+        self._ingestion_failure_count = 0
         # True when the org repo listing was cut short, so some repos were never ingested.
         self._repo_listing_incomplete = False
         self._repo_names_lock = threading.Lock()
+        self._repo_listing_lock = threading.RLock()
+        self._pr_listing_incomplete = False
         self._ingesting_repo: str | None = None
         self._successful_issue_listing_repos: set[str] = set()
         self._failed_issue_listing_repos: set[str] = set()
@@ -202,6 +206,11 @@ class GitHubRestAdapter:
     def sync_repo_listing_incomplete(self) -> bool:
         """Whether the repo listing for the last sync could not be read in full."""
         return self._repo_listing_incomplete
+
+    @property
+    def pr_listing_incomplete(self) -> bool:
+        """Whether the last open PR listing could not be read in full."""
+        return bool(getattr(self, "_pr_listing_incomplete", False))
 
     def peek_repos_for_sync(self) -> int:
         self._ensure_sync_repos_cached()
@@ -327,15 +336,7 @@ class GitHubRestAdapter:
                 if now - cache_time < getattr(self, "_repo_names_cache_ttl", 60.0):
                     return cached_names
 
-            prev_repo_incomplete = bool(getattr(self, "_repo_listing_incomplete", False))
-            self._repo_listing_incomplete = False
-            try:
-                repos = list(self._list_repos())
-                current_incomplete = bool(getattr(self, "_repo_listing_incomplete", False))
-            finally:
-                self._repo_listing_incomplete = prev_repo_incomplete or bool(
-                    getattr(self, "_repo_listing_incomplete", False)
-                )
+            repos, current_incomplete = self._list_repos_with_status(sticky=True)
             names = [r["name"] for r in repos if isinstance(r, dict) and "name" in r]
 
             # Save to cache only when this repo discovery call succeeded in full
@@ -350,10 +351,12 @@ class GitHubRestAdapter:
         """Return every non-archived org repo name, ignoring the repos allow/deny filter.
 
         Used by /pr-channel, which must be able to connect repos not yet on the allowlist.
-        Raises RuntimeError when GitHub does not return the repo list.
+        Raises RuntimeError when GitHub does not return a complete repo list.
         """
-        repos, status = self._list_repos_from_path(f"/orgs/{self._org}/repos")
-        if status != 200:
+        repos, status, incomplete = self._list_repos_from_path_with_status(
+            f"/orgs/{self._org}/repos"
+        )
+        if status != 200 or incomplete:
             raise RuntimeError(f"Could not list repositories for {self._org} (status {status})")
         return [
             str(r["name"])
@@ -361,9 +364,92 @@ class GitHubRestAdapter:
             if isinstance(r, dict) and r.get("name") and not r.get("archived")
         ]
 
+    def _list_repos_with_status(self, *, sticky: bool = False) -> tuple[list[dict], bool]:
+        """List configured repositories and return (repos, incomplete) using call-local state."""
+        if "_list_repos" in self.__dict__:
+            return list(self._list_repos()), False
+
+        def _fetch_path(path: str) -> tuple[list[dict], int | None, bool]:
+            if "_list_repos_from_path" in self.__dict__:
+                r_list, r_status = self._list_repos_from_path(path)
+                return r_list, r_status, False
+            return self._list_repos_from_path_with_status(path)
+
+        repos, status, incomplete = _fetch_path(f"/orgs/{self._org}/repos")
+        if status == 200 and not repos:
+            self._logger.info("Organization has no repositories yet", extra={"org": self._org})
+        user_fallback = _load_user_fallback()
+        if user_fallback and status in {401, 403}:
+            self._logger.info("Falling back to user repositories (not an org member)")
+            repos, _, incomplete = _fetch_path("/user/repos")
+        self._last_repo_count = len(repos)
+        if not repos:
+            self._logger.warning("No repositories discovered", extra={"org": self._org})
+
+        filtered = _apply_repo_filter(repos, _load_repo_filter(), self._logger)
+        if not filtered:
+            self._logger.warning(
+                "All repositories filtered out; skipping ingestion",
+                extra={"org": self._org},
+            )
+        if sticky and incomplete:
+            lock = getattr(self, "_repo_listing_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._repo_listing_lock = lock
+            with lock:
+                self._repo_listing_incomplete = True
+        return list(filtered), incomplete
+
+    def list_open_pull_requests_with_status(
+        self, *, repo: str | None = None
+    ) -> tuple[list[dict], bool, frozenset[str]]:
+        """List open PRs and return (prs, incomplete, incomplete_repos) using request-local state."""
+        repos, repo_discovery_incomplete = self._list_repos_with_status()
+        if repo is not None:
+            clean_repo = repo.strip().lower()
+            matching = [
+                r
+                for r in repos
+                if str(r.get("name") or "").strip().lower() == clean_repo
+            ]
+            if not matching:
+                if repo_discovery_incomplete:
+                    return [], True, frozenset({"*"})
+                return [], False, frozenset()
+            all_prs: list[dict] = []
+            incomplete = False
+            for target_repo in matching:
+                repo_prs, repo_incomplete = self._list_repo_open_prs_with_status(target_repo)
+                all_prs.extend(repo_prs)
+                if repo_incomplete:
+                    incomplete = True
+            return (
+                all_prs,
+                incomplete,
+                frozenset({clean_repo}) if incomplete else frozenset(),
+            )
+
+        incomplete = False
+        incomplete_repos: set[str] = set()
+        if repo_discovery_incomplete:
+            incomplete = True
+            incomplete_repos.add("*")
+        all_prs = []
+        for target_repo in repos:
+            repo_prs, repo_incomplete = self._list_repo_open_prs_with_status(target_repo)
+            all_prs.extend(repo_prs)
+            if repo_incomplete:
+                incomplete = True
+                repo_name = str(target_repo.get("name") or "").strip().lower()
+                if repo_name:
+                    incomplete_repos.add(repo_name)
+        return all_prs, incomplete, frozenset(incomplete_repos)
+
     def list_open_pull_requests(self) -> Iterable[dict]:
-        for repo in self._list_repos():
-            yield from self._list_repo_open_prs(repo)
+        prs, incomplete, _ = self.list_open_pull_requests_with_status()
+        self._pr_listing_incomplete = incomplete
+        return prs
 
     def list_open_pull_requests_for_author(self, github_user: str) -> list[dict]:
         """List open PRs by one author via Search API (avoids scanning every repo).
@@ -754,9 +840,21 @@ class GitHubRestAdapter:
                             },
                         )
                     break
-                payload = response.json()
-                items = payload.get("items") if isinstance(payload, dict) else None
-                if not isinstance(items, list) or not items:
+                payload = self._parse_json_dict(
+                    response,
+                    context="GitHub search",
+                    extra={"github_user": author, "org": self._org, "log_label": log_label},
+                )
+                if payload is None:
+                    raise GitHubPaginationError(
+                        f"GitHub search returned unreadable JSON for {author}"
+                    )
+                items = payload.get("items")
+                if not isinstance(items, list):
+                    raise GitHubPaginationError(
+                        f"GitHub search returned non-list items for {author}"
+                    )
+                if not items:
                     break
                 for item in items:
                     if not isinstance(item, dict):
@@ -830,13 +928,23 @@ class GitHubRestAdapter:
                         },
                     )
                 return None
-            payload = response.json()
-            items = payload.get("items") if isinstance(payload, dict) else None
-            if not isinstance(items, list) or not items:
+            payload = self._parse_json_dict(
+                response,
+                context="GitHub search for author PRs in inactivity check",
+                extra={"github_user": author, "repo": repo_name, "org": self._org},
+            )
+            if payload is None:
+                return None
+            items = payload.get("items")
+            if not isinstance(items, list):
+                return None
+            if not items:
                 break
+            dict_items = 0
             for item in items:
                 if not isinstance(item, dict):
                     continue
+                dict_items += 1
                 pr_num = item.get("number")
                 if pr_num is None or pr_num in seen:
                     continue
@@ -852,6 +960,8 @@ class GitHubRestAdapter:
                     "created_at": item.get("created_at"),
                     "updated_at": item.get("updated_at"),
                 })
+            if dict_items == 0:
+                return None
             if len(items) < 100:
                 break
             page += 1
@@ -876,24 +986,54 @@ class GitHubRestAdapter:
         if response is None:
             return None
         if response.status_code == 200:
-            payload = response.json()
-            if isinstance(payload, dict):
+            payload = self._parse_json_dict(
+                response,
+                context="GitHub permission lookup",
+                extra={"org": org, "repo": repo_name, "github_user": user},
+            )
+            if payload is not None:
                 perm = payload.get("permission")
                 if isinstance(perm, str):
                     return perm.lower()
                 user_info = payload.get("user")
                 if isinstance(user_info, dict):
-                    perms = user_info.get("permissions") or {}
-                    for p in ("admin", "maintain", "push", "triage", "pull"):
-                        if perms.get(p):
-                            if p == "push":
-                                return "write"
-                            if p == "pull":
-                                return "read"
-                            return p
+                    perms = user_info.get("permissions")
+                    if isinstance(perms, dict):
+                        for p in ("admin", "maintain", "push", "triage", "pull"):
+                            if perms.get(p):
+                                if p == "push":
+                                    return "write"
+                                if p == "pull":
+                                    return "read"
+                                return p
         elif response.status_code == 404:
             return "none"
         return None
+
+    def _parse_json_dict(
+        self,
+        response: httpx.Response,
+        *,
+        context: str,
+        extra: dict | None = None,
+    ) -> dict | None:
+        """Decode response JSON and ensure it is a dict, logging a warning otherwise."""
+        log_extra = dict(extra or {})
+        try:
+            payload = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                f"{context} returned invalid JSON",
+                extra={**log_extra, "error": str(exc)},
+            )
+            return None
+        if not isinstance(payload, dict):
+            self._logger.warning(
+                f"{context} returned non-dict payload",
+                extra={**log_extra, "payload_type": type(payload).__name__},
+            )
+            return None
+        return payload
 
     def has_write_access(self, owner: str | None, repo: str, username: str) -> bool | None:
         """Check if user has write/maintainer access to repository.
@@ -1390,6 +1530,29 @@ class GitHubRestAdapter:
 
         return issues
 
+    def _parse_json_dict(
+        self,
+        response: httpx.Response,
+        *,
+        context: str,
+        extra: dict | None = None,
+    ) -> dict | None:
+        try:
+            data = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                f"Invalid JSON in GitHub {context} response",
+                extra={**(extra or {}), "error": str(exc)},
+            )
+            return None
+        if not isinstance(data, dict):
+            self._logger.warning(
+                f"Unexpected non-dict payload in GitHub {context} response",
+                extra={**(extra or {}), "payload_type": type(data).__name__},
+            )
+            return None
+        return data
+
     def get_pull_request(self, owner: str, repo: str, pr_number: int) -> dict | None:
         """Fetch a single pull request by number.
 
@@ -1397,7 +1560,11 @@ class GitHubRestAdapter:
         """
         response = self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}", params={})
         if response and response.status_code == 200:
-            return response.json()
+            return self._parse_json_dict(
+                response,
+                context="pull request",
+                extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+            )
         return None
 
     def get_pull_request_reviews(
@@ -1851,7 +2018,11 @@ class GitHubRestAdapter:
         """
         response = self._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}", params={})
         if response and response.status_code == 200:
-            return response.json()
+            return self._parse_json_dict(
+                response,
+                context="issue",
+                extra={"owner": owner, "repo": repo, "issue_number": issue_number},
+            )
         return None
 
     def _ingest_repo(self, repo: dict, since: datetime) -> Iterable[ContributionEvent]:
@@ -1911,25 +2082,9 @@ class GitHubRestAdapter:
         yield from helpful_comment_events
 
     def _list_repos(self) -> Sequence[dict]:
-        repos, status = self._list_repos_from_path(f"/orgs/{self._org}/repos")
-        if status == 200 and not repos:
-            self._logger.info("Organization has no repositories yet", extra={"org": self._org})
-        user_fallback = _load_user_fallback()
-        if user_fallback and status in {401, 403}:
-            self._logger.info("Falling back to user repositories (not an org member)")
-            self._repo_listing_incomplete = False
-            repos, _ = self._list_repos_from_path("/user/repos")
-        self._last_repo_count = len(repos)
-        if not repos:
-            self._logger.warning("No repositories discovered", extra={"org": self._org})
-
-        filtered = _apply_repo_filter(repos, _load_repo_filter(), self._logger)
-        if not filtered:
-            self._logger.warning(
-                "All repositories filtered out; skipping ingestion",
-                extra={"org": self._org},
-            )
-        return filtered
+        repos, incomplete = self._list_repos_with_status()
+        self._repo_listing_incomplete = incomplete
+        return repos
 
     def _collect_issue_events(
         self, owner: str, repo: str, since: datetime
@@ -2002,7 +2157,7 @@ class GitHubRestAdapter:
                             owner, repo, linked_issue_numbers
                         )
                     # Check CI status
-                    ci_failed = _check_pr_ci_status(pr, owner, repo, self._client)
+                    ci_failed = _check_pr_ci_status(pr, owner, repo, self._request)
                     base_branch = ((pr.get("base") or {}).get("ref") or "").strip()
                     payload = {
                         "pr_number": pr["number"],
@@ -2049,15 +2204,16 @@ class GitHubRestAdapter:
                             )
                         )
                 # Check if this PR reverts another PR (whether merged or not)
-                reverted_pr_number = _detect_reverted_pr(pr, owner, repo, self._client)
+                reverted_pr_number = _detect_reverted_pr(pr, owner, repo, self._request)
                 if reverted_pr_number:
                     # Fetch the reverted PR to check if it was merged
                     try:
-                        revert_response = self._client.get(
+                        revert_response = self._request(
+                            "GET",
                             f"/repos/{owner}/{repo}/pulls/{reverted_pr_number}",
-                            headers={"Accept": "application/vnd.github+json"},
+                            allow_404=True,
                         )
-                        if revert_response.status_code == 200:
+                        if revert_response is not None and revert_response.status_code == 200:
                             reverted_pr = revert_response.json()
                             reverted_merged_at = _parse_iso8601(reverted_pr.get("merged_at"))
                             if reverted_merged_at and reverted_merged_at >= since:
@@ -2111,10 +2267,13 @@ class GitHubRestAdapter:
         difficulty_labels = []
         for issue_number in issue_numbers:
             try:
-                response = self._client.get(
+                response = self._request(
+                    "GET",
                     f"/repos/{owner}/{repo}/issues/{issue_number}",
-                    headers={"Accept": "application/vnd.github+json"},
+                    allow_404=True,
                 )
+                if response is None:
+                    continue
                 if response.status_code == 200:
                     issue = response.json()
                     labels = issue.get("labels", [])
@@ -2181,18 +2340,57 @@ class GitHubRestAdapter:
     def _pull_request_timeline_lifecycle_events(
         self, owner: str, repo: str, pr: dict, pr_author: str | None = None, since: datetime | None = None
     ) -> Iterable[ContributionEvent]:
-        """Emit pr_closed and pr_reopened events from a single PR timeline fetch."""
+        """Emit pr_closed, pr_reopened and pr_review_requested events from a single PR timeline fetch.
+
+        pr_review_requested is emitted once per reviewer (latest request in the window), only
+        while the request is still pending and the PR is open. Both are decided from the
+        timeline, not from the PR dict (which can be older): open or closed comes from the
+        closed and reopened items, falling back to the PR dict's state; review_request_removed
+        items cancel a request in timeline order, so a removal in the same second still counts;
+        a reviewed item for that reviewer submitted after the request ends it too. If the
+        timeline read was cut short, no review requests are emitted (the repo is retried on
+        the next sync). Team requests are skipped because there is no single user to DM. Bot
+        reviewers are skipped.
+        """
         if not since:
             return
         pr_number = pr.get("number")
         if not pr_number:
             return
         try:
+            failures_before = self._ingestion_failure_count
             timeline_events = self._fetch_issue_timeline(owner, repo, pr_number)
+            timeline_complete = self._ingestion_failure_count == failures_before
             author = pr_author or (pr.get("user") or {}).get("login")
             if not author:
                 author = "<deleted>"
             merged_at = _parse_iso8601(pr.get("merged_at"))
+            # The PR dict can be older than the timeline, so replay closed/reopened in order.
+            pr_is_open = pr.get("state") == "open"
+            for item in timeline_events:
+                if item.get("event") == "closed":
+                    pr_is_open = False
+                elif item.get("event") == "reopened":
+                    pr_is_open = True
+            # Latest review each reviewer submitted. Reviewed items have submitted_at and no
+            # created_at, so they cannot be replayed in timeline order with the other items.
+            reviewed_at: dict[str, datetime] = {}
+            for item in timeline_events:
+                if item.get("event") != "reviewed":
+                    continue
+                state = str(item.get("state") or "").strip().lower()
+                if state not in {"approved", "changes_requested", "dismissed"}:
+                    continue
+                user, submitted_raw = item.get("user"), item.get("submitted_at")
+                if not isinstance(user, dict) or not isinstance(submitted_raw, str):
+                    continue
+                login = (user.get("login") or "").strip().lower()
+                submitted_at = _parse_iso8601(submitted_raw)
+                if not login or not submitted_at or submitted_at.tzinfo is None:
+                    continue
+                if login not in reviewed_at or submitted_at > reviewed_at[login]:
+                    reviewed_at[login] = submitted_at
+            latest_review_requests: dict[str, ContributionEvent] = {}
 
             for index, event in enumerate(timeline_events):
                 event_type = event.get("event")
@@ -2245,6 +2443,69 @@ class GitHubRestAdapter:
                         created_at=created_at,
                         payload=payload,
                     )
+                elif event_type == "review_requested":
+                    requested_reviewer = event.get("requested_reviewer")
+                    if not isinstance(requested_reviewer, dict):
+                        # A team review request has requested_team and no requested_reviewer:
+                        # there is no single user to DM, so it is skipped on purpose.
+                        requested_team = event.get("requested_team")
+                        extra = {"repo": repo, "pr_number": pr_number}
+                        if isinstance(requested_team, dict):
+                            extra["requested_team"] = requested_team.get("slug")
+                        self._logger.debug(
+                            "Skipping review request: team request, no individual reviewer to DM",
+                            extra=extra,
+                        )
+                        continue
+                    reviewer = (requested_reviewer.get("login") or "").strip()
+                    if not reviewer or _is_bot_user(requested_reviewer):
+                        continue
+                    last_review = reviewed_at.get(reviewer.lower())
+                    if last_review and last_review > created_at:
+                        continue
+                    previous = latest_review_requests.get(reviewer.lower())
+                    if previous and previous.created_at > created_at:
+                        continue
+                    payload = {
+                        "pr_number": pr_number,
+                        "title": pr.get("title"),
+                        "pr_title": pr.get("title"),
+                        "pr_author": author,
+                        "repository": repo,
+                        "html_url": pr.get("html_url"),
+                        "requested_at": event.get("created_at"),
+                    }
+                    requested_by = (
+                        (event.get("review_requester") or {}).get("login")
+                        or (event.get("actor") or {}).get("login")
+                        or ""
+                    ).strip()
+                    if requested_by:
+                        payload["requested_by"] = requested_by
+                    latest_review_requests[reviewer.lower()] = ContributionEvent(
+                        github_user=reviewer,
+                        event_type="pr_review_requested",
+                        repo=repo,
+                        created_at=created_at,
+                        payload=payload,
+                    )
+                elif event_type == "review_request_removed":
+                    # Applied in timeline order, so a removal in the same second cancels the request.
+                    removed = event.get("requested_reviewer")
+                    if isinstance(removed, dict):
+                        latest_review_requests.pop((removed.get("login") or "").strip().lower(), None)
+            if not timeline_complete:
+                if latest_review_requests:
+                    self._logger.debug(
+                        "Skipping review requests: PR timeline read was cut short",
+                        extra={
+                            "repo": repo,
+                            "pr_number": pr_number,
+                            "reviewers": sorted(latest_review_requests),
+                        },
+                    )
+            elif pr_is_open:
+                yield from latest_review_requests.values()
         except Exception as e:
             self._logger.debug(
                 "Failed to fetch PR timeline for lifecycle events",
@@ -2691,23 +2952,61 @@ class GitHubRestAdapter:
             if hasattr(self, "_failed_issue_listing_repos"):
                 self._failed_issue_listing_repos.add(repo_name)
 
-    def _list_repo_open_prs(self, repo: dict) -> Iterable[dict]:
+    def _list_repo_open_prs_with_status(self, repo: dict) -> tuple[list[dict], bool]:
         owner = repo["owner"]["login"]
         repo_name = repo["name"]
         params = {"state": "open", "per_page": 100}
-        for page in self._paginate(f"/repos/{owner}/{repo_name}/pulls", params=params):
-            for pr in page:
-                author = (pr.get("user") or {}).get("login") if pr.get("user") else None
-                yield {
-                    "repo": repo["name"],
-                    "number": pr["number"],
-                    "author": author,
-                    "title": pr.get("title"),
-                    "html_url": pr.get("html_url"),
-                    "created_at": pr.get("created_at"),
-                    "head_sha": (pr.get("head") or {}).get("sha"),
-                    "draft": bool(pr.get("draft", False)),
-                }
+        prs: list[dict] = []
+        incomplete = False
+        try:
+            try:
+                pages = self._paginate(
+                    f"/repos/{owner}/{repo_name}/pulls", params=params, raise_on_error=True
+                )
+            except TypeError as exc:
+                if "raise_on_error" not in str(exc):
+                    raise
+                pages = self._paginate(f"/repos/{owner}/{repo_name}/pulls", params=params)
+            for page in pages:
+                for pr in page:
+                    author = (pr.get("user") or {}).get("login") if pr.get("user") else None
+                    requested_reviewers = [
+                        r["login"]
+                        for r in (pr.get("requested_reviewers") or [])
+                        if isinstance(r, dict) and isinstance(r.get("login"), str) and r["login"].strip()
+                    ]
+                    requested_teams = [
+                        t["slug"]
+                        for t in (pr.get("requested_teams") or [])
+                        if isinstance(t, dict) and isinstance(t.get("slug"), str) and t["slug"].strip()
+                    ]
+                    prs.append({
+                        "repo": repo["name"],
+                        "number": pr["number"],
+                        "author": author,
+                        "title": pr.get("title"),
+                        "html_url": pr.get("html_url"),
+                        "created_at": pr.get("created_at"),
+                        "head_sha": (pr.get("head") or {}).get("sha"),
+                        "draft": bool(pr.get("draft", False)),
+                        "requested_reviewers": requested_reviewers,
+                        "requested_teams": requested_teams,
+                        "has_requested_teams": bool(pr.get("requested_teams")),
+                    })
+        except Exception:
+            incomplete = True
+            self._logger.warning(
+                "Failed to list open pull requests for repository; workload snapshot incomplete",
+                extra={"repo": repo_name, "owner": owner},
+                exc_info=True,
+            )
+        return prs, incomplete
+
+    def _list_repo_open_prs(self, repo: dict) -> Iterable[dict]:
+        prs, incomplete = self._list_repo_open_prs_with_status(repo)
+        if incomplete:
+            self._pr_listing_incomplete = True
+        return prs
 
     def _paginate(
         self,
@@ -2735,10 +3034,8 @@ class GitHubRestAdapter:
                     extra={"path": path, "status_code": response.status_code},
                 )
                 return
-            data = response.json()
-            if not isinstance(data, list):
-                if raise_on_error:
-                    raise GitHubPaginationError(f"GitHub request returned non-list data: {path}")
+            data = self._parse_json_list(response, path=path, raise_on_error=raise_on_error)
+            if data is None:
                 self._mark_ingestion_incomplete(path)
                 return
             if not data:
@@ -2750,6 +3047,7 @@ class GitHubRestAdapter:
 
     def _mark_ingestion_incomplete(self, path: str) -> None:
         """Record that a page read failed while a repo was being ingested."""
+        self._ingestion_failure_count += 1
         repo_name = self._ingesting_repo
         if repo_name is None:
             return
@@ -2760,30 +3058,101 @@ class GitHubRestAdapter:
             )
         self._sync_incomplete_repos.add(repo_name)
 
-    def _list_repos_from_path(self, path: str) -> tuple[list[dict], int | None]:
+    def _parse_json_list(
+        self,
+        response: httpx.Response,
+        *,
+        path: str,
+        raise_on_error: bool = False,
+    ) -> list | None:
+        try:
+            data = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            if raise_on_error:
+                raise GitHubPaginationError(
+                    f"GitHub request returned invalid JSON: {path}"
+                ) from exc
+            self._logger.warning(
+                "Invalid JSON in GitHub paginated response",
+                extra={"path": path, "error": str(exc)},
+            )
+            return None
+        if not isinstance(data, list):
+            if raise_on_error:
+                raise GitHubPaginationError(f"GitHub request returned non-list data: {path}")
+            self._logger.warning(
+                "Unexpected non-list payload in GitHub paginated response",
+                extra={"path": path, "payload_type": type(data).__name__},
+            )
+            return None
+        return data
+
+    def _list_repos_from_path_with_status(
+        self, path: str
+    ) -> tuple[list[dict], int | None, bool]:
         repos: list[dict] = []
         params = {"per_page": 100, "page": 1}
         response = self._request_with_status("GET", path, params=params)
         if response is None:
-            self._repo_listing_incomplete = True
-            return [], None
+            return [], None, True
         if response.status_code != 200:
-            self._repo_listing_incomplete = True
-            return [], response.status_code
-        data = response.json()
-        if not isinstance(data, list):
-            self._repo_listing_incomplete = True
-            self._logger.warning(
-                "GitHub repository listing returned non-list data",
-                extra={"path": path},
-            )
-            return [], response.status_code
-
+            return [], response.status_code, True
+        data = self._parse_json_list(response, path=path, raise_on_error=False)
+        if data is None:
+            return [], response.status_code, True
         repos.extend(data)
+        incomplete = False
         if _has_next_page(response.headers.get("Link")):
-            for page in self._paginate_from_page(path, {"per_page": 100}, start_page=2):
+            pages, page_incomplete = self._paginate_from_page_with_status(
+                path, {"per_page": 100}, start_page=2
+            )
+            for page in pages:
                 repos.extend(page)
-        return repos, response.status_code
+            if page_incomplete:
+                incomplete = True
+        return repos, response.status_code, incomplete
+
+    def _list_repos_from_path(self, path: str) -> tuple[list[dict], int | None]:
+        repos, status, incomplete = self._list_repos_from_path_with_status(path)
+        if incomplete:
+            self._repo_listing_incomplete = True
+        return repos, status
+
+    def _paginate_from_page_with_status(
+        self,
+        path: str,
+        params: dict,
+        start_page: int,
+        *,
+        raise_on_error: bool = False,
+    ) -> tuple[list[list], bool]:
+        pages: list[list] = []
+        page = start_page
+        while True:
+            response = self._request("GET", path, params={**params, "page": page})
+            if response is None:
+                if raise_on_error:
+                    raise GitHubPaginationError(f"GitHub request failed: {path}")
+                return pages, True
+            if response.status_code != 200:
+                if raise_on_error:
+                    raise GitHubPaginationError(
+                        f"GitHub request failed with status {response.status_code}: {path}"
+                    )
+                self._logger.warning(
+                    "GitHub request failed",
+                    extra={"path": path, "status_code": response.status_code},
+                )
+                return pages, True
+            data = self._parse_json_list(response, path=path, raise_on_error=raise_on_error)
+            if data is None:
+                return pages, True
+            if not data:
+                return pages, False
+            pages.append(data)
+            if not _has_next_page(response.headers.get("Link")):
+                return pages, False
+            page += 1
 
     def _paginate_from_page(
         self,
@@ -2793,37 +3162,12 @@ class GitHubRestAdapter:
         *,
         raise_on_error: bool = False,
     ) -> Iterator[list]:
-        page = start_page
-        while True:
-            response = self._request("GET", path, params={**params, "page": page})
-            if response is None:
-                if raise_on_error:
-                    raise GitHubPaginationError(f"GitHub request failed: {path}")
-                self._repo_listing_incomplete = True
-                return
-            if response.status_code != 200:
-                if raise_on_error:
-                    raise GitHubPaginationError(
-                        f"GitHub request failed with status {response.status_code}: {path}"
-                    )
-                self._repo_listing_incomplete = True
-                self._logger.warning(
-                    "GitHub request failed",
-                    extra={"path": path, "status_code": response.status_code},
-                )
-                return
-            data = response.json()
-            if not isinstance(data, list):
-                if raise_on_error:
-                    raise GitHubPaginationError(f"GitHub request returned non-list data: {path}")
-                self._repo_listing_incomplete = True
-                return
-            if not data:
-                return
-            yield data
-            if not _has_next_page(response.headers.get("Link")):
-                return
-            page += 1
+        pages, incomplete = self._paginate_from_page_with_status(
+            path, params, start_page, raise_on_error=raise_on_error
+        )
+        if incomplete:
+            self._repo_listing_incomplete = True
+        yield from pages
 
     def _execute_request_with_retries(
         self,
@@ -3176,7 +3520,12 @@ def _extract_linked_issue_numbers(pr_body: str) -> list[int]:
     return sorted(list(issue_numbers))
 
 
-def _detect_reverted_pr(pr: dict, owner: str, repo: str, client: httpx.Client) -> int | None:
+def _detect_reverted_pr(
+    pr: dict,
+    owner: str,
+    repo: str,
+    request_fn: Callable[..., httpx.Response | None],
+) -> int | None:
     """Detect if a PR reverts another PR.
 
     Checks PR title/body and commit messages for revert patterns.
@@ -3203,11 +3552,12 @@ def _detect_reverted_pr(pr: dict, owner: str, repo: str, client: httpx.Client) -
     if pr_number:
         try:
             # Get commits for this PR
-            response = client.get(
+            response = request_fn(
+                "GET",
                 f"/repos/{owner}/{repo}/pulls/{pr_number}/commits",
-                headers={"Accept": "application/vnd.github+json"},
+                allow_404=True,
             )
-            if response.status_code == 200:
+            if response is not None and response.status_code == 200:
                 commits = response.json()
                 for commit in commits:
                     commit_msg = (commit.get("commit", {}).get("message") or "").lower()
@@ -3235,7 +3585,12 @@ def _detect_reverted_pr(pr: dict, owner: str, repo: str, client: httpx.Client) -
     return None
 
 
-def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -> bool:
+def _check_pr_ci_status(
+    pr: dict,
+    owner: str,
+    repo: str,
+    request_fn: Callable[..., httpx.Response | None],
+) -> bool:
     """Check if PR was merged with failing CI status.
 
     Returns True if merged_at exists and CI checks failed at merge time.
@@ -3248,11 +3603,12 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
 
     try:
         # Check check runs for the merge commit
-        response = client.get(
+        response = request_fn(
+            "GET",
             f"/repos/{owner}/{repo}/commits/{merge_sha}/check-runs",
-            headers={"Accept": "application/vnd.github+json"},
+            allow_404=True,
         )
-        if response.status_code == 200:
+        if response is not None and response.status_code == 200:
             data = response.json()
             check_runs = data.get("check_runs", [])
             # If any check run failed, CI failed
@@ -3261,11 +3617,12 @@ def _check_pr_ci_status(pr: dict, owner: str, repo: str, client: httpx.Client) -
                 if conclusion == "failure":
                     return True
         # Also check status API (legacy status checks)
-        status_response = client.get(
+        status_response = request_fn(
+            "GET",
             f"/repos/{owner}/{repo}/commits/{merge_sha}/status",
-            headers={"Accept": "application/vnd.github+json"},
+            allow_404=True,
         )
-        if status_response.status_code == 200:
+        if status_response is not None and status_response.status_code == 200:
             status_data = status_response.json()
             state = (status_data.get("state") or "").lower()
             if state == "failure":

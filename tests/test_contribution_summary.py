@@ -4,6 +4,7 @@ import pytest
 
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.core.models import ContributionEvent
+from ghdcbot.engine import metrics
 
 
 def test_list_contribution_summaries_counts_activity(tmp_path) -> None:
@@ -228,7 +229,6 @@ def test_list_contribution_summaries_canonical_casing_from_identity_links(tmp_pa
     storage = SqliteStorage(str(tmp_path))
     storage.init_schema()
 
-    # Link identity with canonical casing "OctoCat"
     storage.create_identity_claim(
         discord_user_id="123456",
         github_user="OctoCat",
@@ -240,7 +240,6 @@ def test_list_contribution_summaries_canonical_casing_from_identity_links(tmp_pa
     period_end = datetime(2024, 1, 31, tzinfo=timezone.utc)
     period_start = period_end - timedelta(days=30)
 
-    # Record event with lowercase "octocat"
     events = [
         ContributionEvent(
             github_user="octocat",
@@ -263,19 +262,16 @@ def test_list_contribution_summaries_unverified_claim_ignored(tmp_path) -> None:
     storage = SqliteStorage(str(tmp_path))
     storage.init_schema()
 
-    # Create unverified/pending claim with lowercase "octocat"
     storage.create_identity_claim(
         discord_user_id="123456",
         github_user="octocat",
         verification_code="code123",
         expires_at=datetime.now(timezone.utc) + timedelta(days=1),
     )
-    # Intentionally do not call mark_identity_verified
 
     period_end = datetime(2024, 1, 31, tzinfo=timezone.utc)
     period_start = period_end - timedelta(days=30)
 
-    # Record event with mixed-case "OctoCat"
     events = [
         ContributionEvent(
             github_user="OctoCat",
@@ -291,3 +287,30 @@ def test_list_contribution_summaries_unverified_claim_ignored(tmp_path) -> None:
     assert len(summaries) == 1
     assert summaries[0].github_user == "OctoCat"
     assert summaries[0].issues_opened == 1
+
+
+def test_build_contribution_summary_message_normalizes_naive_now(monkeypatch):
+    observed_windows = []
+
+    def fake_get_contribution_metrics(storage, period_start, period_end, weights=None):
+        assert period_start.tzinfo == timezone.utc
+        assert period_end.tzinfo == timezone.utc
+        observed_windows.append((period_start, period_end))
+        return []
+    monkeypatch.setattr(
+        metrics,
+        "get_contribution_metrics",
+        fake_get_contribution_metrics,
+    )
+
+    naive_now = datetime(2024, 1, 31, 12, 0, 0)
+
+    result = metrics.build_contribution_summary_message(
+        storage=None,
+        github_user="alice",
+        now=naive_now,
+    )
+
+    assert len(observed_windows) == 2
+    assert "Last 7 days:" in result
+    assert "Last 30 days:" in result

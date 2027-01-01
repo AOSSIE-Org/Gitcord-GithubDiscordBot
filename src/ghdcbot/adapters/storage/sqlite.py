@@ -16,6 +16,14 @@ from ghdcbot.core.models import ContributionEvent, ContributionSummary, Score
 logger = logging.getLogger(__name__)
 
 
+class IdentityClaimExpiredError(ValueError):
+    """Raised when a pending identity claim expires before verification commits."""
+
+
+class IdentityClaimChangedError(ValueError):
+    """Raised when a pending identity claim changes or is replaced during verification."""
+
+
 class SqliteStorage:
     def __init__(self, data_dir: str, *, read_only: bool = False) -> None:
         self._db_path = Path(data_dir) / "state.db"
@@ -241,6 +249,15 @@ class SqliteStorage:
                     first_seen_after TEXT NOT NULL,
                     PRIMARY KEY (repo, pr_number, head_sha)
                 );
+                CREATE TABLE IF NOT EXISTS contributor_availability (
+                    discord_user_id TEXT PRIMARY KEY,
+                    github_user TEXT,
+                    unavailable_until TEXT NOT NULL,
+                    reason TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_contributor_availability_until
+                    ON contributor_availability (unavailable_until);
                 """
             )
             _add_pr_timeline_columns(conn)
@@ -663,8 +680,13 @@ class SqliteStorage:
             ).fetchone()
         return dict(row) if row else None
 
-    def mark_identity_verified(self, discord_user_id: str, github_user: str) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+    def mark_identity_verified(
+        self,
+        discord_user_id: str,
+        github_user: str,
+        *,
+        expected_verification_code: str | None = None,
+    ) -> None:
         gh_norm = github_user.strip().lower()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -688,18 +710,71 @@ class SqliteStorage:
             ).fetchone()
             if row:
                 raise ValueError("discord_user_id is already verified for another GitHub user")
-            conn.execute(
-                """
-                UPDATE identity_links
-                SET verified = 1,
-                    verified_at = ?,
-                    verification_code = NULL,
-                    expires_at = NULL,
-                    unlinked_at = NULL
-                WHERE discord_user_id = ? AND github_user_normalized = ?
-                """,
-                (now, discord_user_id, gh_norm),
-            )
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.isoformat()
+            if expected_verification_code is not None:
+                cursor = conn.execute(
+                    """
+                    UPDATE identity_links
+                    SET verified = 1,
+                        verified_at = ?,
+                        verification_code = NULL,
+                        expires_at = NULL,
+                        unlinked_at = NULL
+                    WHERE discord_user_id = ?
+                      AND github_user_normalized = ?
+                      AND verified = 0
+                      AND unlinked_at IS NULL
+                      AND verification_code = ?
+                      AND expires_at IS NOT NULL
+                      AND expires_at > ?
+                    """,
+                    (now, discord_user_id, gh_norm, expected_verification_code, now),
+                )
+                if cursor.rowcount != 1:
+                    current = conn.execute(
+                        """
+                        SELECT verified, verification_code, expires_at, unlinked_at
+                        FROM identity_links
+                        WHERE discord_user_id = ? AND github_user_normalized = ?
+                        """,
+                        (discord_user_id, gh_norm),
+                    ).fetchone()
+                    if (
+                        current
+                        and int(current["verified"] or 0) == 1
+                        and current["unlinked_at"] is None
+                    ):
+                        return
+                    if (
+                        current
+                        and int(current["verified"] or 0) == 0
+                        and current["unlinked_at"] is None
+                        and current["verification_code"] == expected_verification_code
+                        and (
+                            not current["expires_at"]
+                            or _parse_utc(current["expires_at"]) <= now_dt
+                        )
+                    ):
+                        raise IdentityClaimExpiredError(
+                            "Identity verification code expired during verification; please try again."
+                        )
+                    raise IdentityClaimChangedError(
+                        "Pending identity claim changed or was replaced during verification; please try again."
+                    )
+            else:
+                conn.execute(
+                    """
+                    UPDATE identity_links
+                    SET verified = 1,
+                        verified_at = ?,
+                        verification_code = NULL,
+                        expires_at = NULL,
+                        unlinked_at = NULL
+                    WHERE discord_user_id = ? AND github_user_normalized = ?
+                    """,
+                    (now, discord_user_id, gh_norm),
+                )
             # The owner proved control of the account: drop competing pending claims for it,
             # while preserving historical unlinked rows (unlinked_at IS NOT NULL).
             conn.execute(
@@ -1037,30 +1112,44 @@ class SqliteStorage:
                 ),
             )
 
+    @staticmethod
+    def _find_pr_channel_announcement(
+        conn: sqlite3.Connection, repo: str, pr_number: int
+    ) -> sqlite3.Row | None:
+        """Resolve an exact match first, or a unique case-insensitive alias."""
+        select = "SELECT * FROM pr_channel_announcements"
+        params = (repo, int(pr_number))
+        row = conn.execute(select + " WHERE repo = ? AND pr_number = ?", params).fetchone()
+        if row is not None:
+            return row
+        rows = conn.execute(
+            select + " WHERE repo = ? COLLATE NOCASE AND pr_number = ? LIMIT 2",
+            params,
+        ).fetchall()
+        if len(rows) > 1:
+            # Existing case variants may refer to different Discord messages.
+            logger.warning(
+                "Ambiguous case-insensitive PR announcement for %s#%s", repo, pr_number
+            )
+            return None
+        return rows[0] if rows else None
+
     def get_pr_channel_announcement(self, repo: str, pr_number: int) -> dict | None:
-        """Return tracked PR channel announcement or None (e.g. pre-feature opens)."""
+        """Return an exact or unique case-insensitive tracked PR announcement."""
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT repo, pr_number, channel_id, message_id, status, pr_title, author_github,
-                       created_at, updated_at
-                FROM pr_channel_announcements
-                WHERE repo = ? AND pr_number = ?
-                """,
-                (repo, int(pr_number)),
-            ).fetchone()
+            row = self._find_pr_channel_announcement(conn, repo, pr_number)
         if not row:
             return None
         return {
-            "repo": row[0],
-            "pr_number": row[1],
-            "channel_id": row[2],
-            "message_id": row[3],
-            "status": row[4],
-            "pr_title": row[5],
-            "author_github": row[6],
-            "created_at": row[7],
-            "updated_at": row[8],
+            "repo": row["repo"],
+            "pr_number": row["pr_number"],
+            "channel_id": row["channel_id"],
+            "message_id": row["message_id"],
+            "status": row["status"],
+            "pr_title": row["pr_title"],
+            "author_github": row["author_github"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }
 
     def mark_pr_channel_announcement_status(
@@ -1093,15 +1182,10 @@ class SqliteStorage:
             for repo, pr_number, head_sha in heads:
                 if not head_sha:
                     continue
-                row = conn.execute(
-                    """
-                    SELECT last_head_sha, head_checked_at FROM pr_channel_announcements
-                    WHERE repo = ? AND pr_number = ? AND status = 'open'
-                    """,
-                    (repo, int(pr_number)),
-                ).fetchone()
-                if row is None:
+                row = self._find_pr_channel_announcement(conn, repo, pr_number)
+                if row is None or row["status"] != "open":
                     continue
+                repo = row["repo"]
                 if row["last_head_sha"] and row["last_head_sha"] != head_sha:
                     conn.execute(
                         """
@@ -1145,13 +1229,17 @@ class SqliteStorage:
 
     def mark_pr_announcements_for_refresh(self, keys: Iterable[tuple[str, int]]) -> None:
         with self._connect() as conn:
-            conn.executemany(
-                """
-                UPDATE pr_channel_announcements SET needs_refresh = 1
-                WHERE repo = ? AND pr_number = ?
-                """,
-                [(repo, int(pr_number)) for repo, pr_number in keys],
-            )
+            for repo, pr_number in keys:
+                row = self._find_pr_channel_announcement(conn, repo, pr_number)
+                if row is None:
+                    continue
+                conn.execute(
+                    """
+                    UPDATE pr_channel_announcements SET needs_refresh = 1
+                    WHERE repo = ? AND pr_number = ?
+                    """,
+                    (row["repo"], int(pr_number)),
+                )
 
     def list_pr_announcements_needing_refresh(self, limit: int) -> list[dict]:
         with self._connect() as conn:
@@ -2309,6 +2397,83 @@ class SqliteStorage:
             "deleted_expired_claims": deleted_expired_claims,
         }
 
+    def set_contributor_ooo(
+        self,
+        discord_user_id: str,
+        github_user: str | None,
+        unavailable_until: datetime,
+        reason: str | None = None,
+    ) -> dict:
+        """Persist or update an out-of-office availability window for a contributor."""
+        self.init_schema()
+        until_str = _ensure_utc(unavailable_until).isoformat()
+        now_str = datetime.now(timezone.utc).isoformat()
+        clean_gh = github_user.strip() if isinstance(github_user, str) and github_user.strip() else None
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO contributor_availability
+                    (discord_user_id, github_user, unavailable_until, reason, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(discord_user_id) DO UPDATE SET
+                    github_user = excluded.github_user,
+                    unavailable_until = excluded.unavailable_until,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (str(discord_user_id), clean_gh, until_str, clean_reason, now_str),
+            )
+        return {
+            "discord_user_id": str(discord_user_id),
+            "github_user": clean_gh,
+            "unavailable_until": until_str,
+            "reason": clean_reason,
+            "updated_at": now_str,
+        }
+
+    def clear_contributor_ooo(self, discord_user_id: str) -> bool:
+        """Remove a contributor's OOO record. Returns True if a row was deleted."""
+        self.init_schema()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM contributor_availability WHERE discord_user_id = ?",
+                (str(discord_user_id),),
+            )
+            return cur.rowcount > 0
+
+    def get_contributor_ooo(
+        self, discord_user_id: str, *, now: datetime | None = None
+    ) -> dict | None:
+        """Return active OOO record for a Discord user, or None if available/expired."""
+        self.init_schema()
+        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT discord_user_id, github_user, unavailable_until, reason, updated_at
+                FROM contributor_availability
+                WHERE discord_user_id = ? AND unavailable_until > ?
+                """,
+                (str(discord_user_id), ref),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_active_ooo_contributors(self, *, now: datetime | None = None) -> list[dict]:
+        """List all contributors whose OOO window has not expired yet."""
+        self.init_schema()
+        ref = _ensure_utc(now or datetime.now(timezone.utc)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT discord_user_id, github_user, unavailable_until, reason, updated_at
+                FROM contributor_availability
+                WHERE unavailable_until > ?
+                ORDER BY unavailable_until ASC, discord_user_id ASC
+                """,
+                (ref,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
 def _contribution_event_already_stored(
     conn: sqlite3.Connection, event: ContributionEvent, created_at: str

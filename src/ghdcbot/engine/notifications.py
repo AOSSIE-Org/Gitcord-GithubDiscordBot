@@ -440,7 +440,9 @@ def update_pr_channel_announcement_for_event(
             return False
         message, embeds = built
 
-    dedupe_key = f"pr_channel_lifecycle:{event.repo}:{pr_number}:{status}"
+    # Mutate and claim by the spelling stored with the message we actually edit.
+    tracked_repo = tracked.get("repo") or event.repo
+    dedupe_key = f"pr_channel_lifecycle:{tracked_repo}:{pr_number}:{status}"
     try:
         claimed = _claim_notification_sent(
             storage, dedupe_key, event, "", tracked.get("channel_id"), actor if status != "open" else author_github
@@ -521,7 +523,7 @@ def update_pr_channel_announcement_for_event(
     try:
         if callable(mark):
             try:
-                mark(event.repo, int(pr_number), status)
+                mark(tracked_repo, int(pr_number), status)
             except Exception as exc:
                 # Discord already edited; release claim so a later sync can retry
                 # status persistence (row may still be "open").
@@ -546,6 +548,8 @@ def send_issue_opened_channel_notification(
     config: NotificationConfig,
     pr_open_channels: dict[str, str],
     github_org: str,
+    *,
+    github_web_origin: str = "https://github.com",
 ) -> bool:
     """Post an issue-opened announcement to a repo-mapped Discord channel/thread.
 
@@ -591,6 +595,7 @@ def send_issue_opened_channel_notification(
         include_link_nudge=author_discord_id is None,
         labels=event.payload.get("labels") or [],
         created_at=event.payload.get("created_at") or event.created_at,
+        github_web_origin=github_web_origin,
     )
     if not message_built:
         return False
@@ -656,29 +661,33 @@ def send_issue_opened_channel_notification(
         if message_id:
             save = getattr(storage, "save_issue_channel_announcement", None)
             if callable(save):
-                try:
-                    save(
-                        repo=event.repo,
-                        issue_number=int(issue_number),
-                        channel_id=channel_id,
-                        message_id=message_id,
-                        issue_title=event.payload.get("title"),
-                        author_github=author_github,
-                        assignee_github=assignee_stored,
-                        status="open",
-                        created_at=event.payload.get("created_at") or event.created_at,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to track issue_opened channel message for lifecycle edits",
-                        exc_info=True,
-                        extra={
-                            "error": str(exc),
-                            "channel_id": channel_id,
-                            "repo": event.repo,
-                            "issue_number": issue_number,
-                        },
-                    )
+                for attempt in range(3):
+                    try:
+                        save(
+                            repo=event.repo,
+                            issue_number=int(issue_number),
+                            channel_id=channel_id,
+                            message_id=message_id,
+                            issue_title=event.payload.get("title"),
+                            author_github=author_github,
+                            assignee_github=assignee_stored,
+                            status="open",
+                            created_at=event.payload.get("created_at") or event.created_at,
+                        )
+                        break
+                    except Exception as exc:
+                        if attempt == 2:
+                            logger.warning(
+                                "Failed to track issue_opened channel message for lifecycle edits",
+                                exc_info=True,
+                                extra={
+                                    "error": str(exc),
+                                    "channel_id": channel_id,
+                                    "repo": event.repo,
+                                    "issue_number": issue_number,
+                                    "message_id": message_id,
+                                },
+                            )
         _audit_notification(storage, event, notify_discord_id, channel_id, author_github)
         return True
     _release_notification_claim(storage, dedupe_key)
@@ -1077,6 +1086,7 @@ def _build_issue_channel_message(
     labels: list[str] | None = None,
     created_at: object | None = None,
     closed_at: object | None = None,
+    github_web_origin: str = "https://github.com",
 ) -> tuple[str, list[dict]] | None:
     """Build issue channel announcement as a colored Bruno-format embed.
 
@@ -1085,8 +1095,9 @@ def _build_issue_channel_message(
     in message content.
     """
     issue_title = _sanitize_discord_title(title)
-    raw_url = f"https://github.com/{github_org}/{repo}/issues/{issue_number}"
-    repo_url = f"https://github.com/{github_org}/{repo}"
+    web_origin = (github_web_origin or "https://github.com").strip().rstrip("/")
+    raw_url = f"{web_origin}/{github_org}/{repo}/issues/{issue_number}"
+    repo_url = f"{web_origin}/{github_org}/{repo}"
 
     header = _bruno_item_header(
         kind="Issue",
@@ -1761,6 +1772,7 @@ def _notification_actor(event: ContributionEvent) -> str | None:
         "issue_assigned": "assigned_by",
         "pr_closed": "closed_by",
         "pr_reopened": "reopened_by",
+        "pr_review_requested": "requested_by",
         "issue_reopened": "reopened_by",
     }.get(event.event_type)
     return event.payload.get(actor_key) if actor_key else None
@@ -1814,6 +1826,10 @@ def _build_dedupe_key(event: ContributionEvent, target_github_user: str) -> str:
     if event.event_type == "pr_closed":
         closed_at = event.payload.get("closed_at") or event.created_at.isoformat()
         return f"{event.event_type}:{event.repo}:{target}:{user_key}:{closed_at}"
+
+    if event.event_type == "pr_review_requested":
+        requested_at = event.payload.get("requested_at") or event.created_at.isoformat()
+        return f"{event.event_type}:{event.repo}:{target}:{user_key}:{requested_at}"
 
     if event.event_type in {"issue_reopened", "pr_reopened"}:
         reopened_at = event.payload.get("reopened_at") or event.created_at.isoformat()

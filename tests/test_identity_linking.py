@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+import threading
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +25,7 @@ from ghdcbot.config.models import (
     RoleMappingConfig,
     RuntimeConfig,
 )
-from ghdcbot.engine.identity_linking import IdentityLinkService
+from ghdcbot.engine.identity_linking import IdentityLinkService, LinkClaim
 from ghdcbot.engine.orchestrator import Orchestrator
 
 
@@ -302,6 +303,7 @@ def test_unlink_succeeds_after_cooldown(tmp_path: Path) -> None:
     assert row is not None
     assert row["verified"] == 0
     assert row["unlinked_at"] is not None
+
     assert len(storage.list_verified_identity_mappings()) == 0
 
 
@@ -1091,7 +1093,7 @@ def test_creating_or_verifying_claim_preserves_other_users_unlinked_history(
 ) -> None:
     storage = SqliteStorage(data_dir=str(tmp_path))
     storage.init_schema()
-    expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+    expires = datetime.now(UTC) + timedelta(minutes=10)
 
     # 1. Discord user 111 links, verifies, and then unlinks octocat.
     storage.create_identity_claim("111", "octocat", "CODE111111", expires)
@@ -1105,19 +1107,19 @@ def test_creating_or_verifying_claim_preserves_other_users_unlinked_history(
     assert original_row["unlinked_at"] is not None
     original_unlinked_at = original_row["unlinked_at"]
 
+    def _assert_unlinked_row_preserved() -> None:
+        row = storage.get_identity_link("111", "octocat")
+        assert row is not None
+        assert row["verified"] == 0
+        assert row["unlinked_at"] == original_unlinked_at
+
     # 2. Discord user 222 creates a new claim for octocat; user 111's row must remain.
     storage.create_identity_claim("222", "octocat", "CODE222222", expires)
-    after_create = storage.get_identity_link("111", "octocat")
-    assert after_create is not None
-    assert after_create["verified"] == 0
-    assert after_create["unlinked_at"] == original_unlinked_at
+    _assert_unlinked_row_preserved()
 
     # 3. Discord user 222 verifies their claim; user 111's unlinked row must still remain.
     storage.mark_identity_verified("222", "octocat")
-    after_verify = storage.get_identity_link("111", "octocat")
-    assert after_verify is not None
-    assert after_verify["verified"] == 0
-    assert after_verify["unlinked_at"] == original_unlinked_at
+    _assert_unlinked_row_preserved()
 
 
 def test_unlinked_row_with_past_expires_at_survives_cleanup(tmp_path: Path) -> None:
@@ -1544,6 +1546,7 @@ def test_verify_link_slash_command_messages_for_failure_modes(
 @pytest.mark.parametrize(
     ("verify_result", "expected_snippet"),
     [
+        ((False, "expired"), "Verification code expired"),
         ((False, "user-not-found"), "GitHub user 'octocat' not found"),
         ((False, "rate-limited"), "rate-limiting requests"),
         ((False, "unavailable"), "API or network error"),
@@ -1572,5 +1575,454 @@ def test_cli_verify_link_messages_for_failure_modes(
         patch.object(cli_mod, "load_config", return_value=fake_cfg),
         patch.object(cli_mod, "_build_identity_service", return_value=runtime),
     ):
-        cli_mod.main()
+        with pytest.raises(SystemExit) as exc:
+            cli_mod.main()
+    assert exc.value.code == 1
     assert expected_snippet in capsys.readouterr().out
+
+
+def test_cli_verify_link_handles_replaced_pending_claim_gracefully(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from unittest.mock import MagicMock, patch
+
+    from ghdcbot import cli as cli_mod
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("runtime: {}\n", encoding="utf-8")
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+
+    class _ReplacingGitHubIdentity:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            assert github_user == "octocat"
+            assert code == initial_claim.verification_code
+            svc.create_claim("1", "octocat")
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_ReplacingGitHubIdentity())
+    initial_claim = svc.create_claim("1", "octocat")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ghdcbot", "--config", str(cfg_path), "verify-link", "--discord-user-id", "1", "@octocat"],
+    )
+    fake_cfg = SimpleNamespace(runtime=SimpleNamespace(log_level="INFO"))
+    runtime = (svc, MagicMock(), MagicMock())
+    with (
+        patch.object(cli_mod, "load_config", return_value=fake_cfg),
+        patch.object(cli_mod, "configure_logging"),
+        patch.object(cli_mod, "_build_identity_service", return_value=runtime),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli_mod.main()
+
+    assert exc_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Verification failed:" in out
+    assert "replaced" in out
+    assert "Unhandled error" not in caplog.text
+
+
+def test_cli_verify_link_preserves_unhandled_behavior_for_unrelated_value_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from unittest.mock import MagicMock, patch
+
+    from ghdcbot import cli as cli_mod
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("runtime: {}\n", encoding="utf-8")
+    service = MagicMock(verify_claim=MagicMock(side_effect=ValueError("unrelated failure")))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ghdcbot", "--config", str(cfg_path), "verify-link", "--discord-user-id", "1", "@octocat"],
+    )
+    fake_cfg = SimpleNamespace(runtime=SimpleNamespace(log_level="INFO"))
+    runtime = (service, MagicMock(), MagicMock())
+    with (
+        patch.object(cli_mod, "load_config", return_value=fake_cfg),
+        patch.object(cli_mod, "configure_logging"),
+        patch.object(cli_mod, "_build_identity_service", return_value=runtime),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cli_mod.main()
+
+    assert exc_info.value.code == 1
+    assert "Verification failed:" not in capsys.readouterr().out
+    assert "Unhandled error" in caplog.text
+
+
+def test_verify_claim_rejects_replaced_pending_claim_during_github_lookup(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    replaced: dict[str, object] = {}
+    replaced: dict[str, LinkClaim] = {}
+
+    class _ReplacingGitHubIdentity:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            assert github_user == "octocat"
+            assert code == initial_claim.verification_code
+            replaced["claim"] = svc.create_claim("d1", "octocat")
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_ReplacingGitHubIdentity())
+    initial_claim = svc.create_claim("d1", "octocat")
+    competing_claim = svc.create_claim("d2", "octocat")
+
+    with pytest.raises(ValueError, match="replaced"):
+        svc.verify_claim("d1", "octocat")
+
+    replacement_claim = replaced["claim"]
+    assert replacement_claim.verification_code != initial_claim.verification_code
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verified_at"] is None
+    assert row["verification_code"] == replacement_claim.verification_code
+    assert row["expires_at"] == replacement_claim.expires_at.isoformat()
+
+    competing_row = storage.get_identity_link("d2", "octocat")
+    assert competing_row is not None
+    assert competing_row["verification_code"] == competing_claim.verification_code
+    assert competing_row["verified"] == 0
+    assert storage.list_verified_identity_mappings() == []
+
+
+def test_verify_claim_concurrent_replacement_race_with_barrier(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    lookup_started = threading.Event()
+    replacement_done = threading.Event()
+    seen_codes: list[str] = []
+    errors: list[BaseException] = []
+
+    class _BlockingGitHubIdentity:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            assert github_user == "octocat"
+            seen_codes.append(code)
+            lookup_started.set()
+            assert replacement_done.wait(timeout=5.0)
+            return VerificationMatch(found=True, location="gist")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_BlockingGitHubIdentity())
+    original_claim = svc.create_claim("d1", "octocat")
+
+    def _run_verify() -> None:
+        try:
+            svc.verify_claim("d1", "octocat")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    worker = threading.Thread(target=_run_verify)
+    worker.start()
+    assert lookup_started.wait(timeout=5.0)
+    replacement_claim = svc.create_claim("d1", "octocat")
+    replacement_done.set()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert seen_codes == [original_claim.verification_code]
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verification_code"] == replacement_claim.verification_code
+
+
+def test_mark_identity_verified_with_wrong_expected_code_does_not_approve_claim(
+    tmp_path: Path,
+) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    expires = datetime.now(UTC) + timedelta(minutes=10)
+    storage.create_identity_claim("d1", "octocat", "NEWCODE123", expires)
+
+    with pytest.raises(ValueError, match="replaced"):
+        storage.mark_identity_verified(
+            "d1",
+            "octocat",
+            expected_verification_code="OLDCODE999",
+        )
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verification_code"] == "NEWCODE123"
+
+
+def test_verify_claim_succeeds_for_replacement_claim_with_new_code(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    codes_checked: list[str] = []
+
+    class _DynamicGitHubIdentity:
+        def __init__(self) -> None:
+            self.active_code: str | None = None
+
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            assert github_user == "octocat"
+            codes_checked.append(code)
+            return VerificationMatch(found=(code == self.active_code), location="bio")
+
+    gh = _DynamicGitHubIdentity()
+    svc = IdentityLinkService(storage=storage, github_identity=gh)
+    first_claim = svc.create_claim("d1", "octocat")
+    gh.active_code = first_claim.verification_code
+    replacement_claim = svc.create_claim("d1", "octocat")
+
+    ok, location = svc.verify_claim("d1", "octocat")
+    assert (ok, location) == (False, None)
+    assert codes_checked == [replacement_claim.verification_code]
+
+    gh.active_code = replacement_claim.verification_code
+    ok, location = svc.verify_claim("d1", "octocat")
+    assert (ok, location) == (True, "bio")
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 1
+    assert row["verification_code"] is None
+
+
+def test_verify_claim_returns_expired_when_claim_expires_during_github_lookup(
+    tmp_path: Path,
+) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    past_expires = datetime.now(UTC) - timedelta(seconds=1)
+
+    class _ExpiringGitHubIdentity:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            assert github_user == "octocat"
+            assert code == claim.verification_code
+            with storage._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE identity_links
+                    SET expires_at = ?
+                    WHERE discord_user_id = ? AND github_user_normalized = ?
+                    """,
+                    (past_expires.isoformat(), "d1", "octocat"),
+                )
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_ExpiringGitHubIdentity())
+    claim = svc.create_claim("d1", "octocat")
+    competing = svc.create_claim("d2", "octocat")
+
+    ok, location = svc.verify_claim("d1", "octocat")
+    assert (ok, location) == (False, "expired")
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verification_code"] == claim.verification_code
+    competing_row = storage.get_identity_link("d2", "octocat")
+    assert competing_row is not None
+    assert competing_row["verification_code"] == competing.verification_code
+    assert competing_row["verified"] == 0
+
+
+def test_verify_claim_concurrent_duplicate_verification_both_succeed(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    both_in_lookup = threading.Barrier(2, timeout=5.0)
+    release_second = threading.Event()
+    call_lock = threading.Lock()
+    call_count = 0
+    thread_is_second: dict[int, bool] = {}
+    results: list[tuple[bool, str | None]] = []
+    errors: list[BaseException] = []
+
+    class _BarrierGitHubIdentity:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            nonlocal call_count
+            assert github_user == "octocat"
+            assert code == claim.verification_code
+            with call_lock:
+                call_count += 1
+                is_second = call_count == 2
+                thread_is_second[threading.get_ident()] = is_second
+            both_in_lookup.wait()
+            if is_second:
+                assert release_second.wait(timeout=5.0)
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_BarrierGitHubIdentity())
+    claim = svc.create_claim("d1", "octocat")
+
+    def _run() -> None:
+        try:
+            results.append(svc.verify_claim("d1", "octocat"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            if not thread_is_second.get(threading.get_ident(), False):
+                release_second.set()
+
+    t1 = threading.Thread(target=_run)
+    t2 = threading.Thread(target=_run)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+    assert not errors
+    assert results == [(True, "bio"), (True, "bio")]
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 1
+    assert row["verification_code"] is None
+
+
+def test_mark_identity_verified_rejects_unlinked_row_with_expected_code(tmp_path: Path) -> None:
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    expires = datetime.now(UTC) + timedelta(minutes=10)
+    storage.create_identity_claim("d1", "octocat", "OLDCODE123", expires)
+    storage.mark_identity_verified("d1", "octocat")
+    assert storage.unlink_identity("d1", cooldown_hours=0) is not None
+
+    with pytest.raises(ValueError, match="replaced"):
+        storage.mark_identity_verified(
+            "d1",
+            "octocat",
+            expected_verification_code="OLDCODE123",
+        )
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["unlinked_at"] is not None
+
+
+def test_verify_claim_expires_while_waiting_for_write_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import contextmanager, suppress
+
+    storage = SqliteStorage(data_dir=str(tmp_path))
+    storage.init_schema()
+    holder_acquire = threading.Event()
+    holder_acquired = threading.Event()
+    entering_lock = threading.Event()
+    acquired_lock = threading.Event()
+    clock_lock = threading.Lock()
+    clock_expired = False
+
+    class _SyncGitHubIdentity:
+        def search_verification_code(self, github_user: str, code: str) -> VerificationMatch:
+            assert github_user == "octocat"
+            assert code == claim.verification_code
+            holder_acquire.set()
+            assert holder_acquired.wait(timeout=5.0)
+            return VerificationMatch(found=True, location="bio")
+
+    svc = IdentityLinkService(storage=storage, github_identity=_SyncGitHubIdentity())
+    claim = svc.create_claim("d1", "octocat")
+    competing = svc.create_claim("d2", "octocat")
+
+    before_expiry = claim.expires_at - timedelta(seconds=1)
+    after_expiry = claim.expires_at + timedelta(seconds=1)
+
+    class _ControllableDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            with clock_lock:
+                return after_expiry if clock_expired else before_expiry
+
+    original_connect = storage._connect
+
+    class _ObservingConnection:
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self._conn = conn
+
+        def execute(self, sql: str, *args, **kwargs):
+            if sql.strip().upper() == "BEGIN IMMEDIATE":
+                entering_lock.set()
+                result = self._conn.execute(sql, *args, **kwargs)
+                acquired_lock.set()
+                return result
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name: str):
+            return getattr(self._conn, name)
+
+    @contextmanager
+    def _observing_connect():
+        with original_connect() as conn:
+            yield _ObservingConnection(conn)
+
+    monkeypatch.setattr("ghdcbot.adapters.storage.sqlite.datetime", _ControllableDateTime)
+    monkeypatch.setattr(storage, "_connect", _observing_connect)
+
+    results: list[tuple[bool, str | None]] = []
+    errors: list[BaseException] = []
+
+    def _run_verify() -> None:
+        try:
+            results.append(svc.verify_claim("d1", "octocat"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    holder = sqlite3.connect(storage._db_path, timeout=5.0)
+    worker = threading.Thread(target=_run_verify, daemon=True)
+    holder_released = False
+    try:
+        worker.start()
+        assert holder_acquire.wait(timeout=5.0)
+        holder.execute("BEGIN IMMEDIATE")
+        holder_acquired.set()
+
+        assert entering_lock.wait(timeout=5.0)
+        assert not acquired_lock.wait(timeout=0.1)
+        assert worker.is_alive()
+
+        with clock_lock:
+            clock_expired = True
+        holder.commit()
+        holder_released = True
+
+        assert acquired_lock.wait(timeout=5.0)
+        worker.join(timeout=5.0)
+    finally:
+        holder_acquired.set()
+        if not holder_released:
+            with suppress(sqlite3.Error):
+                holder.rollback()
+        holder.close()
+        if worker.is_alive():
+            worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert not errors
+    assert results == [(False, "expired")]
+
+    row = storage.get_identity_link("d1", "octocat")
+    assert row is not None
+    assert row["verified"] == 0
+    assert row["verification_code"] == claim.verification_code
+    assert row["expires_at"] == claim.expires_at.isoformat()
+
+    competing_row = storage.get_identity_link("d2", "octocat")
+    assert competing_row is not None
+    assert competing_row["verified"] == 0
+    assert competing_row["verification_code"] == competing.verification_code

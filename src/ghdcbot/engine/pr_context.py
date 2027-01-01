@@ -115,6 +115,13 @@ def parse_pr_url(url: str) -> tuple[str, str, int] | None:
     return matches[0] if matches else None
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    """Normalize a naive datetime to UTC and convert aware datetimes to UTC."""
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def format_relative_time(timestamp: datetime | None, now: datetime) -> str:
     """Format timestamp as relative time (e.g., "2 hours ago", "3 days ago").
     
@@ -123,7 +130,7 @@ def format_relative_time(timestamp: datetime | None, now: datetime) -> str:
     if not timestamp:
         return "Unknown"
     
-    delta = now - timestamp
+    delta = _ensure_utc(now) - _ensure_utc(timestamp)
     total_seconds = int(delta.total_seconds())
     
     # Future timestamps (shouldn't happen, but handle gracefully)
@@ -175,7 +182,7 @@ def format_idle_duration(last_commit_time: datetime | None, now: datetime) -> st
     if not last_commit_time:
         return "Unknown"
     
-    delta = now - last_commit_time
+    delta = _ensure_utc(now) - _ensure_utc(last_commit_time)
     total_seconds = int(delta.total_seconds())
     
     if total_seconds < 3600:  # < 1 hour
@@ -449,7 +456,7 @@ def fetch_pr_context(
                 (cr.get("conclusion") or "").lower() for cr in check_runs
             ]
             
-            if any(c == "failure" for c in conclusions):
+            if any(c in ("failure", "timed_out") for c in conclusions):
                 ci_status = "failing"
             elif is_incomplete:
                 ci_status = "incomplete"

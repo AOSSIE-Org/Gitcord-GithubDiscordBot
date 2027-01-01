@@ -7,12 +7,14 @@ import pytest
 
 from ghdcbot.engine.pr_status import PRHealthStatus
 from ghdcbot.pr_status_dashboard import (
+    _HEALTH_COLORS,
     PRDetailView,
     PRSelectDropdown,
     PRStatusView,
     _pr_status_embed_kwargs,
     build_pr_status_embed,
     build_pr_status_embeds,
+    build_single_pr_embed,
 )
 
 # Combined Discord limit across all embeds in one message payload.
@@ -34,6 +36,7 @@ def _make_health(
     title: str = "Test PR",
     author: str = "contributor",
     html_url: str | None = None,
+    data_unavailable: bool = False,
 ) -> PRHealthStatus:
     return PRHealthStatus(
         repo=repo,
@@ -50,6 +53,7 @@ def _make_health(
         coderabbit_comment_count=coderabbit_comment_count,
         is_draft=is_draft,
         state="open",
+        data_unavailable=data_unavailable,
     )
 
 
@@ -95,6 +99,31 @@ def test_build_pr_status_embeds_single_embed() -> None:
     single = build_pr_status_embed(statuses, "org", skip=0, total=2)
     assert single.title == embed.title
     assert single.description == embed.description
+
+
+def test_unknown_mergeable_not_safe_to_merge_in_embeds() -> None:
+    from ghdcbot.pr_status_dashboard import build_single_pr_embed
+
+    pr = _make_health(
+        ci_status="passing",
+        mergeable=None,
+        review_state="approved",
+        has_coderabbit_comments=False,
+    )
+
+    dashboard = build_pr_status_embed([pr], "org", skip=0, total=1)
+    assert dashboard.color is not None
+    assert dashboard.color.value == 0xFEE75C
+    assert "safe" not in (dashboard.description or "").lower()
+    assert "attention" in (dashboard.description or "").lower()
+
+    detail = build_single_pr_embed(pr, "org")
+    assert detail.color is not None
+    assert detail.color.value == 0xFEE75C
+    fields = {f.name: f.value for f in detail.fields}
+    assert "Safe to Merge" not in fields["📊 Health"]
+    assert "Needs Attention" in fields["📊 Health"]
+    assert fields["Mergeable"] == "❓ Unknown"
 
 
 def test_build_pr_status_embeds_respects_combined_6000_char_limit() -> None:
@@ -920,3 +949,70 @@ async def test_fetch_claim_transferred_to_background_task_and_released_once() ->
 
     assert 42 not in in_flight
     assert released == [42]
+
+
+def test_dashboard_embed_renders_unavailable_review_and_coderabbit_state() -> None:
+    status = _make_health(
+        number=42,
+        title="Incomplete review fetch",
+        review_state="unknown",
+        approved_count=0,
+        has_coderabbit_comments=False,
+        data_unavailable=True,
+    )
+    embeds = build_pr_status_embeds([status], "org", skip=0, total=1)
+    assert len(embeds) == 1
+    embed = embeds[0]
+    desc = embed.description or ""
+    assert "⚠️ **1** unavailable" in desc
+    assert "`Review: ⚠️ Unavailable`" in desc
+    assert "`Review: 💬 Comment`" not in desc
+    assert "`CodeRabbit: unavailable`" in desc
+    assert embed.color is not None and embed.color.value == _HEALTH_COLORS["unavailable"]
+
+
+def test_dashboard_embed_preserves_known_review_when_only_coderabbit_unavailable() -> None:
+    status = _make_health(
+        number=43,
+        title="Reviews loaded, threads failed",
+        review_state="approved",
+        approved_count=1,
+        has_coderabbit_comments=False,
+        data_unavailable=True,
+    )
+    embed = build_pr_status_embeds([status], "org", skip=0, total=1)[0]
+    desc = embed.description or ""
+    assert "`Review: ✅ Approved`" in desc
+    assert "`CodeRabbit: unavailable`" in desc
+
+
+def test_single_pr_embed_renders_unavailable_review_and_coderabbit_fields() -> None:
+    status = _make_health(
+        number=42,
+        title="Incomplete review fetch",
+        review_state="unknown",
+        approved_count=0,
+        has_coderabbit_comments=False,
+        data_unavailable=True,
+    )
+    embed = build_single_pr_embed(status, "org")
+    fields = {field.name: field.value for field in embed.fields}
+    assert fields["Reviews"] == "❓ Unavailable (read failed or incomplete)"
+    assert fields["CodeRabbit"] == "⚠️ Unavailable (review/thread data incomplete)"
+    assert embed.color is not None and embed.color.value == _HEALTH_COLORS["unavailable"]
+    assert "No pending suggestions" not in fields["CodeRabbit"]
+
+
+def test_single_pr_embed_preserves_known_review_when_only_coderabbit_unavailable() -> None:
+    status = _make_health(
+        number=44,
+        title="Reviews loaded, threads failed",
+        review_state="approved",
+        approved_count=1,
+        has_coderabbit_comments=False,
+        data_unavailable=True,
+    )
+    embed = build_single_pr_embed(status, "org")
+    fields = {field.name: field.value for field in embed.fields}
+    assert "Approved (1 approval)" in fields["Reviews"]
+    assert fields["CodeRabbit"] == "⚠️ Unavailable (review/thread data incomplete)"

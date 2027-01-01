@@ -112,6 +112,16 @@ class TestHealthIndicator:
         h = _make_health(mergeable=False)
         assert h.health_indicator == "blocked"
 
+    def test_needs_attention_mergeable_unknown(self) -> None:
+        """mergeable=None → needs attention."""
+        h = _make_health(
+            ci_status="passing",
+            mergeable=None,
+            review_state="approved",
+            has_coderabbit_comments=False,
+        )
+        assert h.health_indicator == "needs_attention"
+
     def test_blocked_changes_requested(self) -> None:
         """Changes requested → blocked."""
         h = _make_health(
@@ -311,6 +321,22 @@ class TestFetchPRHealth:
         assert health.has_coderabbit_comments is False
         assert health.health_indicator == "safe_to_merge"
 
+    @pytest.mark.parametrize("conclusions", [("timed_out",), ("success", "timed_out")])
+    def test_timed_out_check_blocks_approved_pr(self, conclusions: tuple[str, ...]) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_review_threads.return_value = []
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": result} for result in conclusions
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+
+        assert health is not None
+        assert health.ci_status == "failing"
+        assert health.health_indicator == "blocked"
+
     def test_not_found(self) -> None:
         """PR not found returns None."""
         adapter = MagicMock()
@@ -429,6 +455,20 @@ class TestFetchPRHealth:
         assert health is not None
         assert health.mergeable is False
         assert health.health_indicator == "blocked"
+
+    def test_mergeable_unknown_needs_attention(self) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data(mergeable=None)
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_check_runs.return_value = [
+            {"status": "completed", "conclusion": "success"}
+        ]
+        adapter.get_pull_request_review_comments.return_value = []
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+        assert health is not None
+        assert health.mergeable is None
+        assert health.health_indicator == "needs_attention"
 
     def test_draft_pr(self) -> None:
         adapter = MagicMock()
@@ -964,6 +1004,7 @@ class TestFetchAllOpenPRHealth:
     def test_pagination_skip(self) -> None:
         """skip parameter skips the first N PRs."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "a", "number": 1},
             {"repo": "b", "number": 2},
@@ -981,6 +1022,7 @@ class TestFetchAllOpenPRHealth:
     def test_max_prs_cap(self) -> None:
         """At most max_prs are returned."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         prs = [{"repo": f"repo-{i}", "number": i} for i in range(10)]
         adapter.list_open_pull_requests.return_value = prs
         adapter.get_pull_request.return_value = _make_pr_data()
@@ -996,6 +1038,7 @@ class TestFetchAllOpenPRHealth:
         """One snapshot preserves all 30 PRs even if the live list changes."""
         prs = [{"repo": "repo", "number": i} for i in range(1, 31)]
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = prs
         adapter.get_pull_request.side_effect = lambda _owner, repo, number: _make_pr_data(
             repo=repo,
@@ -1038,6 +1081,7 @@ class TestFetchAllOpenPRHealth:
     def test_snapshot_respects_smaller_and_exact_batch_boundaries(self) -> None:
         """Smaller lists stay single-batch and 25 PRs do not trigger an empty batch."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         prs = [{"repo": "repo", "number": i} for i in range(1, 26)]
         adapter.list_open_pull_requests.return_value = prs
         adapter.get_pull_request.return_value = _make_pr_data()
@@ -1072,6 +1116,7 @@ class TestFetchAllOpenPRHealth:
     def test_empty_snapshot_is_listed_once_and_reused(self) -> None:
         """An empty snapshot is populated once, then reused across repeated calls."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = []
         snapshot: list[dict] = []
 
@@ -1100,6 +1145,7 @@ class TestFetchAllOpenPRHealth:
 
     def test_empty_org(self) -> None:
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = []
 
         results, total = fetch_all_open_pr_health(adapter, "org")
@@ -1109,6 +1155,7 @@ class TestFetchAllOpenPRHealth:
     def test_individual_pr_failure_skipped(self) -> None:
         """If one PR fails, others still succeed."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "a", "number": 1},
             {"repo": "b", "number": 2},
@@ -1135,6 +1182,7 @@ class TestFetchAllOpenPRHealth:
     def test_repo_filter_case_insensitive(self) -> None:
         """Repo filter is case-insensitive and strips whitespace."""
         adapter = MagicMock()
+        del adapter.list_open_pull_requests_with_status
         adapter.list_open_pull_requests.return_value = [
             {"repo": "Gitcord-Bot", "number": 1},
             {"repo": "Other-Repo", "number": 2},
@@ -1196,6 +1244,23 @@ class TestFormatSinglePRStatus:
         assert "Merge Conflicts" in result
         assert "Changes Requested" in result
         assert "Blocked" in result
+
+    def test_unknown_mergeable_format(self) -> None:
+        h = _make_health(
+            ci_status="passing",
+            mergeable=None,
+            review_state="approved",
+            has_coderabbit_comments=False,
+        )
+        result = format_single_pr_status(h, "org")
+
+        assert "**Mergeable:** Unknown" in result
+        assert "Needs Attention" in result
+        assert "Safe to Merge" not in result
+
+        all_text = "\n".join(format_all_pr_status([h], "org", skip=0, total=1))
+        assert "safe to merge" not in all_text.lower()
+        assert "1 need attention" in all_text
 
     def test_draft_format(self) -> None:
         h = _make_health(is_draft=True)

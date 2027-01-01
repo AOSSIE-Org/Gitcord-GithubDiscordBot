@@ -436,3 +436,35 @@ def test_build_review_queue_embed_sanitizes_untrusted_html_url() -> None:
         api_base="https://ghe.example.com/api/v3",
     )
     assert "https://ghe.example.com/AOSSIE-Org/Gitcord/pull/13" in embed_ghe["fields"][0]["value"]
+
+
+def test_review_queue_normalizes_naive_and_non_utc_now():
+    from datetime import timezone
+
+    naive_now = datetime(2026, 1, 10, 12, 0, 0)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    offset_now = datetime(2026, 1, 10, 17, 30, 0, tzinfo=ist)
+    created = "2026-01-08T00:00:00Z"  # 60 hours before 2026-01-10T12:00:00Z
+
+    assert classify_review_staleness(created, now=naive_now) == ("aging", "🟡")
+    assert classify_review_staleness(created, now=offset_now) == ("aging", "🟡")
+    assert format_review_wait_time(created, now=naive_now) == "2d waiting"
+    assert format_review_wait_time(created, now=offset_now) == "2d waiting"
+
+    embed = build_review_queue_embed(
+        reviews=[
+            {
+                "repo": "Gitcord",
+                "number": 42,
+                "title": "Fix bug",
+                "author": "alice",
+                "created_at": created,
+            }
+        ],
+        github_user="bob",
+        target_mention="<@123>",
+        org="AOSSIE-Org",
+        now=naive_now,
+    )
+    assert "🟡 **1** aging" in embed["description"]
+    assert "2d waiting" in embed["fields"][0]["value"]

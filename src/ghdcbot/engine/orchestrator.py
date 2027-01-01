@@ -285,38 +285,13 @@ class Orchestrator:
             )
         logger.info("Stored GitHub contributions", extra={"count": stored})
 
-        recent = self.storage.list_contributions(period_start)
-        enable_discord_role_updates = getattr(self.config.runtime, "enable_discord_role_updates", True)
-
-        member_roles = self.discord_reader.list_member_roles()
-        member_roles_available = member_roles is not None
-        if not member_roles_available:
-            logger.warning(
-                "Discord member role listing failed (rate limit or API error); "
-                "skipping role-dependent operations to prevent false grants",
-                extra={"guild_id": self.config.discord.guild_id},
-            )
-            member_roles = {}
-        role_to_github = build_role_to_github_map(identity_mappings, member_roles)
-
-        assignment = RoleBasedAssignmentStrategy(
-            role_to_github_users=role_to_github,
-            issue_roles=self.config.assignments.issue_assignees,
-            review_roles=self.config.assignments.review_roles,
-        )
-
-        issues = list(self.github_reader.list_open_issues())
-        prs = list(self.github_reader.list_open_pull_requests())
-        issue_plans = assignment.plan_issue_assignments(issues, [])
-        review_plans = assignment.plan_review_requests(prs, [])
-
         policy = MutationPolicy(
             mode=self.config.runtime.mode,
             github_write_allowed=self.config.github.permissions.write,
             discord_write_allowed=self.config.discord.permissions.write,
         )
-        
-        # Send verified-only notifications for new events (if enabled)
+
+        # Send verified-only notifications for new events before unrelated role/open-item scans.
         if callable(lease_check):
             lease_check()
         notification_config = getattr(self.config.discord, "notifications", None)
@@ -335,6 +310,131 @@ class Orchestrator:
                 github_reader=self.github_reader,
                 invite_url=invite_url,
             )
+
+        recent = self.storage.list_contributions(period_start)
+        enable_discord_role_updates = getattr(self.config.runtime, "enable_discord_role_updates", True)
+
+        member_roles = self.discord_reader.list_member_roles()
+        member_roles_available = member_roles is not None
+        if not member_roles_available:
+            logger.warning(
+                "Discord member role listing failed (rate limit or API error); "
+                "skipping role-dependent operations to prevent false grants",
+                extra={"guild_id": self.config.discord.guild_id},
+            )
+            member_roles = {}
+
+        ooo_rows: list[dict] = []
+        ooo_lookup_failed = False
+        list_ooo = getattr(self.storage, "list_active_ooo_contributors", None)
+        if callable(list_ooo):
+            try:
+                ooo_rows = list(list_ooo(now=datetime.now(timezone.utc)))
+            except Exception:
+                ooo_lookup_failed = True
+                logger.warning(
+                    "Failed to load active OOO contributors",
+                    exc_info=True,
+                )
+        else:
+            ooo_lookup_failed = True
+
+        refreshed_identity_mappings, identity_lookup_failed = (
+            _resolve_identity_mappings_with_status(
+                self.storage, self.config.identity_mappings
+            )
+        )
+        if identity_lookup_failed:
+            logger.warning("Failed to load verified identity mappings")
+        else:
+            identity_mappings = refreshed_identity_mappings
+        role_to_github = build_role_to_github_map(identity_mappings, member_roles)
+
+        ooo_github_users: set[str] = set()
+        discord_to_github: dict[str, set[str]] = {}
+        github_to_discord: dict[str, set[str]] = {}
+        for m in identity_mappings:
+            if m.discord_user_id and isinstance(m.github_user, str) and m.github_user.strip():
+                did = str(m.discord_user_id)
+                gh = m.github_user.strip()
+                discord_to_github.setdefault(did, set()).add(gh)
+                github_to_discord.setdefault(gh.lower(), set()).add(did)
+        for row in ooo_rows:
+            did = str(row.get("discord_user_id") or "")
+            gh_user = row.get("github_user")
+            if isinstance(gh_user, str) and gh_user.strip():
+                clean_gh = gh_user.strip()
+                owners = github_to_discord.get(clean_gh.lower())
+                # Keep stored login unless current mappings assign it only to other Discord users.
+                if not owners or (did and did in owners):
+                    ooo_github_users.add(clean_gh)
+            ooo_github_users.update(discord_to_github.get(did, ()))
+
+        workload_aware = bool(
+            getattr(self.config.assignments, "workload_aware_review_routing", False)
+        )
+        assignment = RoleBasedAssignmentStrategy(
+            role_to_github_users=role_to_github,
+            issue_roles=self.config.assignments.issue_assignees,
+            review_roles=self.config.assignments.review_roles,
+            ooo_github_users=ooo_github_users,
+            workload_aware=workload_aware,
+        )
+
+        issues = list(self.github_reader.list_open_issues())
+        with_status = getattr(self.github_reader, "list_open_pull_requests_with_status", None)
+        if callable(with_status):
+            res = with_status()
+            if isinstance(res, tuple) and len(res) >= 2 and isinstance(res[1], bool):
+                prs, pr_listing_incomplete = list(res[0]), res[1]
+            else:
+                prs = list(self.github_reader.list_open_pull_requests())
+                pr_listing_incomplete = True
+        else:
+            prs = list(self.github_reader.list_open_pull_requests())
+            pr_listing_incomplete = True
+        suppression_reasons: list[str] = []
+        if workload_aware:
+            if ooo_lookup_failed:
+                suppression_reasons.append("ooo_lookup_failed")
+            if identity_lookup_failed:
+                suppression_reasons.append("identity_lookup_failed")
+            if pr_listing_incomplete:
+                suppression_reasons.append("pr_listing_incomplete")
+        if suppression_reasons:
+            logger.warning(
+                "Suppressing workload-aware review planning (fail-closed): %s",
+                ", ".join(suppression_reasons),
+                extra={"reasons": suppression_reasons},
+            )
+            append_audit = getattr(self.storage, "append_audit_event", None)
+            if callable(append_audit):
+                try:
+                    append_audit(
+                        {
+                            "actor_type": "system",
+                            "actor_id": "orchestrator",
+                            "event_type": "review_planning_suppressed",
+                            "context": {
+                                "org": self.config.github.org,
+                                "reasons": suppression_reasons,
+                            },
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to append review_planning_suppressed audit event",
+                        exc_info=True,
+                        extra={"error": str(exc), "reasons": suppression_reasons},
+                    )
+        issue_plans = assignment.plan_issue_assignments(issues, [])
+        review_plans = (
+            []
+            if suppression_reasons
+            else assignment.plan_review_requests(prs, [])
+        )
+
+        if notification_config and notification_config.enabled:
             try:
                 refresh_pr_channel_timelines(
                     contributions=contributions,
@@ -486,6 +586,7 @@ class Orchestrator:
                     self.config,
                     repo_count=repo_count,
                     contribution_summaries=contribution_summaries,
+                    review_suppression_reasons=suppression_reasons or None,
                 )
                 logger.info(
                     "Audit reports written to %s",
@@ -693,6 +794,7 @@ def _send_notifications_for_new_events(
             "issue_unassigned",
             "issue_closed",
             "pr_reviewed",
+            "pr_review_requested",
             "pr_merged",
             "pr_closed",
             "issue_reopened",
@@ -776,6 +878,26 @@ def build_role_to_github_map(
     return role_to_github
 
 
+def _resolve_identity_mappings_with_status(
+    storage: Storage,
+    config_identity_mappings: Iterable[IdentityMapping],
+) -> tuple[list[IdentityMapping], bool]:
+    """Resolve identity mappings and report whether verified-identity storage read failed."""
+    getter = getattr(storage, "list_verified_identity_mappings", None)
+    if callable(getter):
+        try:
+            verified = list(getter())
+        except Exception:  # noqa: BLE001
+            logging.getLogger("Orchestrator").warning(
+                "Failed to read verified identity mappings from storage",
+                exc_info=True,
+            )
+            return list(config_identity_mappings), True
+        if verified:
+            return verified, False
+    return list(config_identity_mappings), False
+
+
 def _resolve_identity_mappings(
     storage: Storage,
     config_identity_mappings: Iterable[IdentityMapping],
@@ -785,15 +907,8 @@ def _resolve_identity_mappings(
     This keeps legacy config-based mappings working, while enabling Phase-1
     verification-based linking without requiring config edits.
     """
-    getter = getattr(storage, "list_verified_identity_mappings", None)
-    if callable(getter):
-        try:
-            verified = list(getter())
-        except Exception:  # noqa: BLE001
-            verified = []
-        if verified:
-            return verified
-    return list(config_identity_mappings)
+    mappings, _failed = _resolve_identity_mappings_with_status(storage, config_identity_mappings)
+    return mappings
 
 
 def apply_github_plans(
@@ -836,7 +951,7 @@ def apply_discord_roles(
 
     score_lookup = {score.github_user: score.points for score in scores}
     role_thresholds = sorted(role_mappings, key=lambda r: r.min_score)
-    managed_roles = {mapping.discord_role for mapping in role_thresholds}
+    managed_roles_lower = {mapping.discord_role.strip().lower() for mapping in role_thresholds}
 
     # Get merge-based role counts if enabled
     merged_pr_counts: dict[str, int] = {}
@@ -858,7 +973,8 @@ def apply_discord_roles(
         repos_per_user = repos_with_merged_pr_per_user(storage, identity_mappings)
 
     for mapping in identity_mappings:
-        current_roles = set(member_roles.get(mapping.discord_user_id, []))
+        current_roles = list(member_roles.get(mapping.discord_user_id, []))
+        current_roles_lower = {role.strip().lower() for role in current_roles}
         points = score_lookup.get(mapping.github_user, 0)
         
         # Score-based desired roles
@@ -892,13 +1008,18 @@ def apply_discord_roles(
         )
         
         # Final desired roles = score | merge | repo-contributor
-        desired_roles = score_desired | merge_desired | repo_contributor_desired
+        desired_by_lower: dict[str, str] = {}
+        for role in sorted(score_desired | merge_desired | repo_contributor_desired):
+            desired_by_lower.setdefault(role.strip().lower(), role)
+        repo_contributor_lower = {role.strip().lower() for role in repo_contributor_desired}
         
-        # Track newly added roles for congratulatory messages
-        newly_added_roles = sorted(desired_roles - current_roles)
-        if newly_added_roles and repo_contributor_desired:
+        # Track newly added roles for congratulatory messages (case-insensitive check)
+        newly_added_roles = sorted(
+            role for key, role in desired_by_lower.items() if key not in current_roles_lower
+        )
+        if newly_added_roles and repo_contributor_lower:
             for r in newly_added_roles:
-                if r in repo_contributor_desired:
+                if r.strip().lower() in repo_contributor_lower:
                     logger.info(
                         "Repo-contributor role to add",
                         extra={
@@ -920,8 +1041,15 @@ def apply_discord_roles(
                 policy=policy,
             )
         # Remove roles only when score-based says so; never remove merge-based or repo-contributor roles
-        roles_to_remove = (current_roles & managed_roles) - desired_roles
-        for role in sorted(roles_to_remove):
+        roles_to_remove = sorted(
+            {
+                role
+                for role in current_roles
+                if role.strip().lower() in managed_roles_lower
+                and role.strip().lower() not in desired_by_lower
+            }
+        )
+        for role in roles_to_remove:
             discord_writer.remove_role(mapping.discord_user_id, role)
 
 
@@ -985,6 +1113,16 @@ def _to_github_assignment_plans(issue_plans, review_plans) -> list[GitHubAssignm
             )
         )
     for plan in review_plans:
+        source: dict[str, object] = {"origin": "assignment_strategy"}
+        if plan.selection_strategy == "workload_aware":
+            source.update(
+                {
+                    "selection_strategy": plan.selection_strategy,
+                    "load_metric": "open_pr_requested_reviewers_plus_run_plans",
+                    "active_review_load": plan.active_review_load,
+                    "excluded_ooo_count": plan.excluded_ooo_count,
+                }
+            )
         plans.append(
             GitHubAssignmentPlan(
                 repo=plan.repo,
@@ -993,7 +1131,7 @@ def _to_github_assignment_plans(issue_plans, review_plans) -> list[GitHubAssignm
                 assignee=plan.reviewer,
                 action="request_review",
                 reason="Role-based review assignment",
-                source={"origin": "assignment_strategy"},
+                source=source,
             )
         )
     return plans

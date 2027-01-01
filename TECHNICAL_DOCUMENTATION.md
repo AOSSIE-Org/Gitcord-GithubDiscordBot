@@ -126,10 +126,10 @@ Gitcord supports **9 notification types** that cover the full GitHub contributio
 | Notification Type | Config Flag | Trigger | Recipient | Message | Dedup Key |
 |---|---|---|---|---|---|
 | **Issue Assigned** | `issue_assignment` | Issue assigned to a user | Assignee | 📋 Assigned to you: `[title]` | `issue_assigned:{repo}:{issue_number}:{user}:{assigned_at}` |
-| **PR Review Requested** | `pr_review_requested` | Reviewer requested on PR | Reviewer | 👀 Review requested: `[title]` | `pr_review_requested:{repo}:{pr_number}:{user}:{reviewer_id}` |
+| **PR Review Requested** | `pr_review_requested` | Reviewer requested on PR | Reviewer | 👀 Review requested: `[title]` | `pr_review_requested:{repo}:{pr_number}:{user}:{requested_at}` |
 | **PR Approved** | `pr_review_result` | PR review approved | PR Author | ✅ Approved: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{reviewer}:APPROVED:{commit_id}` |
 | **Changes Requested** | `pr_review_result` | Changes requested on PR | PR Author | 🔁 Changes requested: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{reviewer}:CHANGES_REQUESTED:{commit_id}` |
-| **Review Comment** | `pr_review_comment` | Comment posted on PR review | PR Author | 💬 Review comment: `[title]` | `pr_reviewed:{repo}:{pr_number}:{user}:{review_id}:COMMENT` |
+| **Review Comment** | `pr_review_comment` (ignored) | Comment-only reviews never send a DM | None | Not sent | None |
 | **PR Merged** | `pr_merged` | PR merged to main | PR Author | 🎉 Merged: `[title]` | `pr_merged:{repo}:{pr_number}:{user}` |
 | **PR Closed** | `pr_closed` | PR closed without merge | PR Author | 🚫 Closed: `[title]` | `pr_closed:{repo}:{pr_number}:{user}:{closed_at}` |
 | **Issue Reopened** | `issue_reopened` | Issue reopened | Current Assignee | 📌 Reopened: `[title]` | `issue_reopened:{repo}:{issue_number}:{user}:{reopened_at}` |
@@ -148,7 +148,7 @@ discord:
     issue_assignment: true           # When issue is assigned
     pr_review_requested: true        # When reviewer is requested
     pr_review_result: true           # When review is approved or changes requested
-    pr_review_comment: true          # When comment posted on review
+    pr_review_comment: false         # Ignored: comment-only reviews never send a DM
     pr_merged: true                  # When PR is merged
     pr_closed: true                  # When PR is closed without merge
     issue_reopened: true             # When issue is reopened
@@ -594,6 +594,8 @@ When `discord.pr_preview_channels` is configured, the bot monitors those channel
 - CI status (passing/failing/pending)
 - Last commit time (relative: "2 hours ago")
 - Mentor signal (ready/needs_review/blocked)
+
+Both PR previews and `/pr-status` report failing CI if any check concludes with `failure` or `timed_out`, even when other checks pass.
 
 ### 4.5 Role Automation
 

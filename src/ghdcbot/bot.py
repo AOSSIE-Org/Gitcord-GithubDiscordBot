@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -91,6 +92,11 @@ from ghdcbot.engine.repo_health import (
     compute_repo_health,
     format_repo_health_embed,
 )
+from ghdcbot.engine.availability import (
+    format_ooo_status_message,
+    parse_ooo_duration,
+    sanitize_ooo_reason,
+)
 from ghdcbot.engine.review_queue import build_review_queue_embed
 from ghdcbot.engine.social_profiles import SocialProfileService
 from ghdcbot.help_link import (
@@ -117,6 +123,7 @@ SLASH_CMD_PR_STATUS = "pr-status"
 SLASH_CMD_CREATE_ISSUE = "create-issue"
 SLASH_CMD_HELP_LINK = HELP_LINK_COMMAND_NAME
 SLASH_CMD_REPO_HEALTH = "repo-health"
+SLASH_CMD_OOO = "ooo"
 
 logger = logging.getLogger("ghdcbot.bot")
 
@@ -1297,6 +1304,7 @@ def run_bot(config_path: str) -> None:
         guild=discord.Object(id=guild_id),
     )
     @app_commands.describe(contributor="Discord member whose open PRs to list (omit for yourself)")
+    @app_commands.checks.cooldown(1, 30.0)
     async def open_prs_cmd(
         interaction: discord.Interaction,
         contributor: discord.Member | None = None,
@@ -1395,6 +1403,10 @@ def run_bot(config_path: str) -> None:
             return
 
         if repo_name:
+            invalid_msg = _invalid_repo_name_error(repo_name)
+            if invalid_msg:
+                await interaction.followup.send(invalid_msg, ephemeral=True)
+                return
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
             if not is_repo_allowed(repo_filter, repo_name):
                 await interaction.followup.send(
@@ -1519,6 +1531,10 @@ def run_bot(config_path: str) -> None:
 
         repo_name = (repo or "").strip() or None
         if repo_name:
+            invalid_msg = _invalid_repo_name_error(repo_name)
+            if invalid_msg:
+                await interaction.followup.send(invalid_msg, ephemeral=True)
+                return
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
             if not is_repo_allowed(repo_filter, repo_name):
                 await interaction.followup.send(
@@ -2519,6 +2535,169 @@ def run_bot(config_path: str) -> None:
 
     tree.add_command(pr_channel_group, guild=discord.Object(id=guild_id))
 
+    ooo_group = app_commands.Group(
+        name=SLASH_CMD_OOO,
+        description="Manage your out-of-office availability for review routing",
+    )
+
+    @ooo_group.command(name="set", description="Mark yourself out of office for review assignments")
+    @app_commands.describe(
+        days="Number of days to stay out of office (1-90)",
+        until="End date or UTC timestamp (YYYY-MM-DD or ISO-8601)",
+        reason="Optional short note (max 120 chars)",
+    )
+    async def ooo_set_cmd(
+        interaction: discord.Interaction,
+        days: app_commands.Range[int, 1, 90] | None = None,
+        until: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            unavailable_until = parse_ooo_duration(days=days, until=until)
+            clean_reason = sanitize_ooo_reason(reason)
+        except ValueError as exc:
+            await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+            return
+
+        discord_id = str(interaction.user.id)
+        github_user = await asyncio.to_thread(resolve_discord_to_github, storage, discord_id)
+        if not github_user:
+            await interaction.followup.send(
+                "❌ Link and verify your GitHub account with `/link` and `/verify-link` before setting out-of-office status.",
+                ephemeral=True,
+            )
+            return
+        record = await asyncio.to_thread(
+            storage.set_contributor_ooo,
+            discord_id,
+            github_user,
+            unavailable_until,
+            clean_reason,
+        )
+        audit_warning = ""
+        append_audit = getattr(storage, "append_audit_event", None)
+        if callable(append_audit):
+            try:
+                await asyncio.to_thread(
+                    append_audit,
+                    {
+                        "actor_type": "discord_user",
+                        "actor_id": discord_id,
+                        "event_type": "contributor_ooo_set",
+                        "context": {
+                            "github_user": github_user,
+                            "unavailable_until": record["unavailable_until"],
+                            "reason": clean_reason,
+                        },
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to append audit event for /ooo set",
+                    extra={"discord_user_id": discord_id},
+                    exc_info=True,
+                )
+                audit_warning = "\n⚠️ Note: audit log write failed."
+        routing_enabled = bool(
+            getattr(getattr(config, "assignments", None), "workload_aware_review_routing", False)
+        )
+        routing_note = (
+            ""
+            if routing_enabled
+            else "\nℹ️ Note: your OOO window is saved, but automatic OOO exclusion during review routing is disabled (`assignments.workload_aware_review_routing` is `false`)."
+        )
+        await interaction.followup.send(
+            f"✅ {format_ooo_status_message(record)}{routing_note}{audit_warning}", ephemeral=True
+        )
+
+    @ooo_group.command(name="clear", description="Clear out-of-office status (maintainers can pass a user)")
+    @app_commands.describe(user="Optional contributor whose OOO window to clear (maintainers/admins only)")
+    async def ooo_clear_cmd(
+        interaction: discord.Interaction, user: discord.Member | None = None
+    ) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        actor_id = str(interaction.user.id)
+        target_id = str(user.id) if user is not None else actor_id
+        if target_id != actor_id:
+            perms = getattr(interaction.user, "guild_permissions", None)
+            if not (perms and (perms.administrator or perms.manage_guild)):
+                await interaction.response.send_message(
+                    "❌ Only maintainers/admins can clear another contributor's out-of-office status.",
+                    ephemeral=True,
+                )
+                return
+        await interaction.response.defer(ephemeral=True)
+        cleared = await asyncio.to_thread(storage.clear_contributor_ooo, target_id)
+        if cleared:
+            audit_warning = ""
+            append_audit = getattr(storage, "append_audit_event", None)
+            if callable(append_audit):
+                try:
+                    await asyncio.to_thread(
+                        append_audit,
+                        {
+                            "actor_type": "discord_user",
+                            "actor_id": actor_id,
+                            "event_type": "contributor_ooo_cleared",
+                            "context": {"target_discord_user_id": target_id},
+                        },
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to append audit event for /ooo clear",
+                        extra={"discord_user_id": target_id},
+                        exc_info=True,
+                    )
+                    audit_warning = "\n⚠️ Note: audit log write failed."
+            target_label = f"<@{target_id}>'s" if target_id != actor_id else "your"
+            await interaction.followup.send(
+                f"✅ Cleared {target_label} out-of-office status.{audit_warning}",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                "No active out-of-office window found.", ephemeral=True
+            )
+
+    @ooo_group.command(name="status", description="Check your current out-of-office status")
+    async def ooo_status_cmd(interaction: discord.Interaction) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_OOO, allow_all_by_default=True
+        ):
+            await interaction.response.send_message(
+                "You do not have permission to use `/ooo`.", ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        record = await asyncio.to_thread(storage.get_contributor_ooo, str(interaction.user.id))
+        routing_enabled = bool(
+            getattr(getattr(config, "assignments", None), "workload_aware_review_routing", False)
+        )
+        routing_note = (
+            ""
+            if (record is None or routing_enabled)
+            else "\nℹ️ Note: your OOO window is saved, but automatic OOO exclusion during review routing is disabled (`assignments.workload_aware_review_routing` is `false`)."
+        )
+        await interaction.followup.send(
+            f"{format_ooo_status_message(record)}{routing_note}", ephemeral=True
+        )
+
+    tree.add_command(ooo_group, guild=discord.Object(id=guild_id))
+
     dynamic_repos_cache: list[str] = []
     dynamic_repos_last_fetched: datetime | None = None
     dynamic_issues_cache: dict[str, list[dict]] = {}
@@ -2799,11 +2978,15 @@ def run_bot(config_path: str) -> None:
         discord_user_id = str(interaction.user.id)
         
         # 1. Verify user
+        from ghdcbot.core.modes import MutationPolicy
         from ghdcbot.engine.issue_creation import (
+            _github_web_origin,
+            build_created_issue_event,
             build_issue_created_embed,
             format_issue_creation_audit_context,
             validate_issue_params,
         )
+        from ghdcbot.engine.notifications import send_issue_opened_channel_notification
         
         github_username = await asyncio.to_thread(
             resolve_discord_to_github, storage, discord_user_id
@@ -2895,7 +3078,63 @@ def run_bot(config_path: str) -> None:
                 )
             except Exception as e:
                 logger.error("Failed to append audit event for issue creation", exc_info=e)
-            
+
+        # 7. Post announcement embed to repo-mapped Discord channel and track for lifecycle edits
+        issue_event = build_created_issue_event(
+            issue_data,
+            repo,
+            github_username,
+            fallback_title=title,
+            fallback_labels=label_list,
+        )
+        if issue_event is not None:
+            pr_open_channels = getattr(config.discord, "pr_open_channels", None) or {}
+            notif_config = getattr(config.discord, "notifications", None)
+            if (
+                pr_open_channels
+                and notif_config
+                and notif_config.enabled
+                and getattr(notif_config, "issue_opened", False)
+            ):
+                channel_policy = MutationPolicy(
+                    mode=config.runtime.mode,
+                    github_write_allowed=config.github.permissions.write,
+                    discord_write_allowed=config.discord.permissions.write,
+                )
+                web_origin = _github_web_origin(getattr(config.github, "api_base", None))
+                try:
+                    posted = await asyncio.to_thread(
+                        send_issue_opened_channel_notification,
+                        issue_event,
+                        storage,
+                        discord_reader,
+                        channel_policy,
+                        notif_config,
+                        pr_open_channels,
+                        org,
+                        github_web_origin=web_origin,
+                    )
+                    if not posted:
+                        logger.info(
+                            "Skipped channel announcement for /create-issue (repo=%s, issue=#%s, notifications_enabled=%s, mapped_repos=%s)",
+                            repo,
+                            issue_data.get("number"),
+                            notif_config.enabled,
+                            list(pr_open_channels.keys()),
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Failed to post created issue announcement to Discord channel",
+                        exc_info=e,
+                    )
+            else:
+                logger.info(
+                    "Skipped channel announcement for /create-issue (repo=%s): pr_open_channels=%s, notifications_enabled=%s",
+                    repo,
+                    bool(pr_open_channels),
+                    bool(notif_config and notif_config.enabled),
+                )
+
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @create_issue_cmd.autocomplete("repo")
@@ -2944,6 +3183,19 @@ def run_bot(config_path: str) -> None:
         logger.info("Bot ready; slash commands synced for guild %s: %s", guild_id, cmd_names)
 
     client.run(config.discord.token)
+
+
+def _invalid_repo_name_error(repo_name: str) -> str | None:
+    """Return an error message if repo_name is not a bare GitHub repository name."""
+    if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+        safe_repo = discord.utils.escape_markdown(repo_name)
+        if len(safe_repo) > 100:
+            safe_repo = safe_repo[:97].rstrip("\\") + "..."
+        return (
+            f"❌ Invalid repository name **{safe_repo}**. "
+            "Enter only the repository name without the owner prefix."
+        )
+    return None
 
 
 def main(config_path: str) -> None:

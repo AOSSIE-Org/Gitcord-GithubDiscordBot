@@ -1,6 +1,6 @@
 """Tests for read-only contribution metrics (engine/metrics.py)."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
 from ghdcbot.core.models import ContributionEvent
@@ -115,6 +115,21 @@ def test_rank_by_activity_and_get_rank_for_user(tmp_path) -> None:
     assert get_rank_for_user(ranked, "a") == 2
     assert get_rank_for_user(ranked, "b") == 3
     assert get_rank_for_user(ranked, "z") is None
+
+
+def test_activity_ties_ignore_login_case_and_preserve_display_names(tmp_path) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    end = datetime(2024, 1, 31, tzinfo=UTC)
+    storage.record_contributions(
+        [
+            ContributionEvent("Bob", "comment", "r", end, {"number": 1}),
+            ContributionEvent("alice", "comment", "r", end, {"number": 2}),
+        ]
+    )
+
+    ranked = rank_by_activity(get_contribution_metrics(storage, end - timedelta(days=7), end))
+    assert [m.github_user for m in ranked] == ["alice", "Bob"]
 
 
 def test_build_contribution_summary_message_for_other_user(tmp_path) -> None:

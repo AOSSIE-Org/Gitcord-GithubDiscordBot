@@ -40,7 +40,12 @@ def test_include_rejects_symlink_escape(tmp_path: Path) -> None:
     secret = _write(tmp_path / "secret.yaml", "token: nope\n")
     config_dir = tmp_path / "config"
     config_dir.mkdir()
-    (config_dir / "link.yaml").symlink_to(secret)
+    try:
+        (config_dir / "link.yaml").symlink_to(secret)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows requires privileges to create symbolic links")
+        raise
     config = _write(config_dir / "config.yaml", "x: !include link.yaml\n")
 
     with pytest.raises(ConfigError, match="outside the config directory"):
