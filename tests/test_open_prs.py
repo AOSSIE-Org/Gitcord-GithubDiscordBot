@@ -598,7 +598,7 @@ def test_open_prs_command_passes_repo_scope_and_falls_back_for_legacy_adapter(mo
     asyncio.run(open_prs_cmd.callback(mock_interaction, repo="RepoA"))
     assert sent_messages == ["⚠️ GitHub search did not complete; please try again in a moment."]
 
-    # Invalid repository name (e.g. owner/repo) is rejected before calling the adapter
+    # Invalid repository name (e.g. owner/repo) and overly long names are rejected/bounded before calling the adapter
     sent_messages.clear()
     invalid_guard = MagicMock()
     mock_gh.list_open_pull_requests_for_author = invalid_guard
@@ -606,3 +606,29 @@ def test_open_prs_command_passes_repo_scope_and_falls_back_for_legacy_adapter(mo
     invalid_guard.assert_not_called()
     assert len(sent_messages) == 1
     assert "without the owner prefix" in sent_messages[0]
+
+    sent_messages.clear()
+    asyncio.run(open_prs_cmd.callback(mock_interaction, repo="*" * 2000))
+    invalid_guard.assert_not_called()
+    assert len(sent_messages) == 1
+    assert len(sent_messages[0]) <= 2000
+
+    # Disallowed long repo name is bounded in the configuration rejection message
+    sent_messages.clear()
+    asyncio.run(open_prs_cmd.callback(mock_interaction, repo="a" * 2000))
+    invalid_guard.assert_not_called()
+    assert len(sent_messages) == 1
+    assert "not allowed by Gitcord configuration" in sent_messages[0]
+    assert len(sent_messages[0]) <= 2000
+
+    # HTTP 422 invalid_repo result directs user to check the repository name instead of retrying
+    sent_messages.clear()
+
+    def _invalid_repo_result(github_user: str, *, repo: str | None = None):
+        return ReviewRequestList([], invalid_repo=True)
+
+    mock_gh.list_open_pull_requests_for_author = _invalid_repo_result
+    asyncio.run(open_prs_cmd.callback(mock_interaction, repo="RepoB"))
+    assert len(sent_messages) == 1
+    assert "RepoB" in sent_messages[0]
+    assert "exists and is accessible" in sent_messages[0]

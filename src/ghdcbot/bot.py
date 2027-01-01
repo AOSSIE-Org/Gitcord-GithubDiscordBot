@@ -1330,16 +1330,14 @@ def run_bot(config_path: str) -> None:
             return
 
         if repo_name:
-            if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
-                await interaction.followup.send(
-                    f"❌ Invalid repository name **{repo_name}**. Enter only the repository name without the owner prefix.",
-                    ephemeral=True,
-                )
+            invalid_msg = _invalid_repo_name_error(repo_name)
+            if invalid_msg:
+                await interaction.followup.send(invalid_msg, ephemeral=True)
                 return
             repo_filter = getattr(getattr(config, "github", None), "repos", None)
             if not is_repo_allowed(repo_filter, repo_name):
                 await interaction.followup.send(
-                    f"❌ Repository **{repo_name}** is not allowed by Gitcord configuration.",
+                    f"❌ Repository **{_safe_repo_label(repo_name)}** is not allowed by Gitcord configuration.",
                     ephemeral=True,
                 )
                 return
@@ -1379,6 +1377,13 @@ def run_bot(config_path: str) -> None:
             return
 
         prs = list_open_prs_for_author(open_prs, github_user, repo=repo_name)
+        if getattr(open_prs, "invalid_repo", False):
+            safe_repo = _safe_repo_label(repo_name or "")
+            await interaction.followup.send(
+                f"❌ Could not search repository **{safe_repo}** — check that the repository name exists and is accessible.",
+                ephemeral=True,
+            )
+            return
         if getattr(open_prs, "incomplete", False):
             msg = (
                 "⚠️ GitHub search did not complete; please try again in a moment."
@@ -3241,12 +3246,18 @@ def run_bot(config_path: str) -> None:
     client.run(config.discord.token)
 
 
+def _safe_repo_label(repo_name: str) -> str:
+    """Escape Discord Markdown and cap echoed repository names for error replies."""
+    safe_repo = discord.utils.escape_markdown(repo_name)
+    if len(safe_repo) > 100:
+        safe_repo = safe_repo[:97].rstrip("\\") + "..."
+    return safe_repo
+
+
 def _invalid_repo_name_error(repo_name: str) -> str | None:
     """Return an error message if repo_name is not a bare GitHub repository name."""
     if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
-        safe_repo = discord.utils.escape_markdown(repo_name)
-        if len(safe_repo) > 100:
-            safe_repo = safe_repo[:97].rstrip("\\") + "..."
+        safe_repo = _safe_repo_label(repo_name)
         return (
             f"❌ Invalid repository name **{safe_repo}**. "
             "Enter only the repository name without the owner prefix."

@@ -51,9 +51,16 @@ class ReviewList(list):
 class ReviewRequestList(list):
     """List of review request PRs with search completeness status."""
 
-    def __init__(self, iterable: Iterable[dict] = (), *, incomplete: bool = False) -> None:
+    def __init__(
+        self,
+        iterable: Iterable[dict] = (),
+        *,
+        incomplete: bool = False,
+        invalid_repo: bool = False,
+    ) -> None:
         super().__init__(iterable)
         self.incomplete = incomplete
+        self.invalid_repo = invalid_repo
 
 
 _GITHUB_RETRY_MAX_ATTEMPTS = 4
@@ -526,15 +533,17 @@ class GitHubRestAdapter:
         )
         denied_lower = {n.lower() for n in denied_names}
 
-        repo_name = (repo or "").strip()
-        if repo_name:
-            if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+        requested_repo = (repo or "").strip()
+        if requested_repo:
+            if requested_repo in {".", ".."} or not re.fullmatch(
+                r"[A-Za-z0-9._-]+", requested_repo
+            ):
                 return ReviewRequestList([])
-            if allowed_lower is not None and repo_name.lower() not in allowed_lower:
+            if allowed_lower is not None and requested_repo.lower() not in allowed_lower:
                 return ReviewRequestList([])
-            if repo_name.lower() in denied_lower:
+            if requested_repo.lower() in denied_lower:
                 return ReviewRequestList([])
-            scope = f"repo:{self._org}/{repo_name}"
+            scope = f"repo:{self._org}/{requested_repo}"
         else:
             scope = f"org:{self._org}"
 
@@ -634,7 +643,7 @@ class GitHubRestAdapter:
 
         # If broad org search capped and allowed repos are configured, re-run narrower
         # searches per allowed repository so that allowed repos aren't drowned out.
-        if search_capped and not repo_name and allowed_names:
+        if search_capped and not requested_repo and allowed_names:
             results.clear()
             seen.clear()
             search_capped = False
@@ -800,15 +809,17 @@ class GitHubRestAdapter:
         )
         denied_lower = {n.lower() for n in denied_names}
 
-        repo_name = (repo or "").strip()
-        if repo_name:
-            if repo_name in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+        requested_repo = (repo or "").strip()
+        if requested_repo:
+            if requested_repo in {".", ".."} or not re.fullmatch(
+                r"[A-Za-z0-9._-]+", requested_repo
+            ):
                 return ReviewRequestList([])
-            if allowed_lower is not None and repo_name.lower() not in allowed_lower:
+            if allowed_lower is not None and requested_repo.lower() not in allowed_lower:
                 return ReviewRequestList([])
-            if repo_name.lower() in denied_lower:
+            if requested_repo.lower() in denied_lower:
                 return ReviewRequestList([])
-            scope = f"repo:{self._org}/{repo_name}"
+            scope = f"repo:{self._org}/{requested_repo}"
         else:
             scope = f"org:{self._org}"
 
@@ -822,6 +833,7 @@ class GitHubRestAdapter:
         results: list[dict] = []
         seen: set[tuple[str, object]] = set()
         incomplete = False
+        invalid_repo = False
         for query in queries:
             page = 1
             query_items_count = 0
@@ -837,17 +849,35 @@ class GitHubRestAdapter:
                     params=params,
                 )
                 if response is None or response.status_code != 200:
-                    incomplete = True
-                    if response is not None:
+                    if (
+                        response is not None
+                        and response.status_code == 422
+                        and requested_repo
+                        and self._is_repo_scope_422(response)
+                    ):
+                        invalid_repo = True
                         self._logger.warning(
-                            "GitHub search failed",
+                            "GitHub search rejected repository scope",
                             extra={
                                 "status_code": response.status_code,
                                 "github_user": author,
                                 "org": self._org,
+                                "repo": requested_repo,
                                 "log_label": log_label,
                             },
                         )
+                    else:
+                        incomplete = True
+                        if response is not None:
+                            self._logger.warning(
+                                "GitHub search failed",
+                                extra={
+                                    "status_code": response.status_code,
+                                    "github_user": author,
+                                    "org": self._org,
+                                    "log_label": log_label,
+                                },
+                            )
                     break
                 payload = self._parse_json_dict(
                     response,
@@ -878,21 +908,21 @@ class GitHubRestAdapter:
                 for item in items:
                     if not isinstance(item, dict):
                         continue
-                    repo_name = _repo_name_from_search_issue(item, self._org)
-                    if not repo_name:
+                    item_repo = _repo_name_from_search_issue(item, self._org)
+                    if not item_repo:
                         continue
-                    repo_key = repo_name.lower()
+                    repo_key = item_repo.lower()
                     if allowed_lower is not None and repo_key not in allowed_lower:
                         continue
                     if repo_key in denied_lower:
                         continue
-                    dedupe_key = (repo_name, item.get("number"))
+                    dedupe_key = (item_repo, item.get("number"))
                     if dedupe_key in seen:
                         continue
                     seen.add(dedupe_key)
                     user = item.get("user") if isinstance(item.get("user"), dict) else {}
                     row: dict = {
-                        "repo": repo_name,
+                        "repo": item_repo,
                         "number": item.get("number"),
                         "author": user.get("login") or author,
                         "title": item.get("title"),
@@ -912,7 +942,26 @@ class GitHubRestAdapter:
                 if len(items) < 100:
                     break
                 page += 1
-        return ReviewRequestList(results, incomplete=incomplete)
+        return ReviewRequestList(results, incomplete=incomplete, invalid_repo=invalid_repo)
+
+    def _is_repo_scope_422(self, response: httpx.Response) -> bool:
+        """Return True when a 422 Search response specifically indicates a bad/inaccessible repo."""
+        payload = self._parse_json_dict(
+            response,
+            context="GitHub search validation error",
+            extra={"org": self._org},
+        )
+        if payload is None:
+            return False
+        errors = payload.get("errors")
+        if isinstance(errors, list):
+            for err in errors:
+                if isinstance(err, dict):
+                    msg = str(err.get("message") or "").lower()
+                    if "repositories" in msg or "repository" in msg:
+                        return True
+        top_msg = str(payload.get("message") or "").lower()
+        return "repositories" in top_msg or "repository" in top_msg
 
     def get_author_prs_for_inactivity(
         self, github_user: str, *, repo: str
