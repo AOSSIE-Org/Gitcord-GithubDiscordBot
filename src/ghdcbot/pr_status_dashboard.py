@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 _HEALTH_COLORS = {
     "blocked": 0xED4245,
     "needs_attention": 0xFEE75C,
+    "unavailable": 0xFEE75C,
     "safe_to_merge": 0x57F287,
 }
 _DEFAULT_COLOR = 0x5865F2
@@ -42,7 +43,7 @@ _MAX_DROPDOWN_OPTIONS = 25
 
 
 def _health_color(counts: dict[str, int]) -> int:
-    for key in ("blocked", "needs_attention", "safe_to_merge"):
+    for key in ("blocked", "needs_attention", "unavailable", "safe_to_merge"):
         if counts.get(key, 0) > 0:
             return _HEALTH_COLORS[key]
     return _DEFAULT_COLOR
@@ -91,7 +92,9 @@ def _format_embed_entry_block(status: PRHealthStatus) -> list[str]:
     ci_emoji = CI_EMOJI.get(status.ci_status, "❓")
     detail_chips = [f"`CI: {ci_emoji}`"]
 
-    if status.review_state == "approved":
+    if status.data_unavailable and status.review_state == "unknown":
+        detail_chips.append("`Review: ⚠️ Unavailable`")
+    elif status.review_state == "approved":
         detail_chips.append("`Review: ✅ Approved`")
     elif status.review_state == "changes_requested":
         detail_chips.append("`Review: 🔄 Changes requested`")
@@ -105,7 +108,9 @@ def _format_embed_entry_block(status: PRHealthStatus) -> list[str]:
     elif status.mergeable is True:
         detail_chips.append("`Mergeable: ✅`")
 
-    if status.has_coderabbit_comments:
+    if status.data_unavailable:
+        detail_chips.append("`CodeRabbit: unavailable`")
+    elif status.has_coderabbit_comments:
         detail_chips.append(f"`🐰 CodeRabbit: {status.coderabbit_comment_count} pending`")
     if status.is_draft:
         detail_chips.append("`Draft`")
@@ -214,6 +219,8 @@ def _build_pr_status_embeds_full(
         summary_parts.append(f"🟢 **{counts['safe_to_merge']}** safe")
     if counts["draft"] > 0:
         summary_parts.append(f"⬜ **{counts['draft']}** draft")
+    if counts.get("unavailable", 0) > 0:
+        summary_parts.append(f"⚠️ **{counts['unavailable']}** unavailable")
     if summary_parts:
         desc_lines.append(" • ".join(summary_parts))
     if partial_loaded is not None and overall_total > partial_loaded:
@@ -413,7 +420,11 @@ def build_single_pr_embed(
         embed.add_field(name="CI Status", value=f"{ci_emoji} {ci_label}", inline=True)
 
         rev_emoji = REVIEW_EMOJI.get(status.review_state, "❓")
-        rev_label = REVIEW_LABEL.get(status.review_state, "Unknown")
+        rev_label = (
+            "Unavailable (read failed or incomplete)"
+            if status.data_unavailable and status.review_state == "unknown"
+            else REVIEW_LABEL.get(status.review_state, "Unknown")
+        )
         rev_detail = rev_label
         if status.approved_count > 0:
             rev_detail += (
@@ -434,7 +445,9 @@ def build_single_pr_embed(
             merge_str = "❓ Unknown"
         embed.add_field(name="Mergeable", value=merge_str, inline=True)
 
-        if status.has_coderabbit_comments:
+        if status.data_unavailable:
+            cr_str = "⚠️ Unavailable (review/thread data incomplete)"
+        elif status.has_coderabbit_comments:
             cr_str = (
                 f"🟡 {status.coderabbit_comment_count} suggestion"
                 f"{'s' if status.coderabbit_comment_count != 1 else ''} pending"
