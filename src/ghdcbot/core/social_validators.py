@@ -38,10 +38,11 @@ class PlatformValidator(ABC):
 
 class XProfileValidator(PlatformValidator):
     """Validator for X/Twitter profiles"""
-    
     @staticmethod
     def _extract_username(input_value: str) -> str:
         """Extract username from various X input formats"""
+        if any(ord(char) < 32 or ord(char) == 127 for char in input_value):
+            raise ValueError("X profile input contains control characters")
         value = input_value.strip()
         
         # Remove @mention prefix if present
@@ -57,10 +58,15 @@ class XProfileValidator(PlatformValidator):
 
         if "://" in url_candidate:
             parsed = urlparse(url_candidate)
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("X profile URL must not contain username or password")
+            _ = parsed.port
             scheme = (parsed.scheme or "").lower()
             if scheme not in ("http", "https"):
                 raise ValueError("X profile URL must use http or https scheme")
             host = (parsed.hostname or "").lower()
+            if parsed.params:
+                raise ValueError("X profile URL must not contain path parameters")
             if host.startswith("www."):
                 host = host[4:]
             if host in {"x.com", "twitter.com"}:
@@ -91,7 +97,7 @@ class XProfileValidator(PlatformValidator):
         if not username or len(username) < 1 or len(username) > 15:
             raise ValueError("X username must be 1-15 characters")
         
-        if not all(c.isalnum() or c == "_" for c in username):
+        if not username.isascii() or not all(c.isalnum() or c == "_" for c in username):
             raise ValueError("X username can only contain letters, numbers, and underscores")
         
         # Create profile object to trigger Pydantic validation

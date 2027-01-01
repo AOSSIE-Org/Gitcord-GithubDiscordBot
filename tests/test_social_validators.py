@@ -72,6 +72,31 @@ class TestXProfileValidator:
         with pytest.raises(ValueError):
             validator.validate("https://x.com/intent/user")
     
+    def test_reject_url_with_userinfo(self):
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate("https://user:pass@x.com/alice")
+
+    def test_reject_url_with_path_parameters(self):
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate("https://x.com/alice;param")
+
+    def test_reject_unicode_username(self):
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate("üser")
+
+    def test_reject_invalid_port(self):
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate("https://x.com:invalid/alice")
+
+    def test_reject_control_characters(self):
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate("alice\n")
+
     def test_validate_url_with_query_params(self):
         """Should strip query parameters from URL"""
         validator = XProfileValidator()
