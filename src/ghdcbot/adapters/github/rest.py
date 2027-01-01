@@ -1528,6 +1528,29 @@ class GitHubRestAdapter:
 
         return issues
 
+    def _parse_json_dict(
+        self,
+        response: httpx.Response,
+        *,
+        context: str,
+        extra: dict | None = None,
+    ) -> dict | None:
+        try:
+            data = response.json()
+        except (ValueError, TypeError, AttributeError) as exc:
+            self._logger.warning(
+                f"Invalid JSON in GitHub {context} response",
+                extra={**(extra or {}), "error": str(exc)},
+            )
+            return None
+        if not isinstance(data, dict):
+            self._logger.warning(
+                f"Unexpected non-dict payload in GitHub {context} response",
+                extra={**(extra or {}), "payload_type": type(data).__name__},
+            )
+            return None
+        return data
+
     def get_pull_request(self, owner: str, repo: str, pr_number: int) -> dict | None:
         """Fetch a single pull request by number.
 
@@ -1535,7 +1558,11 @@ class GitHubRestAdapter:
         """
         response = self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}", params={})
         if response and response.status_code == 200:
-            return response.json()
+            return self._parse_json_dict(
+                response,
+                context="pull request",
+                extra={"owner": owner, "repo": repo, "pr_number": pr_number},
+            )
         return None
 
     def get_pull_request_reviews(
@@ -1989,7 +2016,11 @@ class GitHubRestAdapter:
         """
         response = self._request("GET", f"/repos/{owner}/{repo}/issues/{issue_number}", params={})
         if response and response.status_code == 200:
-            return response.json()
+            return self._parse_json_dict(
+                response,
+                context="issue",
+                extra={"owner": owner, "repo": repo, "issue_number": issue_number},
+            )
         return None
 
     def _ingest_repo(self, repo: dict, since: datetime) -> Iterable[ContributionEvent]:
