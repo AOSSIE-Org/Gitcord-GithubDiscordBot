@@ -291,7 +291,7 @@ Key storage rules:
 - Several Discord users can hold a pending claim for the same GitHub username, each with its own code. Verifying one removes the others, so nobody can lock the real owner out by running `/link` first.
 - One Discord user cannot verify two different GitHub users.
 - Expired pending claims from other users can be cleaned up and replaced.
-- A verified mapping can be refreshed only when it is stale according to `identity.verified_max_age_days`.
+- A verified mapping can be refreshed only when it is stale according to `identity.verified_max_age_days`. It stays verified until the new code is confirmed.
 
 ## `/verify-link`: Backward-Compatible Manual Verification
 
@@ -377,10 +377,11 @@ def verify_claim(self, discord_user_id: str, github_user: str) -> tuple[bool, st
     row = self._storage.get_identity_link(discord_user_id, github_user)
     if not row:
         raise ValueError("No identity claim found for this Discord user and GitHub user")
-    if int(row.get("verified") or 0) == 1:
+    code = row.get("verification_code")
+    is_refresh = int(row.get("verified") or 0) == 1
+    if is_refresh and not code:
         return True, "already-verified"
 
-    code = row.get("verification_code")
     expires_at_raw = row.get("expires_at")
     if not code or not expires_at_raw:
         raise ValueError("Identity claim is missing verification_code or expires_at")
@@ -400,7 +401,15 @@ def verify_claim(self, discord_user_id: str, github_user: str) -> tuple[bool, st
     if not match.found:
         return False, None
 
-    self._storage.mark_identity_verified(discord_user_id, github_user)
+    try:
+        self._storage.mark_identity_verified(
+            discord_user_id,
+            github_user,
+            expected_verification_code=code,
+            refresh=is_refresh,
+        )
+    except IdentityClaimExpiredError:
+        return False, "expired"
     return True, match.location
 ```
 
@@ -457,11 +466,21 @@ If `GET /users/{github_user}` returns `404`, the adapter returns `error="user-no
 When the code is found, storage marks the row verified:
 
 ```python
-def mark_identity_verified(self, discord_user_id: str, github_user: str) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+def mark_identity_verified(
+    self,
+    discord_user_id: str,
+    github_user: str,
+    *,
+    expected_verification_code: str | None = None,
+    refresh: bool = False,
+) -> None:
     gh_norm = github_user.strip().lower()
     with self._connect() as conn:
-        conn.execute(
+        conn.execute("BEGIN IMMEDIATE")
+        # The checks for other verified links are left out here.
+        now = datetime.now(timezone.utc).isoformat()
+        was_verified = int(refresh)
+        cursor = conn.execute(
             """
             UPDATE identity_links
             SET verified = 1,
@@ -469,11 +488,26 @@ def mark_identity_verified(self, discord_user_id: str, github_user: str) -> None
                 verification_code = NULL,
                 expires_at = NULL,
                 unlinked_at = NULL
-            WHERE discord_user_id = ? AND github_user_normalized = ?
+            WHERE discord_user_id = ?
+              AND github_user_normalized = ?
+              AND verified = ?
+              AND unlinked_at IS NULL
+              AND verification_code = ?
+              AND expires_at IS NOT NULL
+              AND expires_at > ?
             """,
-            (now, discord_user_id, gh_norm),
+            (now, discord_user_id, gh_norm, was_verified, expected_verification_code, now),
         )
+        # If no row was updated, the cases below apply.
 ```
+
+`verify_claim()` passes the code it checked, so storage only confirms a row that is still waiting for that code. A first claim must still be pending. A stale link being refreshed (`refresh=True`) must still be verified.
+
+If no row matches:
+
+- Another request already confirmed the same link: nothing more to do, and verification succeeds.
+- The code expired during the GitHub lookup: `IdentityClaimExpiredError` is raised, and `verify_claim()` returns `False, "expired"`.
+- `/unlink` or a newer `/link` ran during the GitHub lookup: `IdentityClaimChangedError` is raised, and their result is kept.
 
 After this update:
 
@@ -558,6 +592,8 @@ def get_identity_status(self, discord_user_id: str, max_age_days: int | None = N
 
 Stale verification is soft. It warns the user and allows a refresh claim for the same Discord/GitHub pair, but it does not automatically unlink the user.
 
+To refresh, the user runs `/link` again with the same GitHub username and verifies the new code. Until then the existing link and its `verified_at` stay as they are, so an unfinished or expired refresh does not unlink anyone.
+
 Configure it with:
 
 ```yaml
@@ -569,11 +605,14 @@ identity:
 
 `/unlink` uses the same service and calls `service.unlink(discord_user_id, cooldown)`.
 
-Storage does not delete rows. It sets `verified = 0` and records `unlinked_at`.
+Storage does not delete rows. It sets `verified = 0`, records `unlinked_at` and clears any unfinished refresh code.
 
 ```python
 UPDATE identity_links
-SET verified = 0, unlinked_at = ?
+SET verified = 0,
+    unlinked_at = ?,
+    verification_code = NULL,
+    expires_at = NULL
 WHERE discord_user_id = ? AND github_user = ?
 ```
 
@@ -671,7 +710,7 @@ An `identity_verified` event stores the GitHub user and the location where the c
 - Unlinking removes active verified mappings without deleting history.
 - Relinking works after unlinking.
 - Status reports `not_linked`, `pending`, `verified`, and `verified_stale`.
-- Stale verified users can refresh their claim.
+- Stale verified users can refresh their claim, and stay linked until the new code is confirmed.
 - Non-stale verified users cannot create a duplicate refresh claim.
 
 Run the focused tests with:
