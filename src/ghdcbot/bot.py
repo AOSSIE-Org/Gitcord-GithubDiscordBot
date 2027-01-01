@@ -2535,6 +2535,14 @@ def run_bot(config_path: str) -> None:
 
     tree.add_command(pr_channel_group, guild=discord.Object(id=guild_id))
 
+    def _ooo_tracking_options() -> dict[str, bool]:
+        notifications = getattr(config.discord, "notifications", None)
+        if getattr(notifications, "issue_inactivity_reminders", False) and getattr(
+            notifications, "issue_inactivity_pause_ooo", False
+        ):
+            return {"preserve_inactivity": True}
+        return {}
+
     ooo_group = app_commands.Group(
         name=SLASH_CMD_OOO,
         description="Manage your out-of-office availability for review routing",
@@ -2581,6 +2589,7 @@ def run_bot(config_path: str) -> None:
             github_user,
             unavailable_until,
             clean_reason,
+            **_ooo_tracking_options(),
         )
         audit_warning = ""
         append_audit = getattr(storage, "append_audit_event", None)
@@ -2641,7 +2650,9 @@ def run_bot(config_path: str) -> None:
                 )
                 return
         await interaction.response.defer(ephemeral=True)
-        cleared = await asyncio.to_thread(storage.clear_contributor_ooo, target_id)
+        cleared = await asyncio.to_thread(
+            storage.clear_contributor_ooo, target_id, **_ooo_tracking_options()
+        )
         if cleared:
             audit_warning = ""
             append_audit = getattr(storage, "append_audit_event", None)
