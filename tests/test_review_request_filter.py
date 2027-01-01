@@ -71,6 +71,21 @@ def test_planner_skips_handled_prs_and_the_author(workload_aware):
     assert [(plan.pr_number, plan.reviewer) for plan in plans] == [(2, "bob")]
 
 
+@pytest.mark.parametrize("workload_aware", [False, True])
+def test_outstanding_bot_request_blocks_both_planners(workload_aware):
+    strategy = RoleBasedAssignmentStrategy(
+        {"Maintainer": ["alice"]}, [], ["Maintainer"], workload_aware=workload_aware
+    )
+
+    plans = strategy.plan_review_requests(
+        [_pr(1, requested_reviewers=["copilot[bot]"])],
+        [],
+        still_needed=lambda pr: _needs(pr, []),
+    )
+
+    assert plans == []
+
+
 @pytest.mark.parametrize(
     ("member_roles", "expected_calls"),
     [({}, 0), ({"1": ["Maintainer"]}, 1)],

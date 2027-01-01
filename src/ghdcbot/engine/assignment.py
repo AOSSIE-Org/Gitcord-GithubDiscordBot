@@ -21,10 +21,8 @@ def needs_reviewer(
     Fails closed: without a complete review history the PR is left alone.
     Pending reviews, bot reviews and the author's own reviews do not count.
     """
-    requested = [
-        login for login in pr.get("requested_reviewers") or [] if not login.endswith("[bot]")
-    ]
-    if requested or pr.get("requested_teams") or pr.get("has_requested_teams"):
+    # Any outstanding request blocks a new one, including a request to a bot.
+    if pr.get("requested_reviewers") or pr.get("requested_teams") or pr.get("has_requested_teams"):
         return False
     if get_reviews is None:
         return False
