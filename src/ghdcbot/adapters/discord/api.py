@@ -366,11 +366,16 @@ class DiscordApiAdapter:
         return True
 
     def _resolve_role_id(self, role_name: str) -> str | None:
-        """Resolve role name to Discord role ID (case-insensitive). Returns None if not found."""
+        """Resolve role name to Discord role ID (exact match first, then case-insensitive). Returns None if not found."""
         roles, ok = self._list_roles()
         if not ok:
             return None
-        role_name_lower = (role_name or "").strip().lower()
+        role_name_stripped = (role_name or "").strip()
+        for role in roles:
+            rname = (role.get("name") or "").strip()
+            if rname == role_name_stripped:
+                return role["id"]
+        role_name_lower = role_name_stripped.lower()
         for role in roles:
             rname = role.get("name") or ""
             if rname.strip().lower() == role_name_lower:
