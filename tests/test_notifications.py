@@ -1,5 +1,7 @@
 """Tests for verified-only GitHub → Discord notifications."""
 
+import logging
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, Thread
@@ -720,14 +722,66 @@ def test_send_notification_dry_run_does_not_claim_dedupe_key() -> None:
         payload={"issue_number": 123, "title": "Test"},
     )
 
+    claim_calls: list[str] = []
+    original_claim = storage.claim_notification_sent
+
+    def spy_claim(*args: object, **kwargs: object) -> bool:
+        claim_calls.append(str(args[0] if args else kwargs.get("dedupe_key", "")))
+        return original_claim(*args, **kwargs)
+
+    storage.claim_notification_sent = spy_claim
+
     result = send_notification_for_event(
         event, storage, discord_writer, policy, config, "test-org"
     )
 
     assert result is False
     assert len(discord_writer.dms_sent) == 0
+    assert claim_calls == []
     assert _build_dedupe_key(event, "alice") not in storage.notifications_sent
     assert storage.notifications_sent == set()
+
+
+def test_send_notification_release_failure_does_not_escape_and_logs_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing claim release must not escape (it would abort the remaining
+    event batch); the stranded dedupe key is logged at error level instead."""
+    storage = MockStorage()
+    storage.verified_mappings = [
+        {"discord_user_id": "discord123", "github_user": "alice"},
+    ]
+    discord_writer = MockDiscordWriter()
+    discord_writer.send_dm = lambda *args: False  # type: ignore[assignment]
+    config = NotificationConfig(enabled=True, issue_assignment=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True)
+
+    event = ContributionEvent(
+        github_user="alice",
+        event_type="issue_assigned",
+        repo="test-repo",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 123, "title": "Test"},
+    )
+    dedupe_key = _build_dedupe_key(event, "alice")
+
+    def failing_release(key: str) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    storage.release_notification_claim = failing_release
+
+    with caplog.at_level(logging.ERROR, logger="ghdcbot.engine.notifications"):
+        result = send_notification_for_event(
+            event, storage, discord_writer, policy, config, "test-org"
+        )
+
+    assert result is False
+    # The claim stayed stranded because every release attempt failed.
+    assert dedupe_key in storage.notifications_sent
+    assert any(
+        record.levelno == logging.ERROR and getattr(record, "dedupe_key", None) == dedupe_key
+        for record in caplog.records
+    )
 
 
 def test_send_notification_pr_reviewed_approved() -> None:

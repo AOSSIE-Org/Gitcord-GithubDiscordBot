@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -180,6 +181,15 @@ def test_coderabbit_reminder_dry_run_does_not_claim_dedupe_key() -> None:
     )
     config = _make_config()
 
+    claim_calls: list[str] = []
+    original_claim = storage.claim_notification_sent
+
+    def spy_claim(*args: Any, **kwargs: Any) -> bool:
+        claim_calls.append(str(args[0] if args else kwargs.get("dedupe_key", "")))
+        return original_claim(*args, **kwargs)
+
+    storage.claim_notification_sent = spy_claim
+
     run_coderabbit_reminders(
         github_reader=reader,
         storage=storage,
@@ -190,8 +200,85 @@ def test_coderabbit_reminder_dry_run_does_not_claim_dedupe_key() -> None:
     )
 
     assert len(writer.dms) == 0
+    assert claim_calls == []
     assert "coderabbit_reminder:test-repo:10:12345" not in storage.sent_keys
     assert storage.sent_keys == set()
+
+
+def test_coderabbit_reminder_release_failure_continues_batch_and_logs_key(
+    caplog: Any,
+) -> None:
+    """A failing claim release must not abort the remaining PRs; the stranded
+    dedupe key is logged at error level for manual recovery."""
+    now = datetime.now(timezone.utc)
+    stale_time = (now - timedelta(hours=50)).isoformat()
+
+    prs = [
+        {
+            "repo": "test-repo",
+            "number": 20,
+            "author": "alice",
+            "draft": False,
+            "head": {"sha": "head123"},
+        },
+        {
+            "repo": "test-repo",
+            "number": 21,
+            "author": "alice",
+            "draft": False,
+            "head": {"sha": "head123"},
+        },
+    ]
+    comment = {
+        "user": {"login": "coderabbitai"},
+        "created_at": stale_time,
+        "commit_id": "head123",
+        "position": 5,
+        "original_position": 5,
+        "body": "Consider refactoring this loop.",
+    }
+
+    reader = DummyGitHubReader(prs=prs, comments=[comment])
+    storage = AtomicDummyStorage()
+    writer = DummyDiscordWriter()
+
+    def failing_first_send(discord_user_id: str, content: str) -> bool:
+        if "test-repo#20" in content:
+            return False
+        writer.dms.append((discord_user_id, content))
+        return True
+
+    writer.send_dm = failing_first_send
+
+    def failing_release(dedupe_key: str) -> None:
+        raise RuntimeError("database is locked")
+
+    storage.release_notification_claim = failing_release
+
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE, github_write_allowed=True, discord_write_allowed=True
+    )
+
+    with caplog.at_level(logging.ERROR, logger="ghdcbot.engine.notifications"):
+        run_coderabbit_reminders(
+            github_reader=reader,
+            storage=storage,
+            discord_writer=writer,
+            policy=policy,
+            config=_make_config(),
+            github_org="test-org",
+        )
+
+    # The batch continued: the second PR still got its reminder.
+    assert len(writer.dms) == 1
+    assert "test-repo#21" in writer.dms[0][1]
+    # The failed send's claim stayed stranded because every release attempt failed.
+    stranded_key = "coderabbit_reminder:test-repo:20:12345"
+    assert stranded_key in storage.sent_keys
+    assert any(
+        record.levelno == logging.ERROR and getattr(record, "dedupe_key", None) == stranded_key
+        for record in caplog.records
+    )
 
 
 def test_coderabbit_reminder_skips_draft_pr() -> None:

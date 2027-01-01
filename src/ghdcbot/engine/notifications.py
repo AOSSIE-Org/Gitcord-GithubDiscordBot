@@ -189,12 +189,16 @@ def send_notification_for_event(
                 storage, dedupe_key, event, discord_user_id, config.channel_id, target_github_user
             )
         except Exception as exc:
+            # A storage error before the claim must escape so the sync aborts
+            # before committing its cursor. Returning False here would let
+            # later events advance the cursor past this unsent notification,
+            # and it would never be retried.
             logger.warning(
                 "Failed to claim notification dedupe key",
                 exc_info=True,
                 extra={"error": str(exc), "dedupe_key": dedupe_key},
             )
-            return False
+            raise
         if not claimed:
 
             logger.info(
@@ -244,7 +248,7 @@ def send_notification_for_event(
     # Release the claim so a later sync can retry. Legacy storages never
     # marked the key, so there is nothing to release.
     if atomic_claim:
-        _release_notification_claim(storage, dedupe_key)
+        _release_claim_guarded(storage, dedupe_key)
     return False
 
 
@@ -1968,6 +1972,37 @@ def _release_notification_claim(storage: Storage, dedupe_key: str) -> None:
         sent.discard(dedupe_key)
 
 
+# Bounded attempts to release a claim after a failed send; a stranded row
+# would suppress the unsent notification on every later sync.
+_RELEASE_CLAIM_MAX_ATTEMPTS = 3
+
+
+def _release_claim_guarded(storage: Storage, dedupe_key: str) -> None:
+    """Release a failed claim without letting release errors abort the batch.
+
+    Retries transient storage errors (e.g. a SQLite lock timeout) a bounded
+    number of times. If the claim stays stranded, the dedupe key is logged at
+    error level so it can be removed manually instead of permanently
+    suppressing the unsent notification.
+    """
+    for attempt in range(1, _RELEASE_CLAIM_MAX_ATTEMPTS + 1):
+        try:
+            _release_notification_claim(storage, dedupe_key)
+            return
+        except Exception as exc:  # noqa: BLE001
+            if attempt < _RELEASE_CLAIM_MAX_ATTEMPTS:
+                logger.warning(
+                    "Failed to release notification claim; retrying",
+                    extra={"dedupe_key": dedupe_key, "error": str(exc), "attempt": attempt},
+                )
+                continue
+            logger.error(
+                "Failed to release notification claim; dedupe key left stranded",
+                exc_info=True,
+                extra={"dedupe_key": dedupe_key, "error": str(exc), "attempts": attempt},
+            )
+
+
 def _mark_notification_sent(
     storage: Storage,
     dedupe_key: str,
@@ -2391,7 +2426,7 @@ def run_coderabbit_reminders(
                 extra={"repo": repo, "pr_number": pr_number, "github_user": author},
             )
         elif atomic_claim:
-            _release_notification_claim(storage, dedupe_key)
+            _release_claim_guarded(storage, dedupe_key)
     if sent_count > 0:
         logger.info("CodeRabbit reminders sent", extra={"count": sent_count})
 
