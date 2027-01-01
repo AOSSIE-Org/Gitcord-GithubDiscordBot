@@ -220,6 +220,27 @@ def test_repo_listing_failure_survives_the_sync_reset(monkeypatch) -> None:
     assert adapter.sync_repo_listing_incomplete is True
 
 
+def test_non_list_repo_listing_response_marks_listing_incomplete(
+    monkeypatch,
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/orgs/org/repos":
+            return httpx.Response(
+                200,
+                json={"message": "unexpected response shape"},
+            )
+        return httpx.Response(200, json=[])
+
+    adapter = _adapter(handle, monkeypatch)
+    adapter._sync_cached_repos = None
+
+    repos, status = adapter._list_repos_from_path("/orgs/org/repos")
+
+    assert repos == []
+    assert status == 200
+    assert adapter.sync_repo_listing_incomplete is True
+
+
 def test_complete_repo_listing_is_not_reported(monkeypatch) -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/orgs/org/repos":
