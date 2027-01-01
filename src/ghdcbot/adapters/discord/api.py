@@ -31,6 +31,14 @@ class DiscordApiAdapter:
             headers={"Authorization": f"Bot {token}"},
             timeout=30.0,
         )
+        # Messages that failed for a reason that can pass: outage, rate limit or server error.
+        self.temporary_send_failures = 0
+
+    def _note_send_result(self, response: httpx.Response | None) -> None:
+        """Count a failed send worth trying again; a closed DM or missing channel is not."""
+        # _request() returns None for a connection error or a rate limit that did not clear.
+        if response is None or response.status_code >= 500:
+            self.temporary_send_failures += 1
 
     def close(self) -> None:
         self._client.close()
@@ -233,6 +241,7 @@ class DiscordApiAdapter:
             return_permission_response=True,
             retry_5xx=False,
         )
+        self._note_send_result(response)
         if response is None:
             return None
         if response.status_code not in (200, 201):
@@ -284,6 +293,7 @@ class DiscordApiAdapter:
             json_body=payload,
             return_permission_response=True,
         )
+        self._note_send_result(response)
         if response is None:
             return False
         if response.status_code not in (200, 201):
@@ -313,6 +323,7 @@ class DiscordApiAdapter:
             json_body={"recipient_id": discord_user_id},
             return_permission_response=True,
         )
+        self._note_send_result(response)
         if response is None:
             return False
         if response.status_code not in (200, 201):
@@ -355,6 +366,7 @@ class DiscordApiAdapter:
             return_permission_response=True,
             retry_5xx=False,
         )
+        self._note_send_result(msg_response)
         if msg_response is None:
             return False
         if msg_response.status_code not in (200, 201):
