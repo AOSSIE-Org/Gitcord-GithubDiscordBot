@@ -537,6 +537,8 @@ def main() -> None:
                     print("Could not verify due to a GitHub API or network error. Please retry.")
                 else:
                     print("Not verified yet. Add the code to your bio or a public gist and retry.")
+                if not ok:
+                    raise SystemExit(1)
     except (ConfigError, AdapterError) as exc:
         logging.getLogger("CLI").error("Fatal error: %s", exc)
         raise SystemExit(1) from exc
