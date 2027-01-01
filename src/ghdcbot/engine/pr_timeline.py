@@ -209,9 +209,21 @@ def build_pr_timeline(
     elif str(pr.get("state") or "").lower() == "closed":
         status = STATUS_CLOSED
     else:
-        status = STATUS_CREATED
-        for entry in entries:
-            status = _STATUS_FOR_KIND.get(entry.kind, status)
+        base_status = STATUS_CREATED
+        active_reviews: dict[str, tuple[int, str]] = {}
+        for idx, entry in enumerate(entries):
+            if entry.kind == REVISED:
+                base_status = STATUS_REVISED
+                active_reviews.clear()
+            elif entry.kind in {APPROVED, CHANGES_REQUESTED, REVIEWED}:
+                active_reviews[entry.actor.lower()] = (idx, entry.kind)
+            elif entry.kind == DISMISSED:
+                active_reviews.pop(entry.actor.lower(), None)
+        if active_reviews:
+            _, latest_kind = max(active_reviews.values(), key=lambda item: item[0])
+            status = _STATUS_FOR_KIND[latest_kind]
+        else:
+            status = base_status
 
     return PRTimeline(
         status=status,

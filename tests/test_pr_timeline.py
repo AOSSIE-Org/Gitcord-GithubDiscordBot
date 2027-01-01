@@ -190,6 +190,32 @@ def test_pending_review_ignored_and_dismissed_does_not_change_status() -> None:
     assert [e.kind for e in result.entries] == [prt.CREATED, prt.APPROVED, prt.DISMISSED]
 
 
+def test_dismissing_sole_or_latest_review_clears_that_reviewers_verdict() -> None:
+    # Sole approval dismissed -> falls back to CREATED
+    sole_dismissed = [
+        _review("rev", "APPROVED", "29T09:00:00"),
+        _review("rev", "DISMISSED", "29T10:00:00"),
+    ]
+    assert prt.build_pr_timeline(_pr(), sole_dismissed, []).status == prt.STATUS_CREATED
+
+    # Changes requested dismissed while another reviewer's approval remains active -> APPROVED
+    fallback_to_other = [
+        _review("rev1", "APPROVED", "29T09:00:00"),
+        _review("rev2", "CHANGES_REQUESTED", "29T09:30:00"),
+        _review("rev2", "DISMISSED", "29T10:00:00"),
+    ]
+    assert prt.build_pr_timeline(_pr(), fallback_to_other, []).status == prt.STATUS_APPROVED
+
+    # Approval after revision dismissed -> falls back to REVISED
+    after_revision = [
+        _review("rev", "CHANGES_REQUESTED", "29T08:00:00"),
+        _review("rev", "APPROVED", "29T10:00:00"),
+        _review("rev", "DISMISSED", "29T11:00:00"),
+    ]
+    commits = [_commit("c1", "contrib", "29T09:00:00")]
+    assert prt.build_pr_timeline(_pr(), after_revision, commits).status == prt.STATUS_REVISED
+
+
 def test_bot_reviews_count_but_bot_commits_do_not() -> None:
     timeline = [
         _review("coderabbitai[bot]", "CHANGES_REQUESTED", "29T09:00:00", bot=True),
