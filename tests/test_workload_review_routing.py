@@ -90,8 +90,12 @@ class TestSqliteAvailabilityStorage:
         assert [r["discord_user_id"] for r in active] == ["111"]
         assert storage.get_contributor_ooo("222", now=now) is None
 
-        assert storage.clear_contributor_ooo("111") is True
-        assert storage.clear_contributor_ooo("111") is False
+        assert storage.clear_contributor_ooo("222", now=now) is False
+        storage.set_contributor_ooo("333", "Carol", now, "Ends now")
+        assert storage.clear_contributor_ooo("333", now=now) is False
+        assert storage.clear_contributor_ooo("111", now=now) is True
+        assert storage.clear_contributor_ooo("111", now=now) is False
+
         assert storage.get_contributor_ooo("111", now=now) is None
 
 
@@ -1184,6 +1188,15 @@ class TestWorkloadAwareReviewRouting:
         admin_inter = _make_interaction(100, admin=True)
         await clear_cmd.callback(admin_inter, user=SimpleNamespace(id=300))
         storage.clear_contributor_ooo.assert_called_once_with("300")
+
+        storage.clear_contributor_ooo.return_value = False
+        storage.append_audit_event.reset_mock()
+        inactive_inter = _make_interaction(100)
+        await clear_cmd.callback(inactive_inter, user=None)
+        inactive_inter.followup.send.assert_awaited_once_with(
+            "No active out-of-office window found.", ephemeral=True
+        )
+        storage.append_audit_event.assert_not_called()
 
     def test_excluded_ooo_count_deduplicates_case_variants(self) -> None:
         from ghdcbot.engine.planning import _plan_review_requests

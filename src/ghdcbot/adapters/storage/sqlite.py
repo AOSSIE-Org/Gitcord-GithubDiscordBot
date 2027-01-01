@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -2432,13 +2432,19 @@ class SqliteStorage:
             "updated_at": now_str,
         }
 
-    def clear_contributor_ooo(self, discord_user_id: str) -> bool:
-        """Remove a contributor's OOO record. Returns True if a row was deleted."""
+    def clear_contributor_ooo(
+        self, discord_user_id: str, *, now: datetime | None = None
+    ) -> bool:
+        """Return True if an active OOO record was cleared."""
         self.init_schema()
+        ref = _ensure_utc(now or datetime.now(UTC)).isoformat()
         with self._connect() as conn:
             cur = conn.execute(
-                "DELETE FROM contributor_availability WHERE discord_user_id = ?",
-                (str(discord_user_id),),
+                """
+                DELETE FROM contributor_availability
+                WHERE discord_user_id = ? AND unavailable_until > ?
+                """,
+                (str(discord_user_id), ref),
             )
             return cur.rowcount > 0
 
