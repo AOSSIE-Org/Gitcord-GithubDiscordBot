@@ -7,7 +7,8 @@ Validators for different social media platforms with normalization
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from urllib.parse import urlparse
+from unicodedata import category
+from urllib.parse import urlparse, urlsplit
 
 from ghdcbot.core.social_models import (
     LinkedInProfile,
@@ -41,10 +42,14 @@ class XProfileValidator(PlatformValidator):
     @staticmethod
     def _extract_username(input_value: str) -> str:
         """Extract username from various X input formats"""
-        if any(ord(char) < 32 or ord(char) == 127 for char in input_value):
+        if any(
+            ord(char) < 32 or ord(char) == 127 or category(char) == "Cc"
+            for char in input_value
+        ):
             raise ValueError("X profile input contains control characters")
+
         value = input_value.strip()
-        
+
         # Remove @mention prefix if present
         if value.startswith("@"):
             value = value[1:]
@@ -65,7 +70,7 @@ class XProfileValidator(PlatformValidator):
             if scheme not in ("http", "https"):
                 raise ValueError("X profile URL must use http or https scheme")
             host = (parsed.hostname or "").lower()
-            if parsed.params:
+            if ";" in urlsplit(url_candidate).path:
                 raise ValueError("X profile URL must not contain path parameters")
             if host.startswith("www."):
                 host = host[4:]
