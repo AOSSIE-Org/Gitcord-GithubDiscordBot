@@ -470,6 +470,7 @@ class GitHubRestAdapter:
         Newest-updated first. Each item includes ``status``: open | merged | closed.
         Scoped to the configured org and active repo allowlist/denylist.
         When ``repo`` is set, search is limited to that repository name.
+        Raises GitHubPaginationError if a search page fails.
         """
         return self._search_pull_requests_for_author(
             github_user,
@@ -479,6 +480,7 @@ class GitHubRestAdapter:
             sort="updated",
             order="desc",
             repo=repo,
+            raise_on_error=True,
         )
 
     def list_review_requests_for_user(
@@ -774,6 +776,7 @@ class GitHubRestAdapter:
         sort: str | None = None,
         order: str | None = None,
         repo: str | None = None,
+        raise_on_error: bool = False,
     ) -> list[dict]:
         author = (github_user or "").strip()
         if not author:
@@ -837,6 +840,8 @@ class GitHubRestAdapter:
                                 "log_label": log_label,
                             },
                         )
+                    if raise_on_error:
+                        raise GitHubPaginationError("GitHub search failed for author pull requests")
                     break
                 payload = response.json()
                 items = payload.get("items") if isinstance(payload, dict) else None
