@@ -12,6 +12,7 @@ from ghdcbot.engine.audit_export import filter_audit_events, format_audit_csv
 from ghdcbot.engine.inactivity import (
     _audit_logged,
     _lifecycle_lock,
+    build_checkin_comment,
     build_checkin_message,
     build_unassign_comment,
     build_unassign_dm_message,
@@ -862,6 +863,42 @@ class TestInactivityLifecycleExecution:
         assert rec is not None
         assert rec["status"] == "reminded"
         assert rec["reminder_sent_at"] is not None
+
+    def test_one_day_threshold_uses_singular_day(
+        self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
+    ) -> None:
+        """A 1-day threshold must say '1 day ago' in the posted message."""
+        github_reader, github_writer, discord_writer, storage, policy, config = setup_env
+        config = config.model_copy(update={"issue_inactivity_days": 1})
+        now = datetime.now(UTC)
+        assigned_at = now - timedelta(days=2)
+        storage.track_issue_assignment("Gitcord", 42, "unverified_bob", assigned_at)
+        github_reader.list_open_issues.return_value = [
+            {
+                "repo": "Gitcord",
+                "number": 42,
+                "title": "Fix memory leak",
+                "assignees": [{"login": "unverified_bob"}],
+                "created_at": assigned_at.isoformat(),
+            }
+        ]
+        github_reader.get_issue_comments.return_value = []
+        github_reader.list_pull_requests_for_author.return_value = []
+        github_writer.create_issue_comment.return_value = True
+
+        run_issue_inactivity_lifecycle(
+            github_reader=github_reader,
+            github_writer=github_writer,
+            discord_writer=discord_writer,
+            storage=storage,
+            policy=policy,
+            config=config,
+            github_org="AOSSIE-Org",
+            now=now,
+        )
+
+        body = github_writer.create_issue_comment.call_args[0][3]
+        assert "assigned to this issue 1 day ago" in body
 
     def test_verified_contributor_dm_failure_falls_back_to_github_comment(
         self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
@@ -3268,3 +3305,15 @@ class TestSqliteInactivityCaseInsensitivity:
         assert rec_after["github_user"] == "alicedev"
         assert rec_after["status"] == "reminded"
         assert rec_after["last_activity_at"] == jan15.isoformat()
+
+
+@pytest.mark.parametrize(("count", "expected"), [(0, "0 days"), (1, "1 day"), (2, "2 days")])
+def test_message_builders_pluralize_day_counts(count: int, expected: str) -> None:
+    messages = [
+        build_checkin_message("org", "repo", 1, "Title", "alex", None, days=count),
+        build_checkin_comment("alex", days=count),
+        build_unassign_comment("alex", total_days=count),
+        build_unassign_dm_message("org", "repo", 1, "Title", "alex", None, total_days=count),
+    ]
+    for message in messages:
+        assert f" {expected} " in message
