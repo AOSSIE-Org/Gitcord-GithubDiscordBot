@@ -335,3 +335,68 @@ def test_repeated_dry_run_does_not_duplicate_edited_issue_event(tmp_path, mode: 
     assert len(stored) == 1
     assert stored[0].payload["title"] == "Old title"
     assert stored[0].payload["labels"] == ["bug"]
+
+
+class _SinceAwareReader(_FakeGitHubReader):
+    """Returns only events at or after the restart point, like the real reader."""
+
+    def list_contributions(
+        self, since: datetime, repo_since: dict[str, datetime] | None = None
+    ) -> list[ContributionEvent]:
+        held = repo_since or {}
+        return [e for e in self._events if e.created_at >= min(since, held.get(e.repo, since))]
+
+
+class _OutageWriter:
+    """Discord writer whose DMs fail while Discord is down."""
+
+    def __init__(self) -> None:
+        self.down = True
+        self.temporary_send_failures = 0
+        self.dms: list[str] = []
+
+    def send_dm(self, discord_user_id: str, content: str) -> bool:
+        if self.down:
+            self.temporary_send_failures += 1
+            return False
+        self.dms.append(content)
+        return True
+
+
+def test_dm_that_failed_during_an_outage_is_sent_by_the_next_sync(tmp_path) -> None:
+    now = datetime.now(UTC)
+    events = [
+        ContributionEvent(
+            github_user="alice",
+            event_type="issue_assigned",
+            repo="repo-a",
+            created_at=now - timedelta(hours=2),
+            payload={"issue_number": 7, "title": "Fix login", "assigned_by": "mentor"},
+        ),
+        ContributionEvent(
+            github_user="bob",
+            event_type="issue_opened",
+            repo="repo-b",
+            created_at=now - timedelta(hours=1),
+            payload={"issue_number": 8, "title": "Another issue"},
+        ),
+    ]
+    writer = _OutageWriter()
+    orch, storage = _make_orchestrator(tmp_path, events, discord_writer=writer)
+    object.__setattr__(orch, "github_reader", _SinceAwareReader(events))
+    storage.create_identity_claim("111", "alice", "code", now + timedelta(minutes=5))
+    storage.mark_identity_verified("111", "alice")
+
+    orch.run_once()
+    assert writer.dms == []
+    assert storage.get_cursor("github") == now - timedelta(hours=1)
+    assert list(storage.list_cursors("github:retry:")) == ["github:retry:repo-a"]
+
+    writer.down = False
+    orch.run_once()
+    assert len(writer.dms) == 1
+    assert "Fix login" in writer.dms[0]
+    assert storage.list_cursors("github:retry:") == {}
+
+    orch.run_once()
+    assert len(writer.dms) == 1

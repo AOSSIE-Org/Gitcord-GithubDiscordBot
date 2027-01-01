@@ -6,7 +6,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from ghdcbot.config.models import BotConfig, IdentityMapping, MergeRoleRulesConfig, RoleMappingConfig
 from ghdcbot.config.sync_safety import assert_sync_safe
@@ -94,6 +94,20 @@ def _save_repo_retry_cursors(
             "GitHub ingestion incomplete for some repositories; they will be retried",
             extra={"repos": sorted(incomplete_repos)},
         )
+
+
+def _collect_unsent_repos(
+    events: Iterable[ContributionEvent], discord_writer: Any, unsent_repos: set[str]
+) -> Iterator[ContributionEvent]:
+    """Yield events, adding a repo to ``unsent_repos`` when a message for its event failed.
+
+    Only failures the writer calls temporary count, such as Discord being unreachable.
+    """
+    for event in events:
+        before = getattr(discord_writer, "temporary_send_failures", 0)
+        yield event
+        if getattr(discord_writer, "temporary_send_failures", 0) != before:
+            unsent_repos.add(event.repo)
 
 
 def _clear_repo_retry_cursors(
@@ -298,7 +312,7 @@ class Orchestrator:
         if notification_config and notification_config.enabled:
             pr_open_channels = getattr(self.config.discord, "pr_open_channels", None) or {}
             invite_url = getattr(self.config.discord, "invite_url", None)
-            _send_notifications_for_new_events(
+            unsent_repos = _send_notifications_for_new_events(
                 contributions,
                 self.storage,
                 self.discord_writer,
@@ -310,6 +324,15 @@ class Orchestrator:
                 github_reader=self.github_reader,
                 invite_url=invite_url,
             )
+            if unsent_repos:
+                # Read these repos again next sync; messages already sent are deduplicated.
+                logger.warning(
+                    "Some Discord messages could not be sent; their repositories will be retried",
+                    extra={"repos": sorted(unsent_repos)},
+                )
+                incomplete_repos |= unsent_repos
+                if not retry_supported:
+                    cursor_after = max(prior_cursor, period_start)
 
         recent = self.storage.list_contributions(period_start)
         enable_discord_role_updates = getattr(self.config.runtime, "enable_discord_role_updates", True)
@@ -741,15 +764,19 @@ def _send_notifications_for_new_events(
     github_writer: Any = None,
     github_reader: Any = None,
     invite_url: str | None = None,
-) -> None:
-    """Send Discord notifications for notification-worthy events (verified users only)."""
+) -> frozenset[str]:
+    """Send Discord notifications for notification-worthy events (verified users only).
+
+    Returns the repos with a message that failed for a temporary reason, so it can be retried.
+    """
     logger = logging.getLogger("Notifications")
     sent_count = 0
     pr_reviewed_count = 0
     channels = pr_open_channels or {}
     # Copy + sort so batch syncs post older events first (e.g. PR #41 before #42).
     ordered_events = sorted(contributions, key=_notification_event_sort_key)
-    for event in ordered_events:
+    unsent_repos: set[str] = set()
+    for event in _collect_unsent_repos(ordered_events, discord_writer, unsent_repos):
         if event.event_type == "pr_opened":
             if send_pr_opened_channel_notification(
                 event,
@@ -864,6 +891,7 @@ def _send_notifications_for_new_events(
             "Found pr_reviewed events but no notifications were sent",
             extra={"pr_reviewed_count": pr_reviewed_count},
         )
+    return frozenset(unsent_repos)
 
 
 def build_role_to_github_map(
