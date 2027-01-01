@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import httpx
+import pytest
 
 from ghdcbot.adapters.github.rest import (
+    GitHubPaginationError,
     GitHubRestAdapter,
     _pr_status_from_search_issue,
     _repo_name_from_search_issue,
@@ -280,3 +284,43 @@ def test_list_pull_requests_for_author_allowlist_is_case_insensitive(monkeypatch
     assert prs[0]["repo"] == "PictoPy"
     assert prs[0]["number"] == 10
 
+
+@pytest.mark.parametrize("status", [None, 403, 429, 503])
+def test_list_pull_requests_for_author_raises_on_failed_search(monkeypatch, status) -> None:
+    adapter = GitHubRestAdapter(token="test", org="AOSSIE-Org", api_base="https://api.github.com")
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    response = None if status is None else httpx.Response(status)
+    monkeypatch.setattr(adapter, "_request", Mock(return_value=response))
+
+    with pytest.raises(GitHubPaginationError):
+        adapter.list_pull_requests_for_author("alice")
+
+
+def test_list_pull_requests_for_author_raises_on_failed_later_page(monkeypatch) -> None:
+    adapter = GitHubRestAdapter(token="test", org="AOSSIE-Org", api_base="https://api.github.com")
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    items = [
+        {
+            "number": number,
+            "repository_url": "https://api.github.com/repos/AOSSIE-Org/Gitcord",
+            "state": "open",
+            "user": {"login": "alice"},
+        }
+        for number in range(1, 101)
+    ]
+    request = Mock(side_effect=[httpx.Response(200, json={"items": items}), None])
+    monkeypatch.setattr(adapter, "_request", request)
+
+    with pytest.raises(GitHubPaginationError):
+        adapter.list_pull_requests_for_author("alice")
+    assert request.call_count == 2
+
+
+def test_list_pull_requests_for_author_empty_success(monkeypatch) -> None:
+    adapter = GitHubRestAdapter(token="test", org="AOSSIE-Org", api_base="https://api.github.com")
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    monkeypatch.setattr(
+        adapter, "_request", Mock(return_value=httpx.Response(200, json={"items": []}))
+    )
+
+    assert adapter.list_pull_requests_for_author("alice") == []

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from ghdcbot.engine.pr_list import (
     clamp_pr_list_args,
     filter_prs_by_repo,
@@ -196,10 +198,9 @@ def test_format_pr_list_messages_splits_instead_of_truncating() -> None:
     assert "*(continued)*" in messages[1]
 
 
-def test_pr_list_command_defaults_to_invoking_user() -> None:
-    import asyncio
+def _register_pr_command(mock_gh):
     from typing import Any
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import patch
 
     import discord
 
@@ -233,17 +234,6 @@ def test_pr_list_command_defaults_to_invoking_user() -> None:
         captured.append(tree_self)
         orig_tree_init(tree_self, client)
 
-    mock_gh = MagicMock()
-    mock_gh.list_pull_requests_for_author.return_value = [
-        _pr(
-            repo="Gitcord",
-            number=1,
-            status="open",
-            title="Fix bot",
-            updated_at="2026-07-01T10:00:00Z",
-        )
-    ]
-
     with (
         patch("ghdcbot.bot.load_config", return_value=cfg),
         patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
@@ -261,6 +251,26 @@ def test_pr_list_command_defaults_to_invoking_user() -> None:
 
     tree = captured[0]
     cmd = next(c for c in tree.get_commands(guild=discord.Object(id=123)) if c.name == "pr")
+
+    return cmd
+
+
+def test_pr_list_command_defaults_to_invoking_user() -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    mock_gh = MagicMock()
+    mock_gh.list_pull_requests_for_author.return_value = [
+        _pr(
+            repo="Gitcord",
+            number=1,
+            status="open",
+            title="Fix bot",
+            updated_at="2026-07-01T10:00:00Z",
+        )
+    ]
+
+    cmd = _register_pr_command(mock_gh)
 
     # Contributor parameter is optional (Issue #214)
     contributor_param = next(p for p in cmd.parameters if p.name == "contributor")
@@ -302,3 +312,38 @@ def test_pr_list_command_defaults_to_invoking_user() -> None:
     assert "<@88888>" in mock_interaction.followup.send.call_args.args[0]
     assert "has not verified their GitHub identity" in mock_interaction.followup.send.call_args.args[0]
 
+
+@pytest.mark.parametrize("status,expected", [(200, "No PRs found"), (503, "Error fetching PRs")])
+def test_pr_command_distinguishes_search_failure_from_empty_results(
+    status, expected, monkeypatch
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+    import httpx
+
+    from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+    adapter = GitHubRestAdapter(token="test", org="AOSSIE-Org", api_base="https://api.github.com")
+    monkeypatch.setattr("ghdcbot.adapters.github.rest._load_repo_filter", lambda: None)
+    monkeypatch.setattr(
+        adapter, "_request", Mock(return_value=httpx.Response(status, json={"items": []}))
+    )
+    mock_gh = MagicMock()
+    mock_gh.list_pull_requests_for_author.side_effect = adapter.list_pull_requests_for_author
+    cmd = _register_pr_command(mock_gh)
+
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    interaction.user.id = 88888
+    interaction.user.mention = "<@88888>"
+
+    with patch("ghdcbot.bot.resolve_discord_to_github", return_value="alice"):
+        asyncio.run(cmd.callback(interaction))
+
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+    interaction.followup.send.assert_awaited_once()
+    message = interaction.followup.send.call_args.args[0]
+    assert expected in message
+    assert interaction.followup.send.call_args.kwargs["ephemeral"] is True
