@@ -57,6 +57,8 @@ discord:
   activity_channel_id: null
   # Weekly digest (opt-in): discord.digest.enabled + channel_id — not the same as activity_channel_id.
   pr_preview_channels: []
+  # Opt-in: enable mentor-only /pr-sequence merge-order suggestion command (read-only).
+  # enable_pr_sequence: false
 
 assignments:
   review_roles:

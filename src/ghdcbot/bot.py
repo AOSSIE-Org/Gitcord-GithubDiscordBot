@@ -78,6 +78,11 @@ from ghdcbot.engine.pr_list import (
     format_pr_list_messages,
     select_recent_prs,
 )
+from ghdcbot.engine.pr_sequence import (
+    PRSequenceQuotaError,
+    PRSequenceService,
+    build_pr_sequence_embed,
+)
 from ghdcbot.engine.pr_status import (
     fetch_pr_health,
     filter_repo_suggestions,
@@ -124,6 +129,7 @@ SLASH_CMD_CREATE_ISSUE = "create-issue"
 SLASH_CMD_HELP_LINK = HELP_LINK_COMMAND_NAME
 SLASH_CMD_REPO_HEALTH = "repo-health"
 SLASH_CMD_OOO = "ooo"
+SLASH_CMD_PR_SEQUENCE = "pr-sequence"
 
 logger = logging.getLogger("ghdcbot.bot")
 
@@ -2171,6 +2177,129 @@ def run_bot(config_path: str) -> None:
         interaction: discord.Interaction,
         current: str,
     ) -> list[app_commands.Choice[str]]:
+        suggestions = await get_repo_suggestions(config, github_adapter, current)
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
+
+    pr_sequence_service = PRSequenceService()
+
+    @tree.command(
+        name=SLASH_CMD_PR_SEQUENCE,
+        description="Suggest a safe merge order for open PRs in a repository (read-only, mentor-only)",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(repo="Repository name to analyze")
+    @app_commands.checks.cooldown(1, 30.0)
+    @app_commands.check(command_permission_check(SLASH_CMD_PR_SEQUENCE, allow_all_by_default=False))
+    async def pr_sequence_cmd(
+        interaction: discord.Interaction,
+        repo: str,
+    ) -> None:
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_PR_SEQUENCE, allow_all_by_default=False
+        ):
+            await interaction.response.send_message(
+                format_slash_command_permission_denied(config, SLASH_CMD_PR_SEQUENCE),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        if not getattr(config.discord, "enable_pr_sequence", False):
+            await interaction.response.send_message(
+                "ℹ️ `/pr-sequence` is disabled in configuration (`discord.enable_pr_sequence: false`).",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        cleaned_repo = repo.strip() if isinstance(repo, str) else ""
+        if (
+            not cleaned_repo
+            or cleaned_repo in {".", ".."}
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned_repo)
+            or not is_repo_allowed(getattr(config.github, "repos", None), cleaned_repo)
+        ):
+            await interaction.response.send_message(
+                f"❌ Repository `{cleaned_repo or repo}` is not allowed by Gitcord configuration.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            result = await asyncio.to_thread(
+                pr_sequence_service.get_sequence,
+                github_adapter,
+                config.github.org,
+                cleaned_repo,
+                total_timeout_seconds=120.0,
+            )
+        except PRSequenceQuotaError:
+            await interaction.followup.send(
+                "⚠️ GitHub API quota is currently low. Please try again later.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        except Exception as exc:
+            logger.warning(
+                "Failed to compute /pr-sequence",
+                exc_info=True,
+                extra={"repo": cleaned_repo, "error_type": type(exc).__name__},
+            )
+            await interaction.followup.send(
+                "❌ Could not fetch PR sequence from GitHub right now. Please try again later.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        embed_dict = build_pr_sequence_embed(
+            result,
+            org=config.github.org,
+            repo=cleaned_repo,
+        )
+        embed = discord.Embed.from_dict(embed_dict)
+
+        append_audit = getattr(storage, "append_audit_event", None)
+        if callable(append_audit):
+            try:
+                await asyncio.to_thread(
+                    append_audit,
+                    {
+                        "actor_type": "discord_user",
+                        "actor_id": str(interaction.user.id),
+                        "event_type": "pr_sequence_viewed",
+                        "context": {
+                            "repo": cleaned_repo,
+                            "ready_count": len(result.ready),
+                            "not_ready_count": len(result.not_ready),
+                            "cached": result.cached,
+                            "stale": result.stale,
+                        },
+                    },
+                )
+            except Exception:
+                logger.debug("Failed to append pr_sequence_viewed audit event", exc_info=True)
+
+        await interaction.followup.send(
+            embed=embed,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @pr_sequence_cmd.autocomplete("repo")
+    async def pr_sequence_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        if not getattr(config.discord, "enable_pr_sequence", False):
+            return []
+        if not slash_command_allowed(
+            interaction, config, SLASH_CMD_PR_SEQUENCE, allow_all_by_default=False
+        ):
+            return []
         suggestions = await get_repo_suggestions(config, github_adapter, current)
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 

@@ -211,6 +211,8 @@ class DiscordConfig(BaseModel):
     welcome_dm_on_join: bool = False
     # Optional label in the welcome embed (defaults to github.org when unset).
     welcome_org_label: str | None = None
+    # Opt-in: enable mentor-only /pr-sequence merge-order suggestion command.
+    enable_pr_sequence: bool = False
 
 
 class RoleMappingConfig(BaseModel):
