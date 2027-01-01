@@ -102,6 +102,27 @@ def test_command_permissions_role_name_match() -> None:
     assert slash_command_allowed(_interaction(_member((1, "Mentor"))), config, "sync") is False
 
 
+def test_role_name_matching_is_case_insensitive_and_ignores_blank_names() -> None:
+    legacy_cfg = BotConfig.model_validate(_minimal_config_payload())
+    assert slash_command_allowed(_interaction(_member((1, "mentor"))), legacy_cfg, "sync") is True
+    assert slash_command_allowed(_interaction(_member((1, " MENTOR "))), legacy_cfg, "sync") is True
+    assert slash_command_allowed(_interaction(_member((1, ""))), legacy_cfg, "sync") is False
+
+    rule_cfg = BotConfig.model_validate(
+        _minimal_config_payload(
+            command_permissions={
+                "sync": SlashCommandPermissionRule(
+                    role_names=["Lead", ""],
+                    allow_discord_administrators=False,
+                ),
+            },
+        ),
+    )
+    assert slash_command_allowed(_interaction(_member((1, "lead"))), rule_cfg, "sync") is True
+    assert slash_command_allowed(_interaction(_member((1, " LEAD "))), rule_cfg, "sync") is True
+    assert slash_command_allowed(_interaction(_member((1, ""))), rule_cfg, "sync") is False
+
+
 def test_command_permissions_role_id_match() -> None:
     config = BotConfig.model_validate(
         _minimal_config_payload(

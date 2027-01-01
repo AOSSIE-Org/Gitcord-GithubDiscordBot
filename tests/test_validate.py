@@ -487,6 +487,37 @@ def test_validate_requires_exact_case_for_assignment_and_permission_roles(
     assert "different capitalisation" in output
 
 
+def test_validate_accepts_case_insensitive_command_permission_roles(
+    tmp_path: Path,
+    disable_dotenv: None,
+    env_tokens: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    yaml_text = _minimal_config_yaml().replace(
+        '  token: "${DISCORD_TOKEN}"',
+        (
+            '  token: "${DISCORD_TOKEN}"\n'
+            "  command_permissions:\n"
+            "    sync:\n"
+            "      role_names:\n"
+            '        - "Lead"'
+        ),
+    )
+    config_path.write_text(yaml_text)
+
+    adapter = MagicMock()
+    adapter.list_roles.return_value = [
+        {"id": "1", "name": "Contributor"},
+        {"id": "2", "name": "lead"},
+    ]
+    code = _run(config_path, adapter=adapter)
+
+    output = capsys.readouterr().out
+    assert code == 0
+    assert '✓ Role "Lead" found' in output
+
+
 def test_validate_ignores_deprecated_role_mappings(
     tmp_path: Path,
     disable_dotenv: None,
