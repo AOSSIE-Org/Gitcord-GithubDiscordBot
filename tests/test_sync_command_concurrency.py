@@ -440,3 +440,75 @@ async def test_sync_cmd_logs_and_releases_lock_when_cancelled_worker_raises(
         assert close_calls == 2
         status2.edit.assert_awaited_once()
         assert "Sync complete" in status2.edit.call_args.kwargs["content"]
+
+
+@pytest.mark.asyncio
+async def test_sync_cmd_recovers_and_disables_queued_worker_on_thread_start_failure(
+    tmp_path: Path,
+) -> None:
+    sync_cmd = _capture_sync_cmd(tmp_path)
+    queued_callables: list = []
+    real_to_thread = asyncio.to_thread
+    failed_once = False
+    started = threading.Event()
+    release = threading.Event()
+    run_calls = 0
+    close_calls = 0
+
+    class FakeOrchestrator:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def run_once(self) -> None:
+            nonlocal run_calls
+            run_calls += 1
+            started.set()
+            assert release.wait(timeout=5)
+
+        def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    async def _flaky_to_thread(func, /, *args, **kwargs):
+        nonlocal failed_once
+        if not failed_once and getattr(func, "__name__", "") == "_run_sync_and_close":
+            failed_once = True
+            queued_callables.append(lambda: func(*args, **kwargs))
+            raise RuntimeError("can't start new thread")
+        return await real_to_thread(func, *args, **kwargs)
+
+    inter1, status1 = _make_sync_interaction()
+    inter2, status2 = _make_sync_interaction()
+    inter3, _status3 = _make_sync_interaction()
+
+    with (
+        patch.object(bot_mod, "build_adapter", return_value=MagicMock()),
+        patch("ghdcbot.engine.orchestrator.Orchestrator", FakeOrchestrator),
+        patch.object(bot_mod.asyncio, "to_thread", side_effect=_flaky_to_thread),
+    ):
+        await sync_cmd(inter1)
+        assert len(queued_callables) == 1
+        assert run_calls == 0
+        assert close_calls == 1
+        assert "can't start new thread" in status1.edit.call_args.kwargs["content"]
+
+        # Once thread creation recovers, a subsequent /sync must acquire sync_lock and run.
+        task2 = asyncio.create_task(sync_cmd(inter2))
+        await real_to_thread(started.wait, 5)
+        assert run_calls == 1
+
+        # Simulate an unrelated worker later picking up the orphaned queued callable:
+        # it must not invoke run_once(), double-close, or release task2's sync_lock.
+        await real_to_thread(queued_callables[0])
+        assert run_calls == 1
+        assert close_calls == 1
+
+        await sync_cmd(inter3)
+        assert run_calls == 1
+        inter3.followup.send.assert_awaited_once()
+        assert "already in progress" in inter3.followup.send.call_args.args[0].lower()
+
+        release.set()
+        await task2
+        assert close_calls == 2
+        assert "Sync complete" in status2.edit.call_args.kwargs["content"]

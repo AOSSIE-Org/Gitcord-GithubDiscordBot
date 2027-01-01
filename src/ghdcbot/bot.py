@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -2248,12 +2249,25 @@ def run_bot(config_path: str) -> None:
             active_orchestrator = orchestrator
             orchestrator = None
             loop = asyncio.get_running_loop()
+            state_lock = threading.Lock()
+            worker_state = "pending"  # "pending" | "started" | "aborted"
+            sync_lock_released = False
 
             def _release_sync_lock() -> None:
-                if sync_lock.locked():
-                    sync_lock.release()
+                nonlocal sync_lock_released
+                if not sync_lock_released:
+                    sync_lock_released = True
+                    if sync_lock.locked():
+                        sync_lock.release()
 
             def _run_sync_and_close() -> None:
+                nonlocal worker_state
+                with state_lock:
+                    if worker_state != "pending":
+                        # Submission failed and the event loop aborted this queued callable
+                        # before closing adapters and releasing sync_lock.
+                        return
+                    worker_state = "started"
                 try:
                     active_orchestrator.run_once()
                 finally:
@@ -2269,7 +2283,23 @@ def run_bot(config_path: str) -> None:
             active_sync_tasks.add(worker_task)
 
             def _on_worker_done(task: asyncio.Task[None]) -> None:
+                nonlocal worker_state
                 active_sync_tasks.discard(task)
+                aborted_before_start = False
+                with state_lock:
+                    if worker_state == "pending":
+                        worker_state = "aborted"
+                        aborted_before_start = True
+                if aborted_before_start:
+                    try:
+                        active_orchestrator.close()
+                    except Exception:
+                        logger.debug(
+                            "Failed to close orchestrator after sync submission error",
+                            exc_info=True,
+                        )
+                    finally:
+                        _release_sync_lock()
                 if not task.cancelled():
                     exc = task.exception()
                     if exc is not None and worker_waiter_cancelled:
