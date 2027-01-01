@@ -57,6 +57,15 @@ def build_orchestrator(config_path: str) -> Orchestrator:
     )
 
 
+def _print_identity(message: str) -> None:
+    """Escape unprintable characters without changing the caller's stdout settings."""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(message.encode(encoding, errors="backslashreplace").decode(encoding))
+
+
 def _build_identity_service(
     config_path: str,
 ) -> tuple[IdentityLinkService, Orchestrator, GitHubIdentityReader]:
@@ -105,7 +114,7 @@ def main() -> None:
     identity_sub = identity_p.add_subparsers(dest="identity_command", required=True)
     identity_status_p = identity_sub.add_parser("status", help="Show linked GitHub account and verification status")
     identity_status_p.add_argument("--discord-user-id", required=True, help="Discord user ID (numeric)")
-    identity_sub.add_parser("list", help="List all verified contributors (Discord ID ↔ GitHub username)")
+    identity_sub.add_parser("list", help="List all verified contributors (Discord ID <-> GitHub username)")
     sub.add_parser("bot", help="Run Discord bot with /link and /verify-link slash commands")
     preview_p = sub.add_parser(
         "preview-pr-timeline",
@@ -468,7 +477,7 @@ def main() -> None:
                 else:
                     print(f"Verified contributors ({len(mappings)}):")
                     for m in mappings:
-                        print(f"  Discord: {m.discord_user_id}  ↔  GitHub: {m.github_user}")
+                        _print_identity(f"  Discord: {m.discord_user_id}  <->  GitHub: {m.github_user}")
             elif args.identity_command == "status":
                 get_status = getattr(storage_adapter, "get_identity_status", None)
                 if not callable(get_status):
@@ -489,10 +498,10 @@ def main() -> None:
                 else:
                     status_label = "Not linked"
                 verified_at = status.get("verified_at") or "-"
-                print(f"Discord user: {args.discord_user_id}")
-                print(f"GitHub user: {github_user}")
+                _print_identity(f"Discord user: {args.discord_user_id}")
+                _print_identity(f"GitHub user: {github_user}")
                 print(f"Status: {status_label}")
-                print(f"Verified at: {verified_at}")
+                _print_identity(f"Verified at: {verified_at}")
                 if status.get("is_stale"):
                     print("Warning: Identity verification is stale. Use verify-link to refresh it.")
             else:
@@ -526,7 +535,7 @@ def main() -> None:
                         "expires_at": claim.expires_at.isoformat(),
                     },
                 )
-                print(
+                _print_identity(
                     "\n".join(
                         [
                             "Verification steps:",
@@ -544,12 +553,14 @@ def main() -> None:
                     print(f"Verification failed: {exc}")
                     raise SystemExit(1) from exc
                 if ok:
-                    print(f"Verified: {args.github_user} ↔ {args.discord_user_id} (found in {location})")
+                    _print_identity(
+                        f"Verified: {args.github_user} <-> {args.discord_user_id} (found in {location})"
+                    )
                 elif location == "expired":
                     print("Verification code expired. Run link again to generate a new code.")
                 elif location == "user-not-found":
                     login = args.github_user.strip().removeprefix("@")
-                    print(f"GitHub user '{login}' not found. Check the username and retry.")
+                    _print_identity(f"GitHub user '{login}' not found. Check the username and retry.")
                 elif location == "rate-limited":
                     print("GitHub is rate-limiting requests. Please retry verification later.")
                 elif location == "unavailable":
