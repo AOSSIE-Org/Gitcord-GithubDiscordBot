@@ -122,11 +122,24 @@ class DiscordPlanWriter:
         return self._role_cache
 
     def _resolve_role_id(self, role_name: str) -> str | None:
-        """Resolve a role name to a role ID. Returns None if not found."""
+        """Resolve a role name to a role ID (exact match first, then case-insensitive)."""
+        target = (role_name or "").strip()
+        if not target:
+            return None
         roles = self._fetch_roles()
         if roles is None:
             return None
-        return roles.get(role_name)
+        exact_id = roles.get(role_name)
+        if exact_id is not None:
+            return exact_id
+        for name, role_id in roles.items():
+            if name.strip() == target:
+                return role_id
+        target_lower = target.lower()
+        for name, role_id in roles.items():
+            if name.strip().lower() == target_lower:
+                return role_id
+        return None
 
     def _log_plan(
         self,
