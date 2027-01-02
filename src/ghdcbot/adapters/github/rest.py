@@ -1484,6 +1484,21 @@ class GitHubRestAdapter:
             return response.json()
         return None
 
+    def get_pull_request_files(
+        self, owner: str, repo: str, pr_number: int, *, per_page: int = 100
+    ) -> list[dict] | None:
+        """Fetch changed files (with stats and truncated patches) for a pull request."""
+        page_size = max(1, min(per_page, 100))
+        response = self._request(
+            "GET",
+            f"/repos/{owner}/{repo}/pulls/{pr_number}/files",
+            params={"per_page": page_size},
+        )
+        if response and response.status_code == 200:
+            data = response.json()
+            return data if isinstance(data, list) else None
+        return None
+
     def get_pull_request_reviews(
         self, owner: str, repo: str, pr_number: int
     ) -> ReviewList | None:

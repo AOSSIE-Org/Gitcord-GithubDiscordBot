@@ -87,6 +87,11 @@ from ghdcbot.engine.pr_status import (
     resolve_repo_for_pr,
     sanitize_discord_title,
 )
+from ghdcbot.engine.pr_summary import (
+    build_pr_summary_embed,
+    format_pr_summary_text,
+    summarize_pull_request,
+)
 from ghdcbot.engine.repo_health import (
     compute_repo_health,
     format_repo_health_embed,
@@ -1479,6 +1484,77 @@ def run_bot(config_path: str) -> None:
             current,
             suggestions,
         )
+        return [app_commands.Choice(name=r, value=r) for r in suggestions]
+
+    @tree.command(
+        name="summarize-pr",
+        description="Get a 3-bullet plain-English summary of a pull request before reviewing",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        pr_number="Pull Request number",
+        repo="Repository name (optional; auto-detected from config if omitted)",
+    )
+    @app_commands.checks.cooldown(1, 15.0)
+    async def summarize_pr_cmd(
+        interaction: discord.Interaction,
+        pr_number: app_commands.Range[int, 1, 10_000_000],
+        repo: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        repo_name, err = await resolve_repo_for_pr(
+            config, github_adapter, pr_number, repo=repo
+        )
+        if err or not repo_name:
+            await interaction.followup.send(
+                err or "❌ Unable to determine repository.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            summary = await asyncio.to_thread(
+                summarize_pull_request,
+                github_adapter,
+                config.github.org,
+                repo_name,
+                pr_number,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to summarize PR",
+                extra={"repo": repo_name, "pr_number": pr_number},
+            )
+            await interaction.followup.send(
+                "❌ Error summarizing pull request. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        if summary is None:
+            await interaction.followup.send(
+                f"❌ PR **{repo_name}#{pr_number}** not found or inaccessible.",
+                ephemeral=True,
+            )
+            return
+
+        embed = build_pr_summary_embed(summary, config.github.org)
+        try:
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception:
+            await interaction.followup.send(
+                format_pr_summary_text(summary),
+                ephemeral=True,
+                suppress_embeds=True,
+            )
+
+    @summarize_pr_cmd.autocomplete("repo")
+    async def summarize_pr_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        suggestions = await get_repo_suggestions(config, github_adapter, current)
         return [app_commands.Choice(name=r, value=r) for r in suggestions]
 
     @tree.command(
