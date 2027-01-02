@@ -21,6 +21,23 @@ from ghdcbot.logging.setup import configure_logging
 from ghdcbot.plugins.registry import build_adapter
 
 
+def _build_release_notes_context(config_path: str):
+    """Load config without remote-cache writes and build only the GitHub reader."""
+    config = load_config(config_path, write_remote_cache=False)
+    configure_logging(config.runtime.log_level)
+    github_token = resolve_github_token(
+        pat=config.github.token,
+        api_base=str(config.github.api_base),
+    )
+    github_adapter = build_adapter(
+        config.runtime.github_adapter,
+        token=github_token,
+        org=config.github.org,
+        api_base=str(config.github.api_base),
+    )
+    return config, github_adapter
+
+
 def build_orchestrator(config_path: str) -> Orchestrator:
     config = load_config(config_path)
     configure_logging(config.runtime.log_level)
@@ -150,6 +167,25 @@ def main() -> None:
     doctor_p.add_argument("--claim-grace-days", type=int, default=7, help="Grace period in days before expired unverified claims are pruned (default: 7)")
     doctor_p.add_argument("--check-network", action="store_true", help="Probe GitHub API /rate_limit headroom and remote config")
     doctor_p.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+
+    rel_p = sub.add_parser(
+        "release-notes",
+        help="Draft release notes from merged PRs since the latest release/tag or a given date (read-only)",
+    )
+    rel_p.add_argument("--repo", required=True, help="Repository name in the org")
+    rel_p.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help="Start date/timestamp (YYYY-MM-DD or ISO-8601 UTC; defaults to latest release date)",
+    )
+    rel_p.add_argument("--base", type=str, default=None, help="Optional base branch filter (e.g. main)")
+    rel_p.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Output format")
+    rel_p.add_argument(
+        "--include-discord-mentions",
+        action="store_true",
+        help="Include verified Discord <@id> mentions in the Contributors section",
+    )
 
     args = parser.parse_args()
     if args.command == "validate":
@@ -509,6 +545,121 @@ def main() -> None:
             except ValueError as e:
                 print(str(e))
                 raise SystemExit(1) from e
+        elif args.command == "release-notes":
+            from ghdcbot.engine.pr_status import is_repo_allowed
+            from ghdcbot.engine.release_notes import (
+                build_release_notes_draft,
+                format_release_notes_markdown,
+                parse_since_date,
+            )
+
+            config, github_reader = _build_release_notes_context(args.config)
+            try:
+                clean_repo = (args.repo or "").strip()
+                if not is_repo_allowed(getattr(config.github, "repos", None), clean_repo):
+                    print(f"Repository '{clean_repo}' is not allowed by Gitcord configuration.")
+                    raise SystemExit(1)
+                try:
+                    since_dt = parse_since_date(args.since)
+                except ValueError as exc:
+                    print(str(exc))
+                    raise SystemExit(1) from exc
+
+                tag_name: str | None = None
+                if since_dt is None:
+                    try:
+                        latest = github_reader.get_latest_release_or_tag(clean_repo)
+                    except (RuntimeError, ValueError) as exc:
+                        print(str(exc))
+                        raise SystemExit(1) from exc
+                    if latest:
+                        tag_name = latest.get("tag")
+                        since_dt = latest.get("published_at")
+
+                try:
+                    prs, incomplete = github_reader.list_merged_pull_requests_since(
+                        clean_repo,
+                        since=since_dt,
+                        base_branch=args.base,
+                    )
+                except ValueError as exc:
+                    print(str(exc))
+                    raise SystemExit(1) from exc
+
+                discord_by_github: dict[str, str] = {}
+                if args.include_discord_mentions:
+                    from ghdcbot.adapters.storage.sqlite import SqliteStorage
+
+                    data_dir = Path(config.runtime.data_dir)
+                    state_db = data_dir / "state.db"
+                    if not state_db.exists():
+                        logging.getLogger("CLI").warning(
+                            "No state.db found at %s; continuing without Discord mentions.",
+                            state_db,
+                        )
+                    else:
+                        try:
+                            ro_storage = SqliteStorage(str(data_dir), read_only=True)
+                            for m in ro_storage.list_verified_identity_mappings():
+                                if getattr(m, "github_user", None) and getattr(
+                                    m, "discord_user_id", None
+                                ):
+                                    discord_by_github[str(m.github_user).lower()] = str(
+                                        m.discord_user_id
+                                    )
+                        except Exception as exc:  # noqa: BLE001
+                            logging.getLogger("CLI").warning(
+                                "Could not load verified identity mappings; continuing without Discord mentions: %s",
+                                exc,
+                            )
+
+                draft = build_release_notes_draft(
+                    prs,
+                    org=config.github.org,
+                    repo=clean_repo,
+                    tag_name=tag_name,
+                    since=since_dt,
+                    base_branch=args.base,
+                    incomplete=incomplete,
+                    discord_by_github=discord_by_github,
+                )
+                if args.format == "json":
+                    payload = {
+                        "org": draft.org,
+                        "repo": draft.repo,
+                        "tag_name": draft.tag_name,
+                        "since": draft.since.isoformat() if draft.since else None,
+                        "base_branch": draft.base_branch,
+                        "incomplete": draft.incomplete,
+                        "total_prs": draft.total_prs,
+                        "contributors": list(draft.contributors),
+                        "sections": {
+                            cat: [
+                                {
+                                    "number": pr.number,
+                                    "title": pr.title,
+                                    "author": pr.author,
+                                    "html_url": pr.html_url,
+                                    "merged_at": pr.merged_at.isoformat() if pr.merged_at else None,
+                                    "is_breaking": pr.is_breaking,
+                                }
+                                for pr in items
+                            ]
+                            for cat, items in draft.sections.items()
+                        },
+                    }
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(
+                        format_release_notes_markdown(
+                            draft,
+                            include_discord_mentions=bool(args.include_discord_mentions),
+                        )
+                    )
+            finally:
+                close = getattr(github_reader, "close", None)
+                if callable(close):
+                    close()
         elif args.command in {"link", "verify-link"}:
             config = load_config(args.config)
             configure_logging(config.runtime.log_level)
