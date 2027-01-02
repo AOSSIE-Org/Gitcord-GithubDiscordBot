@@ -5,10 +5,12 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
+from ghdcbot.adapters.github.rest import GitHubRestAdapter
 from ghdcbot.adapters.storage.sqlite import SqliteStorage
-from ghdcbot.config.models import AssignmentConfig, BotConfig
+from ghdcbot.config.models import AssignmentConfig, BotConfig, NotificationConfig
 from ghdcbot.engine.assignment import RoleBasedAssignmentStrategy
 from ghdcbot.engine.orchestrator import Orchestrator, _to_github_assignment_plans
 from ghdcbot.engine.planning import plan_github_assignments
@@ -310,3 +312,74 @@ def test_planning_audit_failure_does_not_abort_sync(sync, monkeypatch):
     monkeypatch.setattr(storage, "append_audit_event", fail_planning_only)
     plans, _ = run()
     assert [p["assignee"] for p in plans] == ["cara"]
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_duplicate_issue_identity_and_assignees_are_merged_before_ooo_filter(plan, incomplete):
+    issues = [
+        {"repo": "r", "number": 7},
+        {"repo": " R ", "number": 7, "assignees": [{"login": "ALICE"}]},
+        {"repo": "r", "number": 8},
+        {"repo": "R", "number": 8},
+        {"repo": "other", "number": 7},
+    ]
+    original = deepcopy(issues)
+    plans = plan(
+        iter(issues),
+        respect_ooo_for_issues=True,
+        ooo_github_users=["alice"],
+        workload_aware_issue_assignment=True,
+        issue_listing_incomplete=incomplete,
+    )
+    assert [(p.repo.lower(), p.target_number, p.assignee) for p in plans] == [
+        ("other", 7, "bob"),
+        ("r", 8, "cara"),
+    ]
+    assert issues == original
+
+
+def test_discovery_exception_keeps_open_issue_tracked(sync):
+    run, storage, github, config = sync
+    config.discord.notifications = NotificationConfig(issue_inactivity_reminders=True)
+    storage.track_issue_assignment("r", 7, "bob", datetime.now(UTC))
+    with GitHubRestAdapter(org="org", token="fake", api_base="https://api.github.com") as adapter:
+        adapter._list_repos_with_status = MagicMock(
+            return_value=([{"name": "r", "owner": {"login": "org"}}], False)
+        )
+        adapter._request = MagicMock(
+            return_value=httpx.Response(200, json=[{"number": 7, "assignees": [{"login": "bob"}]}])
+        )
+        # Prime the same adapter with a successful scan, then fail discovery on the next sync.
+        assert adapter.list_open_issues_with_status()[1] is False
+        assert adapter.get_successful_issue_listing_repos() == {"r"}
+        adapter._list_repos_with_status.side_effect = RuntimeError("offline")
+        github.list_open_issues_with_status.side_effect = adapter.list_open_issues_with_status
+        github.get_successful_issue_listing_repos.side_effect = (
+            adapter.get_successful_issue_listing_repos
+        )
+        github.get_failed_issue_listing_repos.side_effect = adapter.get_failed_issue_listing_repos
+        github.list_org_repo_names.return_value = ["r"]
+        github.get_issue.return_value = {"number": 7, "state": "open"}
+        run()
+        assert storage.get_issue_inactivity_record("r", 7, "bob")["status"] == "assigned"
+        github.get_issue.assert_called_once_with("org", "r", 7)
+        assert adapter.get_successful_issue_listing_repos() == set()
+
+
+@pytest.mark.parametrize("issue_state", ["open", "closed", None, "error"])
+def test_failed_snapshot_cannot_use_stale_reader_success(sync, issue_state):
+    run, storage, github, config = sync
+    config.discord.notifications = NotificationConfig(issue_inactivity_reminders=True)
+    storage.track_issue_assignment("r", 7, "bob", datetime.now(UTC))
+    github.list_open_issues_with_status.side_effect = RuntimeError("offline")
+    github.list_org_repo_names.return_value = ["r"]
+    github.get_successful_issue_listing_repos.return_value = {"r"}
+    github.get_failed_issue_listing_repos.return_value = set()
+    if issue_state == "error":
+        github.get_issue.side_effect = RuntimeError("offline")
+    else:
+        github.get_issue.return_value = {"state": issue_state} if issue_state else None
+    run()
+    expected = "resolved" if issue_state == "closed" else "assigned"
+    assert storage.get_issue_inactivity_record("r", 7, "bob")["status"] == expected
+    github.get_issue.assert_called_once_with("org", "r", 7)

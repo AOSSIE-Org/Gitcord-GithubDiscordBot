@@ -343,20 +343,25 @@ assignments:
 Eligibility still comes from `assignments.issue_assignees`. Workload counts each
 open issue once per assignee across the repositories selected by `github.repos`,
 using the issue snapshot already fetched by sync. Usernames are compared
-case-insensitively. Ties use normalized GitHub login order, and each planned
-assignment immediately increases the count for subsequent selections in that run.
+case-insensitively. Overlapping pages are deduplicated by normalized repository name
+and issue number before counting or planning, including during fallback. If any
+copy has assignees, that issue is not a new assignment target; it counts once toward
+each observed assignee's workload. Ties use normalized GitHub login order, and each
+planned assignment immediately increases the count for subsequent selections in that run.
 The next sync reads the actual GitHub assignments again; dry-run plans do not
 accumulate workload. This balances current open-issue counts, not issue complexity
 or historical assignment totals. Existing assignments, manual `/assign-issue`, and
-PR review routing are unchanged. No extra GitHub requests or storage schema changes
-are needed.
+PR review routing are unchanged. Workload counting needs no additional GitHub requests
+or storage schema changes.
 
 If repository discovery or any issue-listing page is incomplete, Gitcord falls back
 to the existing round-robin strategy for the issues it did fetch. Readers that cannot
 report listing completeness also use this fallback. Configured OOO exclusions still
 apply, and an OOO or identity lookup failure still suppresses issue planning when
 `respect_ooo_for_issues` is enabled. An incomplete PR listing alone does not trigger
-the issue fallback.
+the issue fallback. Missing issues in an incomplete snapshot remain tracked for
+inactivity unless a separate issue lookup confirms closure; stale success flags from
+an earlier scan cannot establish that an issue is closed.
 
 Inspect `github_assignment_plans[].source` in `<data_dir>/reports/audit.json` for
 `selection_strategy`, the pre-assignment `active_issue_load` when workload balancing

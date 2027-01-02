@@ -7,6 +7,7 @@ from ghdcbot.core.interfaces import AssignmentStrategy
 from ghdcbot.core.models import AssignmentPlan, ReviewPlan, Score
 from ghdcbot.engine.planning import (
     _available_issue_candidates,
+    _deduplicate_issue_snapshot,
     _select_workload_issue_assignments,
     _select_workload_review_assignments,
 )
@@ -53,6 +54,8 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
             eligible = _available_issue_candidates(eligible, self._ooo_lower)
         if not eligible:
             return []
+        if self._workload_aware_issue_assignment:
+            issues = _deduplicate_issue_snapshot(issues)
         if self._workload_aware_issue_assignment and not self._issue_listing_incomplete:
             return [
                 AssignmentPlan(

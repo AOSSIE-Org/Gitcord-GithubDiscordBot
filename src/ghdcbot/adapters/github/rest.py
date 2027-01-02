@@ -309,6 +309,9 @@ class GitHubRestAdapter:
         success/failure sets for inactivity tracking, but do not use them to decide
         whether this snapshot can be used for workload balancing.
         """
+        # A discovery exception must not leave last run's success visible to inactivity checks.
+        self._successful_issue_listing_repos = set()
+        self._failed_issue_listing_repos = set()
         repos, discovery_incomplete = self._list_repos_with_status()
         issues: list[dict] = []
         successful: set[str] = set()

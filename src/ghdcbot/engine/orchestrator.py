@@ -527,6 +527,7 @@ class Orchestrator:
                         config=notification_config,
                         github_org=self.config.github.org,
                         open_issues=issues,
+                        open_issues_incomplete=issue_listing_incomplete,
                         mentor_github_users=mentor_gh_users,
                     )
                 except Exception as exc:

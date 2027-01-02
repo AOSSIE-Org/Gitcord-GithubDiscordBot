@@ -7,6 +7,8 @@ import pytest
 
 from ghdcbot.adapters.github.rest import GitHubRestAdapter
 from ghdcbot.config.models import RepoFilterConfig
+from ghdcbot.engine.assignment import RoleBasedAssignmentStrategy
+from ghdcbot.engine.planning import plan_github_assignments
 
 
 @pytest.fixture
@@ -125,3 +127,52 @@ def test_legacy_listing_still_tracks_failed_and_successful_repos(adapter):
     assert [i["repo"] for i in adapter.list_open_issues()] == ["healthy"]
     assert adapter.get_successful_issue_listing_repos() == {"healthy"}
     assert adapter.get_failed_issue_listing_repos() == {"r"}
+
+
+@pytest.mark.parametrize("planner", ["strategy", "helper"])
+@pytest.mark.parametrize(
+    "first_page,second_page,expected",
+    [
+        ([{"number": 7}], [{"number": 7}, {"number": 8}], [(7, "alice"), (8, "bob")]),
+        (
+            [{"number": 1, "assignees": [{"login": "alice"}]}],
+            [
+                {"number": 1, "assignees": [{"login": "alice"}]},
+                {"number": 2, "assignees": [{"login": "bob"}]},
+                {"number": 3},
+            ],
+            [(3, "alice")],
+        ),
+        (
+            [{"number": 7}],
+            [{"number": 7, "assignees": [{"login": "alice"}]}, {"number": 8}],
+            [(8, "bob")],
+        ),
+        (
+            [{"number": 7, "assignees": [{"login": "alice"}]}],
+            [{"number": 7}, {"number": 8}],
+            [(8, "bob")],
+        ),
+    ],
+)
+def test_overlapping_pages_count_and_plan_each_issue_once(
+    adapter, planner, first_page, second_page, expected
+):
+    adapter._request_with_status = MagicMock(return_value=response([repo("r")]))
+    adapter._request = MagicMock(
+        side_effect=[response(first_page, next_page=True), response(second_page)]
+    )
+    issues, incomplete, _ = adapter.list_open_issues_with_status()
+    assert incomplete is False
+    roles = {"mentor": ["alice", "bob"]}
+    if planner == "strategy":
+        strategy = RoleBasedAssignmentStrategy(
+            roles, ["mentor"], [], workload_aware_issue_assignment=True
+        )
+        actual = [(p.issue_number, p.assignee) for p in strategy.plan_issue_assignments(issues, [])]
+    else:
+        plans = plan_github_assignments(
+            issues, [], roles, ["mentor"], [], workload_aware_issue_assignment=True
+        )
+        actual = [(p.target_number, p.assignee) for p in plans]
+    assert actual == expected

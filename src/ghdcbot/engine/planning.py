@@ -379,6 +379,8 @@ def plan_github_assignments(
     issue_listing_incomplete: bool = False,
 ) -> list[GitHubAssignmentPlan]:
     """Compute GitHub assignment plans from role-based eligibility."""
+    if workload_aware_issue_assignment:
+        issues = _deduplicate_issue_snapshot(issues)
     issue_candidates = _eligible_users(role_to_github_users, issue_roles)
     if respect_ooo_for_issues:
         # Reuse the same snapshot for reviews even when given a one-shot iterator.
@@ -473,6 +475,22 @@ def _plan_issue_assignments(
             )
         )
     return plans
+
+
+def _deduplicate_issue_snapshot(issues: Iterable[dict]) -> list[dict]:
+    """Merge overlapping pages without mutating the input rows.
+
+    Keep every observed assignee so a stale unassigned copy cannot create a new
+    target. Workload counting subsequently deduplicates these logins per issue.
+    """
+    unique: dict[tuple[str, int], dict] = {}
+    for issue in issues:
+        key = (issue["repo"].strip().lower(), issue["number"])
+        if key not in unique:
+            unique[key] = {**issue, "assignees": list(issue.get("assignees") or ())}
+        else:
+            unique[key]["assignees"].extend(issue.get("assignees") or ())
+    return list(unique.values())
 
 
 def _select_workload_issue_assignments(
