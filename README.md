@@ -156,7 +156,7 @@ docker compose up -d
 docker compose logs -f bot
 ```
 
-The Discord bot stays running; SQLite data and reports persist in a Docker volume. To run a one-off sync (e.g. dry-run):  
+The Discord bot stays running; SQLite data and reports persist in a Docker volume. To run a one-off sync (e.g. dry-run):
 `docker compose run --rm bot --config /app/config/config.yaml run-once`
 
 See **[docs/DOCKER.md](docs/DOCKER.md)** for details, pitfalls, and audit-first workflow.
@@ -306,6 +306,10 @@ Contributor-facing cheat sheet: [`QUICK_START_GUIDE.txt`](QUICK_START_GUIDE.txt)
 - `/assign-issue` - Assign a GitHub issue to up to 3 verified Discord users (requires permissions configured via `discord.command_permissions.assign-issue`).
 - `/ooo set|clear|status` - Manage contributor out-of-office windows (1–90 days; requires a verified `/link` + `/verify-link` identity). When `assignments.workload_aware_review_routing: true` is enabled, OOO contributors are skipped during automated review assignment.
 - `/pr-status` - Show PR health (CI, CodeRabbit review threads, merge conflicts, approval state) via an interactive menu: **Show All Open PRs**, **Next page**, or **Check Specific PR** (modal). Optional `repo:` scopes auto-detect / modal lookup. Accessible to all server members by default (cooldown: one invocation per user every 5 seconds); optionally gateable via `discord.command_permissions.pr-status`. Dashboard requests are capped at 25 PRs per page. Each PR uses a small number of REST calls (pull request, reviews, check runs) plus paginated GraphQL queries for review threads, so a full dashboard page costs roughly 100 or more API requests. When checking a specific PR without `repo:`, Gitcord probes each configured repository with one additional REST call to auto-detect the repository (capped at 25 candidate repositories, resulting in a maximum of 25 probe calls).
+
+### Issue inactivity reminders
+
+When inactivity reminders are enabled, a recent PR by the assignee in the same repository counts as activity if its title or body references the issue. For `org/demo#42`, use `#42`, `org/demo#42`, or `https://github.com/org/demo/issues/42`. A reference to `org/other#42` leaves the timer unchanged.
 
 ### Workload- & Availability-Aware Review Routing (Optional)
 

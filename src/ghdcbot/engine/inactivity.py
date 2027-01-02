@@ -14,11 +14,22 @@ from ghdcbot.config.models import NotificationConfig
 from ghdcbot.core.interfaces import DiscordWriter
 from ghdcbot.core.models import ContributionEvent
 from ghdcbot.core.modes import MutationPolicy
+from ghdcbot.engine.issue_assignment import parse_issue_url
 from ghdcbot.engine.notifications import _send_discord_notification
 
 logger = logging.getLogger(__name__)
 
 _lifecycle_lock = threading.Lock()
+
+# Consume a whole URL or qualified reference so its fragment or suffix cannot
+# be matched again as a bare #number for the current repository.
+_PR_ISSUE_REFERENCE = re.compile(
+    r"(?<![\w./#-])(?:"
+    r"""(?P<url>https?://[^\s<>()\[\]`"'*]+)"""
+    r"|(?P<slug>[\w.-]+/[\w.-]+)?#(?P<number>[0-9]+)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _inactivity_audit_event(
@@ -196,6 +207,24 @@ def build_unassign_dm_message(
     )
 
 
+def _references_issue(text: str, owner: str, repo: str, issue_number: int) -> bool:
+    """Match local #N, owner/repo#N, or an exact GitHub issue URL."""
+    target = f"{owner}/{repo}".lower()
+    for match in _PR_ISSUE_REFERENCE.finditer(text):
+        if url := match["url"]:
+            parsed = parse_issue_url(url.rstrip(".,:;!?"))
+            if parsed is None:
+                continue
+            ref_owner, ref_repo, number = parsed
+            if number == issue_number and f"{ref_owner}/{ref_repo}".lower() == target:
+                return True
+        elif match["number"] == str(issue_number) and (
+            not match["slug"] or match["slug"].lower() == target
+        ):
+            return True
+    return False
+
+
 def has_contributor_activity(
     github_reader: Any,
     owner: str,
@@ -280,13 +309,13 @@ def has_contributor_activity(
                     extra={"repo": repo, "author": github_user, "error": str(exc)},
                 )
         if not fetch_failed and prs is not None:
-            pattern = re.compile(rf"#\b{issue_number}\b", re.IGNORECASE)
             for pr in prs:
                 title = str(pr.get("title") or "")
                 body = str(pr.get("body") or "")
 
-                # Only count PRs that mention this issue (#number in title/body)
-                if pattern.search(title) or pattern.search(body):
+                if _references_issue(title, owner, repo, issue_number) or _references_issue(
+                    body, owner, repo, issue_number
+                ):
                     pr_created = _parse_utc_datetime(pr.get("created_at"))
                     if pr_created and pr_created > since and (latest_activity is None or pr_created > latest_activity):
                         latest_activity = pr_created
