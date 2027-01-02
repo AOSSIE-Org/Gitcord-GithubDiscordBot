@@ -165,3 +165,59 @@ def test_apply_plan_malformed_json(
     records = _run_plan_with_response(caplog, plan, response)
     assert len(records) == 1
     assert records[0].result == "failed (unverified response)"
+
+
+@pytest.mark.parametrize(
+    ("action", "response_key", "payload_key"),
+    [
+        ("assign", "assignees", "assignees"),
+        ("request_review", "requested_reviewers", "reviewers"),
+    ],
+)
+def test_apply_plans_strips_assignee_dedupes_case_and_whitespace(
+    caplog: pytest.LogCaptureFixture,
+    action: str,
+    response_key: str,
+    payload_key: str,
+) -> None:
+    writer = GitHubPlanWriter(token="t", org="o", api_base="https://api.github.com")
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.post.return_value = _json_response({response_key: [{"login": "octocat"}]})
+    writer._client = mock_client
+
+    plans = [
+        _make_plan(action, assignee="  OctoCat  "),
+        GitHubAssignmentPlan(
+            repo="Repo",
+            target_number=42,
+            target_type="issue" if action == "assign" else "pull_request",
+            assignee="octocat",
+            action=action,
+            reason="dup",
+            source={"author": "someone_else"} if action == "request_review" else {},
+        ),
+        _make_plan(action, assignee="   "),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="GitHubPlanWriter"):
+        writer.apply_plans(plans, _active_policy())
+
+    assert mock_client.post.call_count == 1
+    assert mock_client.post.call_args.kwargs["json"] == {payload_key: ["OctoCat"]}
+    results = [r.result for r in caplog.records if r.name == "GitHubPlanWriter"]
+    assert results == ["applied", "skipped (duplicate)", "skipped (empty assignee)"]
+
+
+def test_apply_plan_direct_empty_assignee_skips_http(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    writer = GitHubPlanWriter(token="t", org="o", api_base="https://api.github.com")
+    mock_client = MagicMock(spec=httpx.Client)
+    writer._client = mock_client
+
+    with caplog.at_level(logging.INFO, logger="GitHubPlanWriter"):
+        writer._apply_plan(_make_plan("assign", assignee="   "))
+
+    mock_client.post.assert_not_called()
+    results = [r.result for r in caplog.records if r.name == "GitHubPlanWriter"]
+    assert results == ["skipped (empty assignee)"]

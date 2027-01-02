@@ -45,32 +45,40 @@ class GitHubPlanWriter:
             if skip_reason:
                 self._log_plan(plan, result=skip_reason)
                 continue
-            # GitHub logins are case-insensitive.
+            assignee = plan.assignee.strip()
+            if not assignee:
+                self._log_plan(plan, result="skipped (empty assignee)")
+                continue
+            # GitHub logins and repo names are case-insensitive.
             dedupe_key = (
-                plan.repo,
+                plan.repo.strip().lower(),
                 plan.target_type,
                 plan.target_number,
                 plan.action,
-                plan.assignee.lower(),
+                assignee.lower(),
             )
             if dedupe_key in seen:
                 self._log_plan(plan, result="skipped (duplicate)")
                 continue
             author = plan.source.get("author")
-            if plan.action == "request_review" and same_github_user(plan.assignee, author):
+            if plan.action == "request_review" and same_github_user(assignee, author):
                 self._log_plan(plan, result="skipped (author)")
                 continue
             seen.add(dedupe_key)
-            self._apply_plan(plan)
+            self._apply_plan(plan, assignee=assignee)
 
-    def _apply_plan(self, plan: GitHubAssignmentPlan) -> None:
+    def _apply_plan(self, plan: GitHubAssignmentPlan, assignee: str | None = None) -> None:
+        normalized_assignee = (plan.assignee if assignee is None else assignee).strip()
+        if not normalized_assignee:
+            self._log_plan(plan, result="skipped (empty assignee)")
+            return
         if plan.action == "assign":
             path = f"/repos/{self._org}/{plan.repo}/issues/{plan.target_number}/assignees"
-            payload = {"assignees": [plan.assignee]}
+            payload = {"assignees": [normalized_assignee]}
             response_key = "assignees"
         elif plan.action == "request_review":
             path = f"/repos/{self._org}/{plan.repo}/pulls/{plan.target_number}/requested_reviewers"
-            payload = {"reviewers": [plan.assignee]}
+            payload = {"reviewers": [normalized_assignee]}
             response_key = "requested_reviewers"
         else:
             self._log_plan(plan, result="failed (unknown action)")
@@ -130,9 +138,9 @@ class GitHubPlanWriter:
                     error=f"invalid entry in '{response_key}'",
                 )
                 return
-            returned_logins.append(login.lower())
+            returned_logins.append(login.strip().lower())
 
-        if plan.assignee.strip().lower() not in returned_logins:
+        if normalized_assignee.lower() not in returned_logins:
             self._log_plan(
                 plan,
                 result="failed (ignored by github)",
