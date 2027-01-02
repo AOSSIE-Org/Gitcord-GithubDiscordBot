@@ -337,6 +337,51 @@ class TestActivityDetection:
         assert has_act is True
         assert act_time == pr_time
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("Fixes (#42).", True),
+            ("Fixes ORG/Demo#42", True),
+            ("See [the issue](https://github.com/Org/Demo/issues/42)", True),
+            ("https://github.com/org/demo/issues/42/?a=1#issuecomment-5", True),
+            ("See https://github.com/org/demo/issues/42.", True),
+            ("_#42 is in progress_", True),
+            ("Fixes #41/#42", True),
+            ("Fixes #41-#42", True),
+            ("_org/demo#42_", True),
+            ("_https://github.com/org/demo/issues/42_", True),
+            ("org/other#42 and #42", True),
+            ("Fixes other/demo#42", False),
+            ("Fixes org/other#42", False),
+            ("Fixes #420", False),
+            ("https://github.com/org/demo/issues/420", False),
+            ("https://github.com/org/other/issues/42", False),
+            ("https://github.com/other/demo/issues/42", False),
+            ("https://github.com/org/demo/pull/42", False),
+            ("https://github.com/org/demo/issues/42/extra", False),
+            ("nothttps://github.com/org/demo/issues/42", False),
+            ("https://example.org/org/demo/issues/42", False),
+            ("https://example.org/page#42", False),
+            ("docs/#42", False),
+            ("branch-#42", False),
+            ("branch-#41/#42", False),
+            ("docs/org/demo#42", False),
+            ("https://example.org/#41/#42", False),
+            ("Issue 42 minutes ago, branch fix/42", False),
+        ],
+    )
+    def test_pr_reference_matches_only_the_tracked_issue(
+        self, reader: MagicMock, text: str, expected: bool
+    ) -> None:
+        now = datetime.now(UTC)
+        reader.get_author_prs_for_inactivity.return_value = [
+            {"title": text, "created_at": now.isoformat()}
+        ]
+        activity = has_contributor_activity(
+            reader, "org", "demo", 42, "alex", now - timedelta(days=1)
+        )
+        assert activity == (expected, now if expected else None)
+
     def test_recent_pr_updated_more_recently_uses_updated_at(self, reader: MagicMock) -> None:
         now = datetime.now(UTC)
         since = now - timedelta(days=5)
@@ -490,6 +535,33 @@ class TestInactivityLifecycleExecution:
             issue_inactivity_auto_unassign=True,
         )
         return github_reader, github_writer, discord_writer, storage, policy, config
+
+    def test_pr_link_in_body_prevents_unassignment_after_reminder(self, setup_env) -> None:
+        reader, writer, discord, storage, policy, config = setup_env
+        now = datetime.now(UTC)
+        pr_time = now - timedelta(days=1)
+        target = ("demo", 42, "alex")
+        storage.track_issue_assignment(*target, now - timedelta(days=14))
+        storage.record_issue_inactivity_reminder(*target, now - timedelta(days=7))
+        reader.get_issue_comments.return_value = []
+        reader.get_author_prs_for_inactivity.return_value = [
+            {
+                "body": "Fixes https://github.com/org/demo/issues/42",
+                "created_at": pr_time.isoformat(),
+            }
+        ]
+
+        run_issue_inactivity_lifecycle(
+            reader, writer, discord, storage, policy, config, "org", now=now,
+            open_issues=[{"repo": "demo", "number": 42, "assignees": [{"login": "alex"}]}],
+        )
+
+        writer.unassign_issue.assert_not_called()
+        discord.send_dm.assert_not_called()
+        record = storage.get_issue_inactivity_record(*target)
+        assert record["status"] == "assigned"
+        assert record["reminder_sent_at"] is None
+        assert record["last_activity_at"] == pr_time.isoformat()
 
     def test_no_reminder_when_inactivity_under_7_days(
         self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
