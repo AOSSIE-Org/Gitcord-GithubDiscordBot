@@ -895,7 +895,8 @@ class GitHubRestAdapter:
         """Fetch PRs by author in a repo with title and body for inactivity checks.
 
         Returns list[dict] with 'number', 'title', 'body', 'created_at', 'updated_at',
-        or None if GitHub search fails (to prevent false-positive inactivity flags).
+        or None if GitHub search fails or reports incomplete results (to prevent 
+        false-positive inactivity flags).
         """
         author = (github_user or "").strip()
         repo_name = (repo or "").strip()
@@ -934,6 +935,12 @@ class GitHubRestAdapter:
                 extra={"github_user": author, "repo": repo_name, "org": self._org},
             )
             if payload is None:
+                return None
+            if payload.get("incomplete_results"):
+                self._logger.warning(
+                    "GitHub search for author PRs in inactivity check was incomplete",
+                    extra={"github_user": author, "repo": repo_name, "org": self._org},
+                )
                 return None
             items = payload.get("items")
             if not isinstance(items, list):
