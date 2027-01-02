@@ -2076,6 +2076,53 @@ def test_mixed_case_ambiguous_pr_announcement_is_not_guessed(tmp_path, caplog) -
     assert storage.get_pr_channel_announcement("repoa", 3)["status"] == "open"
 
 
+def test_issue_channel_announcement_matches_repo_case_insensitively(tmp_path, caplog) -> None:
+    """Issue announcement lookup, author resolution, and lifecycle updates match repo case-insensitively."""
+    storage = SqliteStorage(tmp_path)
+    storage.init_schema()
+    storage.save_issue_channel_announcement(
+        repo="RepoA",
+        issue_number=7,
+        channel_id="chan",
+        message_id="msg-7",
+        issue_title="Fix bug",
+        author_github="alice",
+        status="open",
+    )
+
+    assert storage.get_issue_channel_announcement("repoa", 7)["message_id"] == "msg-7"
+    assert storage.get_issue_author("REPOA", 7) == "alice"
+
+    writer = MockDiscordWriter()
+    config = NotificationConfig(enabled=True, update_issue_channel_on_lifecycle=True)
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+    closed = ContributionEvent(
+        github_user="mentor",
+        event_type="issue_closed",
+        repo="repoa",
+        created_at=datetime.now(UTC),
+        payload={"issue_number": 7, "title": "Fix bug", "closed_by": "mentor"},
+    )
+    assert update_issue_channel_announcement_for_event(
+        closed, storage, writer, policy, config, "Org"
+    )
+    assert [edit[:2] for edit in writer.messages_edited] == [("chan", "msg-7")]
+    assert storage.get_issue_channel_announcement("RepoA", 7)["status"] == "closed"
+
+    # Ambiguous case variants must not be guessed
+    storage.save_issue_channel_announcement(
+        repo="repoa",
+        issue_number=7,
+        channel_id="chan",
+        message_id="msg-7-dup",
+        issue_title="Fix bug",
+        author_github="alice",
+        status="open",
+    )
+    assert storage.get_issue_channel_announcement("REPOA", 7) is None
+    assert "Ambiguous case-insensitive issue announcement" in caplog.text
+
+
 def _issue_opened_event(
     *,
     github_user: str = "alice",

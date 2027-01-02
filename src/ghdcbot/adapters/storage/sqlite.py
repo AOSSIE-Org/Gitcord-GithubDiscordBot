@@ -1399,53 +1399,63 @@ class SqliteStorage:
                 ),
             )
 
+    @staticmethod
+    def _find_issue_channel_announcement(
+        conn: sqlite3.Connection, repo: str, issue_number: int
+    ) -> sqlite3.Row | None:
+        """Resolve an exact match first, or a unique case-insensitive alias."""
+        select = (
+            "SELECT repo, issue_number, channel_id, message_id, status, issue_title, "
+            "author_github, assignee_github, created_at, updated_at "
+            "FROM issue_channel_announcements"
+        )
+        params = (repo, int(issue_number))
+        row = conn.execute(select + " WHERE repo = ? AND issue_number = ?", params).fetchone()
+        if row is not None:
+            return row
+        rows = conn.execute(
+            select + " WHERE repo = ? COLLATE NOCASE AND issue_number = ? LIMIT 2",
+            params,
+        ).fetchall()
+        if len(rows) > 1:
+            logger.warning(
+                "Ambiguous case-insensitive issue announcement for %s#%s", repo, issue_number
+            )
+            return None
+        return rows[0] if rows else None
+
     def get_issue_channel_announcement(self, repo: str, issue_number: int) -> dict | None:
-        """Return tracked issue channel announcement or None."""
+        """Return an exact or unique case-insensitive tracked issue announcement."""
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT repo, issue_number, channel_id, message_id, status, issue_title,
-                       author_github, assignee_github, created_at, updated_at
-                FROM issue_channel_announcements
-                WHERE repo = ? AND issue_number = ?
-                """,
-                (repo, int(issue_number)),
-            ).fetchone()
+            row = self._find_issue_channel_announcement(conn, repo, issue_number)
         if not row:
             return None
         return {
-            "repo": row[0],
-            "issue_number": row[1],
-            "channel_id": row[2],
-            "message_id": row[3],
-            "status": row[4],
-            "issue_title": row[5],
-            "author_github": row[6],
-            "assignee_github": row[7],
-            "created_at": row[8],
-            "updated_at": row[9],
+            "repo": row["repo"],
+            "issue_number": row["issue_number"],
+            "channel_id": row["channel_id"],
+            "message_id": row["message_id"],
+            "status": row["status"],
+            "issue_title": row["issue_title"],
+            "author_github": row["author_github"],
+            "assignee_github": row["assignee_github"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }
 
     def get_issue_author(self, repo: str, issue_number: int) -> str | None:
         """Return cached GitHub author login for an issue from local storage, or None."""
         target = int(issue_number)
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT author_github
-                FROM issue_channel_announcements
-                WHERE repo = ? AND issue_number = ?
-                """,
-                (repo, target),
-            ).fetchone()
-            if row and row[0]:
-                return str(row[0]).strip() or None
+            row = self._find_issue_channel_announcement(conn, repo, target)
+            if row and row["author_github"]:
+                return str(row["author_github"]).strip() or None
 
             rows = conn.execute(
                 """
                 SELECT github_user, payload_json
                 FROM contributions
-                WHERE repo = ? AND event_type = 'issue_opened'
+                WHERE repo = ? COLLATE NOCASE AND event_type = 'issue_opened'
                 ORDER BY id DESC
                 """,
                 (repo,),
@@ -1491,8 +1501,11 @@ class SqliteStorage:
         if issue_title is not None:
             sets.append("issue_title = ?")
             values.append(issue_title)
-        values.extend([repo, int(issue_number)])
         with self._connect() as conn:
+            row = self._find_issue_channel_announcement(conn, repo, issue_number)
+            if row is None:
+                return
+            values.extend([row["repo"], int(issue_number)])
             conn.execute(
                 f"""
                 UPDATE issue_channel_announcements
