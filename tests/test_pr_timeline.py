@@ -846,3 +846,54 @@ def test_lifecycle_edit_skipped_only_when_timeline_on(monkeypatch, tmp_path, tim
         ORG,
     )
     assert calls == ([] if timeline_on else ["pr_merged"])
+
+
+def test_refresh_falls_back_when_edit_message_lacks_embeds_kwarg(tmp_path) -> None:
+    class _LegacyEditDiscord:
+        def __init__(self) -> None:
+            self.edits: list[tuple[str, str, str]] = []
+
+        def edit_message(self, channel_id: str, message_id: str, content: str) -> bool:
+            self.edits.append((channel_id, message_id, content))
+            return True
+
+    storage = _storage(tmp_path)
+    storage.save_pr_channel_announcement(
+        repo=REPO,
+        pr_number=106,
+        channel_id="chan",
+        message_id="msg-1",
+        pr_title="feat: improve sync",
+        author_github="contrib",
+        status="open",
+        created_at=_ts("29T08:00:00"),
+    )
+    discord = _LegacyEditDiscord()
+    github = FakeGitHub(
+        {
+            "pr": _pr(),
+            "timeline": [
+                {
+                    "event": "reviewed",
+                    "state": "APPROVED",
+                    "submitted_at": _ts("29T09:00:00"),
+                    "user": {"login": "reviewer"},
+                }
+            ],
+            "commits": [],
+        }
+    )
+    event = ContributionEvent(
+        github_user="reviewer",
+        event_type="pr_reviewed",
+        repo=REPO,
+        created_at=datetime(2026, 9, 29, 9, tzinfo=timezone.utc),
+        payload={"pr_number": 106, "state": "APPROVED"},
+    )
+    assert _run(storage, github, discord, events=[event]) == 1
+    assert len(discord.edits) == 1
+    channel_id, message_id, text = discord.edits[0]
+    assert channel_id == "chan"
+    assert message_id == "msg-1"
+    assert "feat: improve sync" in text
+    assert storage.list_pr_announcements_needing_refresh(10) == []
