@@ -199,7 +199,12 @@ def _parse_timestamp(value: str) -> datetime:
     """
     if not value:
         return datetime.max.replace(tzinfo=timezone.utc)
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    if "Z" in text or "z" in text:
+        raise ValueError(f"Invalid ISO-8601 timestamp: {value!r}")
+    parsed = datetime.fromisoformat(text)
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)

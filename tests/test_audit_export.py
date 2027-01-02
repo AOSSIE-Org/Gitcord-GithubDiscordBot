@@ -951,3 +951,18 @@ def test_cli_export_audit_csv_stdout_keeps_rows_under_windows_newline_translatio
     written = raw.getvalue().decode("utf-8")
     assert _csv_row_lengths(written) == [7, 7, 7]
     assert "\r\r\n" not in written
+
+
+def test_filter_audit_events_accepts_lowercase_z_timestamps() -> None:
+    events = [
+        {"event_type": "x", "timestamp": "2026-01-01T12:00:00Z"},
+        {"event_type": "x", "timestamp": "2026-01-01T12:00:00z"},
+        {"event_type": "x", "timestamp": "2026-01-01T12:00:00Zextra"},
+        {"event_type": "x", "timestamp": "2026-01-01Z12:00:00Z"},
+    ]
+    from_time = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    to_time = datetime(2026, 1, 2, 0, 0, tzinfo=timezone.utc)
+
+    filtered = filter_audit_events(events, from_time=from_time, to_time=to_time)
+
+    assert filtered == events[:2]
