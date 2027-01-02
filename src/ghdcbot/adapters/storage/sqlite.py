@@ -2481,7 +2481,8 @@ def _contribution_event_already_stored(
     """Whether this event repeats one already stored, ignoring mutable payload edits.
 
     - Single-occurrence item events (``pr_opened``, ``pr_merged``, ``issue_opened``)
-      are keyed by ``(event_type, repo, item_number)``.
+      are keyed by ``(event_type, repo, item_number)``. PRs match repo names
+      case-insensitively while preserving the first spelling stored.
     - Repeatable lifecycle events whose payloads carry mutable fields (``title``,
       ``state``, ``labels``, ``assignees``) are keyed by
       ``(event_type, repo, github_user, created_at, item_number)`` so distinct
@@ -2500,7 +2501,8 @@ def _contribution_event_already_stored(
         row = conn.execute(
             """
             SELECT 1 FROM contributions
-            WHERE event_type = ? AND repo = ?
+            WHERE event_type = ? AND repo = ? COLLATE NOCASE
+              AND event_type IN ('pr_opened', 'pr_merged')
               AND json_extract(payload_json, '$.pr_number') = ?
             LIMIT 1
             """,
@@ -2624,6 +2626,12 @@ def _dedupe_contributions(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_contributions_event_repo "
         "ON contributions (event_type, repo)"
+    )
+    # The binary repo index cannot narrow a NOCASE lookup by repository.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_contributions_pr_repo_nocase "
+        "ON contributions (event_type, repo COLLATE NOCASE) "
+        "WHERE event_type IN ('pr_opened', 'pr_merged')"
     )
 
 

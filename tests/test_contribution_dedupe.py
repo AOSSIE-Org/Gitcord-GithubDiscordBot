@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -42,6 +43,20 @@ def test_refetched_events_are_not_stored_again(tmp_path) -> None:
 
     assert _row_count(tmp_path) == 3
     assert len(storage.list_contributions(EPOCH)) == 3
+
+
+@pytest.mark.parametrize("kind", ["pr_opened", "pr_merged"])
+def test_pr_replay_ignores_repo_capitalization(tmp_path, kind: str) -> None:
+    storage = SqliteStorage(str(tmp_path))
+    storage.init_schema()
+    original = _event(kind=kind, pr_number=42)
+
+    assert storage.record_contributions([original]) == 1
+    assert storage.record_contributions([replace(original, repo="gluon-evm")]) == 0
+    assert storage.list_contributions(EPOCH)[0].repo == "Gluon-EVM"
+
+    assert storage.record_contributions([replace(original, repo="Other")]) == 1
+    assert storage.record_contributions([_event(kind=kind, pr_number=43)]) == 1
 
 
 def test_same_event_with_different_payload_is_kept(tmp_path) -> None:

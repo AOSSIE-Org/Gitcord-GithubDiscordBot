@@ -298,6 +298,7 @@ Contributor-facing cheat sheet: [`QUICK_START_GUIDE.txt`](QUICK_START_GUIDE.txt)
 ### Contribution & Metrics
 
 - `/summary` - Show contribution metrics (7 and 30 days); optional Discord member for another verified contributor
+  - Gitcord counts each PR opening and merge once, even if the repository name changes capitalization between syncs. Existing duplicate records are unchanged.
 - `/open-prs` - List a contributor's currently open PRs in configured repos
 - `/pr` - List a contributor's recent PRs grouped by closed / merged / open (`count` N, optional `skip` M)
 - `/reviews` - List open PRs awaiting your review (self-lookup for verified users; optional `contributor`, `repo`, and `page`). Viewing another member's queue is gated (`discord.command_permissions.reviews`, falling back to `assignments.issue_assignees` when omitted)
