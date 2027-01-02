@@ -220,9 +220,23 @@ def _refresh_one(
     edit_msg = getattr(discord_writer, "edit_message", None)
     if not callable(edit_msg):
         return False
-    ok = bool(
-        edit_msg(str(row["channel_id"]), str(row["message_id"]), content, embeds=embeds)
-    )
+    try:
+        ok = bool(
+            edit_msg(str(row["channel_id"]), str(row["message_id"]), content, embeds=embeds)
+        )
+    except TypeError:
+        # Older DiscordWriter mocks/adapters without embeds kwarg.
+        if embeds:
+            emb = embeds[0]
+            title = emb.get("title", "")
+            desc = emb.get("description", "")
+            card = f"**{title}**\n\n{desc}".strip() if title else desc.strip()
+            fallback = f"{content}\n\n{card}".strip() if content else card
+        else:
+            fallback = content or ""
+        ok = bool(
+            edit_msg(str(row["channel_id"]), str(row["message_id"]), fallback)
+        )
     if not ok:
         failures = storage.record_pr_timeline_refresh_failure(
             repo, pr_number, give_up_after=GIVE_UP_AFTER_FAILURES
