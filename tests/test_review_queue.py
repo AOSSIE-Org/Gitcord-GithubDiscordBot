@@ -82,11 +82,20 @@ def test_build_review_queue_embed_empty() -> None:
     )
     assert "Pending Review Requests" in embed["title"]
     assert "All caught up" in embed["description"]
+    assert "across configured repositories" in embed["description"]
     assert "<@123>" in embed["description"]
     assert "alice" in embed["description"]
     assert embed["color"] == 0x57F287  # Green
     assert embed["footer"]["text"] == "Organization: AOSSIE-Org • /reviews"
     assert "fields" not in embed
+
+
+def test_empty_review_queue_for_selected_repo() -> None:
+    embed = build_review_queue_embed(
+        reviews=[], github_user="alice", target_mention="<@123>", org="AOSSIE-Org", repo="PictoPy"
+    )
+    assert "in `PictoPy`" in embed["description"]
+    assert "across configured repositories" not in embed["description"]
 
 
 def test_build_review_queue_embed_tiers_and_colors() -> None:
@@ -373,6 +382,29 @@ def test_build_review_queue_embed_incomplete_results() -> None:
     )
     assert "Search limit reached; results may be partial" in embed_partial["description"]
     assert "⚠️ Partial results" in embed_partial["footer"]["text"]
+
+
+def test_incomplete_review_queue_for_selected_repo() -> None:
+    review = {"repo": "Gitcord", "number": 7, "title": "Update docs", "author": "bob"}
+    for reviews in ([], [review]):
+        embed = build_review_queue_embed(
+            reviews=reviews,
+            github_user="alice",
+            target_mention="<@123>",
+            org="AOSSIE-Org",
+            repo="Gitcord",
+            incomplete=True,
+        )
+        assert "⚠️" in embed["description"]
+        assert "`Gitcord`" in embed["description"]
+        assert "All caught up" not in embed["description"]
+        assert "specify the `repo`" not in embed["description"]
+        assert "narrow by repo" not in embed["description"]
+        if reviews:
+            assert "Gitcord#7" in embed["fields"][0]["name"]
+            assert "Partial results" in embed["footer"]["text"]
+        else:
+            assert embed["color"] == 0xFEE75C
 
 
 def test_build_review_queue_embed_sanitizes_untrusted_html_url() -> None:

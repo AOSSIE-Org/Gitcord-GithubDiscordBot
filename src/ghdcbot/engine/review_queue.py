@@ -76,6 +76,7 @@ def build_review_queue_embed(
     max_items: int = 15,
     page: int = 1,
     incomplete: bool = False,
+    repo: str | None = None,
     api_base: str | None = None,
 ) -> dict[str, Any]:
     """Build a rich Discord embed dictionary for pending review requests.
@@ -87,21 +88,26 @@ def build_review_queue_embed(
 
     if not reviews:
         if incomplete:
+            guidance = (
+                f"Results for `{repo}` are incomplete. Please try again later."
+                if repo
+                else "Please specify the `repo` parameter to inspect a specific repository."
+            )
             return {
                 "title": "📋 Pending Review Requests",
                 "description": (
                     f"⚠️ Search reached the GitHub API limit without completing all matches for "
-                    f"{target_mention} (`{github_user}`). "
-                    f"Please specify the `repo` parameter to inspect a specific repository."
+                    f"{target_mention} (`{github_user}`). {guidance}"
                 ),
                 "color": 0xFEE75C,  # Yellow warning
                 "footer": {"text": f"Organization: {org} • /reviews"},
             }
+        scope = f"in `{repo}`" if repo else "across configured repositories"
         return {
             "title": "📋 Pending Review Requests",
             "description": (
                 f"🎉 **All caught up!** No pending review requests found for "
-                f"{target_mention} (`{github_user}`) across configured repositories."
+                f"{target_mention} (`{github_user}`) {scope}."
             ),
             "color": 0x57F287,  # Green
             "footer": {"text": f"Organization: {org} • /reviews"},
@@ -145,7 +151,13 @@ def build_review_queue_embed(
         f"🟡 **{aging_count}** aging (2–5d) • "
         f"🔴 **{stale_count}** stale (>5d)"
     )
-    incomplete_notice = "⚠️ *Search limit reached; results may be partial (narrow by repo).*\n" if incomplete else ""
+    incomplete_notice = ""
+    if incomplete:
+        incomplete_notice = (
+            f"⚠️ *Search limit reached; results for `{repo}` may be partial.*\n"
+            if repo
+            else "⚠️ *Search limit reached; results may be partial (narrow by repo).*\n"
+        )
     description = (
         f"Review backlog for {target_mention} (`{github_user}`)\n"
         f"{incomplete_notice}"

@@ -312,6 +312,8 @@ async def test_reviews_command_contributor_lookup() -> None:
     embed = interaction.followup.send.call_args[1].get("embed")
     assert embed is not None
     assert "All caught up" in embed.description
+    assert "in `PictoPy`" in embed.description
+    assert "across configured repositories" not in embed.description
     assert "<@222>" in embed.description
 
 
@@ -556,7 +558,8 @@ def test_list_review_requests_capped_search_narrows_allowed_repos(
 
 
 @pytest.mark.asyncio
-async def test_reviews_command_shows_incomplete_warning() -> None:
+@pytest.mark.parametrize("repo", [None, " Gitcord "])
+async def test_reviews_command_shows_incomplete_warning(repo: str | None) -> None:
     from ghdcbot.adapters.github.rest import ReviewRequestList
 
     config = _build_test_bot_config()
@@ -575,13 +578,18 @@ async def test_reviews_command_shows_incomplete_warning() -> None:
     interaction.response.defer = AsyncMock()
     interaction.followup.send = AsyncMock()
 
-    await cmd.callback(interaction, contributor=None)
+    await cmd.callback(interaction, contributor=None, repo=repo)
 
     interaction.followup.send.assert_awaited_once()
     embed = interaction.followup.send.call_args[1].get("embed")
     assert embed is not None
     assert embed.color.value == 0xFEE75C  # Yellow warning
     assert "reached the GitHub API limit" in embed.description
+    if repo:
+        assert "Results for `Gitcord` are incomplete" in embed.description
+        assert "specify the `repo`" not in embed.description
+    else:
+        assert "specify the `repo`" in embed.description
 
 
 def test_list_review_requests_empty_response_with_incomplete_flag(
