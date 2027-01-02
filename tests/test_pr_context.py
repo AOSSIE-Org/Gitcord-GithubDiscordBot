@@ -12,6 +12,7 @@ from ghdcbot.engine.pr_context import (
     fetch_pr_context,
     format_idle_duration,
     format_relative_time,
+    has_failed_check,
     parse_pr_url,
 )
 
@@ -465,6 +466,55 @@ def test_timed_out_check_blocks_pr_preview_despite_success() -> None:
 
     assert ci_status == "failing"
     assert determine_mentor_signal(pr, reviews, ci_status, True) == "Blocked by CI"
+
+
+def _check_run(conclusion: str | None, started_at: str, *, name: str = "tests", app_id: int = 1) -> dict:
+    return {
+        "name": name,
+        "app": {"id": app_id},
+        "status": "completed" if conclusion else "in_progress",
+        "conclusion": conclusion,
+        "started_at": started_at,
+    }
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "action_required"])
+def test_unfinished_check_blocks_pr_preview_despite_success(conclusion: str) -> None:
+    adapter = MagicMock()
+    adapter.get_pull_request.return_value = {"state": "open", "head": {"sha": "abc123"}}
+    adapter.get_pull_request_reviews.return_value = [_review("alice", "APPROVED")]
+    adapter.get_pull_request_check_runs.return_value = [
+        _check_run("success", "2027-01-01T10:00:00Z", name="lint"),
+        _check_run(conclusion, "2027-01-01T10:00:00Z"),
+    ]
+
+    pr, reviews, ci_status, _ = fetch_pr_context(adapter, "owner", "repo", 123)
+
+    assert ci_status == "failing"
+    assert determine_mentor_signal(pr, reviews, ci_status, True) == "Blocked by CI"
+
+
+OLD, NEW = "2027-01-01T10:00:00Z", "2027-01-01T10:05:00Z"
+
+
+@pytest.mark.parametrize(
+    ("runs", "expected"),
+    [
+        pytest.param([_check_run("cancelled", OLD), _check_run("success", NEW)], False, id="replaced"),
+        pytest.param([_check_run("success", NEW), _check_run("cancelled", OLD)], False, id="newest-first"),
+        pytest.param([_check_run("cancelled", OLD), _check_run(None, NEW)], False, id="rerunning"),
+        pytest.param([_check_run("success", OLD), _check_run("cancelled", NEW)], True, id="rerun-cancelled"),
+        pytest.param(
+            [_check_run("cancelled", OLD), _check_run("success", NEW, name="lint")], True, id="other-check"
+        ),
+        pytest.param(
+            [_check_run("cancelled", OLD), _check_run("success", NEW, app_id=2)], True, id="other-app"
+        ),
+        pytest.param([_check_run("failure", OLD), _check_run("success", NEW)], True, id="failure-still-counts"),
+    ],
+)
+def test_cancelled_check_counts_only_when_not_replaced(runs: list[dict], expected: bool) -> None:
+    assert has_failed_check(runs) is expected
 
 
 def test_build_pr_embed_empty_assignees() -> None:

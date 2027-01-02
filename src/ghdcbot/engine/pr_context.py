@@ -411,6 +411,25 @@ def build_pr_embed(
     return embed_dict
 
 
+def has_failed_check(check_runs: list[dict]) -> bool:
+    """Return True if any check run failed, needs action, or was cancelled for good.
+
+    GitHub lists a cancelled run next to the newer run that replaced it (for example
+    with ``cancel-in-progress``), so a cancelled run only counts when it is the latest
+    run of that check.
+    """
+    latest: dict[tuple, tuple] = {}
+    for run in check_runs:
+        conclusion = (run.get("conclusion") or "").lower()
+        if conclusion in ("failure", "timed_out", "action_required"):
+            return True
+        check = ((run.get("app") or {}).get("id"), run.get("name"))
+        order = (run.get("started_at") or "", run.get("id") or 0)
+        if check not in latest or order >= latest[check][0]:
+            latest[check] = (order, conclusion)
+    return any(conclusion == "cancelled" for _, conclusion in latest.values())
+
+
 def fetch_pr_context(
     github_adapter: Any,
     owner: str,
@@ -456,7 +475,7 @@ def fetch_pr_context(
                 (cr.get("conclusion") or "").lower() for cr in check_runs
             ]
             
-            if any(c in ("failure", "timed_out") for c in conclusions):
+            if has_failed_check(check_runs):
                 ci_status = "failing"
             elif is_incomplete:
                 ci_status = "incomplete"
