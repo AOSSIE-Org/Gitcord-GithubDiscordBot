@@ -346,3 +346,168 @@ def resolve_repo_for_issue(
         return None, "❌ No repositories configured in Gitcord."
 
     return None, "❌ Could not auto-detect repository from this channel. Please run this command in a project channel or specify repo."
+
+
+DEFAULT_NEWCOMER_LABELS: tuple[str, ...] = ("good first issue", "help wanted")
+_MAX_NEWCOMER_SCAN_REPOS = 10
+
+
+def filter_unassigned_open_issues(items: Iterable[dict], limit: int = 10) -> list[dict]:
+    """Return up to ``limit`` open non-PR issues that currently have no assignees."""
+    open_issues = filter_open_issues(items, limit=_MAX_LIMIT)
+    n = clamp_issue_limit(limit)
+    result: list[dict] = []
+    for item in open_issues:
+        if item.get("assignee") or item.get("assignees"):
+            continue
+        result.append(item)
+        if len(result) >= n:
+            break
+    return result
+
+
+def resolve_repos_for_good_first_issues(
+    config: Any,
+    channel_id: int | str | None = None,
+    channel_name: str | None = None,
+    repo: str | None = None,
+    *,
+    parent_channel_id: int | str | None = None,
+    parent_channel_name: str | None = None,
+) -> tuple[list[str], str | None]:
+    """Resolve one target repo (explicit/channel) or fall back to allowed configured repos."""
+    if repo and repo.strip():
+        resolved, err = resolve_repo_for_issue(
+            config=config,
+            channel_id=channel_id,
+            channel_name=channel_name,
+            repo=repo,
+            parent_channel_id=parent_channel_id,
+            parent_channel_name=parent_channel_name,
+        )
+        return ([resolved] if resolved else []), err
+
+    resolved, _ = resolve_repo_for_issue(
+        config=config,
+        channel_id=channel_id,
+        channel_name=channel_name,
+        repo=None,
+        parent_channel_id=parent_channel_id,
+        parent_channel_name=parent_channel_name,
+    )
+    if resolved:
+        return [resolved], None
+
+    github_cfg = cfg_get(config, "github") if config else None
+    repo_filter = cfg_get(github_cfg, "repos") if github_cfg else None
+    configured = [
+        r for r in get_configured_repo_names(config) if is_repo_allowed(repo_filter, r)
+    ]
+    if not configured:
+        return [], "❌ No repositories configured in Gitcord."
+    return configured[:_MAX_NEWCOMER_SCAN_REPOS], None
+
+
+def collect_good_first_issues(
+    github_adapter: Any,
+    org: str,
+    repos: Sequence[str],
+    *,
+    label: str | None = None,
+    limit: int = 10,
+) -> tuple[list[tuple[str, dict]], list[str]]:
+    """Fetch open, unassigned newcomer issues across ``repos``.
+
+    When ``label`` is omitted, queries each label in ``DEFAULT_NEWCOMER_LABELS``
+    (OR semantics) and deduplicates by ``(repo, number)``.
+    Returns ``(items, failed_repos)`` sorted newest-first up to ``limit``.
+    """
+    list_issues = getattr(github_adapter, "list_repo_open_issues", None)
+    if not callable(list_issues):
+        raise TypeError("GitHub adapter does not support list_repo_open_issues")
+
+    n = clamp_issue_limit(limit)
+    normalized = normalize_issue_labels(label)
+    label_queries: tuple[str, ...] = (
+        (normalized,) if normalized else DEFAULT_NEWCOMER_LABELS
+    )
+
+    seen: set[tuple[str, Any]] = set()
+    collected: list[tuple[str, dict]] = []
+    failed_repos: list[str] = []
+
+    for repo_name in repos:
+        repo_failed = False
+        for lbl in label_queries:
+            try:
+                raw = list_issues(org, repo_name, n, labels=lbl, unassigned=True)
+            except Exception:
+                repo_failed = True
+                continue
+            if raw is None:
+                repo_failed = True
+                continue
+            for item in filter_unassigned_open_issues(raw, limit=n):
+                key = (repo_name.lower(), item.get("number"))
+                if key not in seen:
+                    seen.add(key)
+                    collected.append((repo_name, item))
+        if repo_failed and not any(r.lower() == repo_name.lower() for r, _ in collected):
+            failed_repos.append(repo_name)
+
+    collected.sort(
+        key=lambda pair: (str(pair[1].get("created_at") or ""), int(pair[1].get("number") or 0)),
+        reverse=True,
+    )
+    return collected[:n], failed_repos
+
+
+def format_good_first_issue_messages(
+    items: Sequence[tuple[str, dict]],
+    org: str,
+    *,
+    repos: Sequence[str],
+    label: str | None = None,
+    limit: int = 10,
+    storage: Any = None,
+) -> list[str]:
+    """Format newcomer-friendly open unassigned issues into Discord-sized messages."""
+    n = clamp_issue_limit(limit)
+    normalized = normalize_issue_labels(label)
+    label_desc = (
+        f"**{normalized[:_MAX_LABEL_DISPLAY_CHARS]}**"
+        if normalized
+        else " or ".join(f"`{lbl}`" for lbl in DEFAULT_NEWCOMER_LABELS)
+    )
+    scope_desc = f"**{repos[0]}**" if len(repos) == 1 else f"**{len(repos)} repositories**"
+
+    if not items:
+        return [
+            f"🌱 No open, unassigned issues found in {scope_desc} with {label_desc}."
+        ]
+
+    header = (
+        f"🌱 **Good First Issues** in {scope_desc} — "
+        f"{len(items)} unassigned (limit {n}, filter: {label_desc})"
+    )
+    lines = [header, ""]
+    github_to_discord = _build_github_to_discord_map(storage)
+    show_repo_prefix = len(repos) > 1
+
+    for repo_name, issue in items:
+        entry = format_single_issue_entry(
+            issue,
+            org=org,
+            repo=repo_name,
+            storage=storage,
+            github_to_discord=github_to_discord,
+        )
+        if show_repo_prefix and entry:
+            entry[0] = entry[0].replace("• [", f"• **{repo_name}** [", 1)
+        lines.extend(entry)
+        lines.append("")
+
+    while lines and lines[-1] == "":
+        lines.pop()
+
+    return _chunk_message_lines(lines, max_chars=_MAX_MESSAGE_CHARS)
