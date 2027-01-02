@@ -45,13 +45,17 @@ class GitHubPlanWriter:
             if skip_reason:
                 self._log_plan(plan, result=skip_reason)
                 continue
+            repo = plan.repo.strip()
+            if not repo:
+                self._log_plan(plan, result="skipped (empty repo)")
+                continue
             assignee = plan.assignee.strip()
             if not assignee:
                 self._log_plan(plan, result="skipped (empty assignee)")
                 continue
             # GitHub logins and repo names are case-insensitive.
             dedupe_key = (
-                plan.repo.strip().lower(),
+                repo.lower(),
                 plan.target_type,
                 plan.target_number,
                 plan.action,
@@ -65,19 +69,31 @@ class GitHubPlanWriter:
                 self._log_plan(plan, result="skipped (author)")
                 continue
             seen.add(dedupe_key)
-            self._apply_plan(plan, assignee=assignee)
+            self._apply_plan(plan, repo=repo, assignee=assignee)
 
-    def _apply_plan(self, plan: GitHubAssignmentPlan, assignee: str | None = None) -> None:
+    def _apply_plan(
+        self,
+        plan: GitHubAssignmentPlan,
+        repo: str | None = None,
+        assignee: str | None = None,
+    ) -> None:
+        normalized_repo = (plan.repo if repo is None else repo).strip()
+        if not normalized_repo:
+            self._log_plan(plan, result="skipped (empty repo)")
+            return
         normalized_assignee = (plan.assignee if assignee is None else assignee).strip()
         if not normalized_assignee:
             self._log_plan(plan, result="skipped (empty assignee)")
             return
         if plan.action == "assign":
-            path = f"/repos/{self._org}/{plan.repo}/issues/{plan.target_number}/assignees"
+            path = f"/repos/{self._org}/{normalized_repo}/issues/{plan.target_number}/assignees"
             payload = {"assignees": [normalized_assignee]}
             response_key = "assignees"
         elif plan.action == "request_review":
-            path = f"/repos/{self._org}/{plan.repo}/pulls/{plan.target_number}/requested_reviewers"
+            path = (
+                f"/repos/{self._org}/{normalized_repo}/pulls/"
+                f"{plan.target_number}/requested_reviewers"
+            )
             payload = {"reviewers": [normalized_assignee]}
             response_key = "requested_reviewers"
         else:
