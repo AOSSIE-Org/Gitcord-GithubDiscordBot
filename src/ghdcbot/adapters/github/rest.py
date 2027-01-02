@@ -2855,20 +2855,21 @@ class GitHubRestAdapter:
         issue_number = issue.get("number")
         if not issue_number:
             return
-        active_assignees: list[str] = []
+        active_assignees: dict[str, str] = {}
         for event in timeline_events:
             event_type = event.get("event")
             assignee = event.get("assignee") if isinstance(event.get("assignee"), dict) else None
-            assignee_login = assignee.get("login") if assignee else None
+            raw_login = assignee.get("login") if assignee else None
+            assignee_login = raw_login.strip() if isinstance(raw_login, str) else ""
 
             if event_type == "assigned":
-                if assignee_login and assignee_login not in active_assignees:
-                    active_assignees.append(assignee_login)
+                if assignee_login:
+                    active_assignees[assignee_login.lower()] = assignee_login
                 continue
 
             if event_type == "unassigned":
                 if assignee_login:
-                    active_assignees = [login for login in active_assignees if login != assignee_login]
+                    active_assignees.pop(assignee_login.lower(), None)
                 continue
 
             if event_type != "reopened":
@@ -2879,13 +2880,16 @@ class GitHubRestAdapter:
                 continue
 
             # Resolve assignees from timeline-derived state around reopen (not current issue snapshot).
-            assignees_to_notify = list(active_assignees) if active_assignees else (
-                [assignee_login] if assignee_login else []
+            assignees_to_notify = (
+                list(active_assignees.values())
+                if active_assignees
+                else ([assignee_login] if assignee_login else [])
             )
             if not assignees_to_notify:
                 # Still emit one reopen for channel lifecycle; DM is skipped (no assignee).
                 payload = _issue_payload(issue)
                 payload["reopened_at"] = event.get("created_at")
+                payload["channel_only"] = True
                 actor = event.get("actor") if isinstance(event.get("actor"), dict) else None
                 known_actor = ((actor.get("login") if actor else None) or "").strip()
                 actor_login = known_actor or "unknown"
