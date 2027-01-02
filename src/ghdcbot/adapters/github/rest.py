@@ -895,7 +895,7 @@ class GitHubRestAdapter:
         """Fetch PRs by author in a repo with title and body for inactivity checks.
 
         Returns list[dict] with 'number', 'title', 'body', 'created_at', 'updated_at',
-        or None if GitHub search fails or reports incomplete results (to prevent 
+        or None if GitHub search fails or reports incomplete results (to prevent
         false-positive inactivity flags).
         """
         author = (github_user or "").strip()
