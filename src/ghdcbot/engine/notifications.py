@@ -1471,15 +1471,18 @@ def _suppress_discord_embed(url: str) -> str:
     return f"<{text}>"
 
 
-def _sanitize_discord_title(title: str) -> str:
+def _sanitize_discord_title(title: str, limit: int = 100) -> str:
     """Escape markdown link delimiters and neutralize mention tokens in titles.
 
     Used for PR and issue channel titles. Neutralizes ``@everyone`` / ``@here`` and
     structured Discord mentions (``<@…>``, ``<@!…>``, ``<@&…>``, ``<#…>``) so
     attacker-controlled titles cannot ping users/roles/channels. Trusted author /
     assignee ``<@id>`` lines are built separately and are not passed through here.
+
+    ``limit`` caps the raw title before escaping. Callers that render into a longer
+    embed field pass their own cap; escaping can make the result exceed it.
     """
-    text = (title or "Untitled")[:100]
+    text = (title or "Untitled")[:limit]
     text = text.replace("\\", "\\\\")
     for ch in ("[", "]", "(", ")"):
         text = text.replace(ch, f"\\{ch}")
