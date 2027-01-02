@@ -24,9 +24,9 @@ _lifecycle_lock = threading.Lock()
 # Consume a whole URL or qualified reference so its fragment or suffix cannot
 # be matched again as a bare #number for the current repository.
 _PR_ISSUE_REFERENCE = re.compile(
-    r"(?<![\w./#-])(?:"
+    r"(?<![A-Za-z0-9.#])(?:"
     r"""(?P<url>https?://[^\s<>()\[\]`"'*]+)"""
-    r"|(?P<slug>[\w.-]+/[\w.-]+)?#(?P<number>[0-9]+)\b"
+    r"|(?P<slug>[A-Za-z0-9][\w.-]*/[\w.-]+)?#(?P<number>[0-9]+)(?![A-Za-z0-9])"
     r")",
     re.IGNORECASE,
 )
@@ -210,18 +210,28 @@ def build_unassign_dm_message(
 def _references_issue(text: str, owner: str, repo: str, issue_number: int) -> bool:
     """Match local #N, owner/repo#N, or an exact GitHub issue URL."""
     target = f"{owner}/{repo}".lower()
+    previous_local_end = -1
     for match in _PR_ISSUE_REFERENCE.finditer(text):
+        # A separator is valid after another #N, but not inside a path or URL.
+        if (
+            match.start()
+            and text[match.start() - 1] in "/-"
+            and previous_local_end != match.start() - 1
+        ):
+            continue
         if url := match["url"]:
-            parsed = parse_issue_url(url.rstrip(".,:;!?"))
+            parsed = parse_issue_url(url.rstrip(".,:;!?_"))
             if parsed is None:
                 continue
             ref_owner, ref_repo, number = parsed
             if number == issue_number and f"{ref_owner}/{ref_repo}".lower() == target:
                 return True
-        elif match["number"] == str(issue_number) and (
-            not match["slug"] or match["slug"].lower() == target
-        ):
-            return True
+        else:
+            previous_local_end = match.end()
+            if match["number"] == str(issue_number) and (
+                not match["slug"] or match["slug"].lower() == target
+            ):
+                return True
     return False
 
 
