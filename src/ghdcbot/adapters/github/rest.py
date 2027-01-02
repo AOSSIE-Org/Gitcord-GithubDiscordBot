@@ -935,6 +935,11 @@ class GitHubRestAdapter:
             )
             if payload is None:
                 return None
+
+              if payload.get("incomplete_results") is True:
+                  logger.warning("GitHub search returned incomplete results")
+                  return None
+            
             items = payload.get("items")
             if not isinstance(items, list):
                 return None
