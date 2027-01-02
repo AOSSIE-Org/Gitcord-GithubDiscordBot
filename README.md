@@ -315,6 +315,61 @@ By default, automated review planning uses legacy round-robin (`assignments.work
 2. **Workload definition**: Load counts each reviewer's current open-PR `requested_reviewers` entries across scanned repositories plus plans made in the same run (submitted-but-unfinished reviews and team review requests are not counted; draft PRs and PRs that already have `requested_reviewers` or `requested_teams` are skipped).
 3. **Fail-closed safety**: If the OOO lookup, verified identity lookup, or open-PR listing fails or is incomplete during a run, review planning is suppressed for that run (logged as a warning; recorded under `review_planning_suppressed_reasons` in `audit.json` in `dry-run`/`observer` modes, and in `<data_dir>/audit_events.jsonl` in `active` mode with SQLite storage) rather than falling back to unguarded assignment.
 
+### Automatic issue assignment and time off
+
+Set `assignments.respect_ooo_for_issues: true` to skip people with an active `/ooo`
+window when rotating new issues among eligible role members. The default is `false`.
+This setting is independent of review routing. Existing assignments and manual
+`/assign-issue` requests stay unchanged. If everyone is away, issues stay unassigned.
+People rejoin the rotation on the next sync after their window expires or they clear it.
+
+Test in dry-run mode first. If the availability lookup is unavailable or the verified
+identity lookup fails, Gitcord skips automatic issue assignments for that sync.
+With SQLite, check `audit_events.jsonl` for `issue_planning_suppressed` and its
+lookup failure codes. The event does not include personal OOO reasons.
+
+### Workload-aware automatic issue assignment (optional)
+
+Set `assignments.workload_aware_issue_assignment: true` to assign new issues to the
+eligible contributor with the fewest assigned open issues. It defaults to `false`,
+preserving the existing round-robin strategy. Start in `runtime.mode: "dry-run"`.
+
+```yaml
+assignments:
+  workload_aware_issue_assignment: true
+  respect_ooo_for_issues: true  # Optional OOO eligibility filter, independent of workload
+```
+
+Eligibility still comes from `assignments.issue_assignees`. Workload counts each
+open issue once per assignee across the repositories selected by `github.repos`,
+using the issue snapshot already fetched by sync. Usernames are compared
+case-insensitively. Overlapping pages are deduplicated by normalized repository name
+and issue number before counting or planning, including during fallback. If any
+copy has assignees, that issue is not a new assignment target; it counts once toward
+each observed assignee's workload. Ties use normalized GitHub login order, and each
+planned assignment immediately increases the count for subsequent selections in that run.
+The next sync reads the actual GitHub assignments again; dry-run plans do not
+accumulate workload. This balances current open-issue counts, not issue complexity
+or historical assignment totals. Existing assignments, manual `/assign-issue`, and
+PR review routing are unchanged. Workload counting needs no additional GitHub requests
+or storage schema changes.
+
+If repository discovery or any issue-listing page is incomplete, Gitcord falls back
+to the existing round-robin strategy for the issues it did fetch. Readers that cannot
+report listing completeness also use this fallback. Configured OOO exclusions still
+apply, and an OOO or identity lookup failure still suppresses issue planning when
+`respect_ooo_for_issues` is enabled. An incomplete PR listing alone does not trigger
+the issue fallback. Missing issues in an incomplete snapshot remain tracked for
+inactivity unless a separate issue lookup confirms closure; stale success flags from
+an earlier scan cannot establish that an issue is closed.
+
+Inspect `github_assignment_plans[].source` in `<data_dir>/reports/audit.json` for
+`selection_strategy`, the pre-assignment `active_issue_load` when workload balancing
+is used, or `fallback_reason: "issue_listing_incomplete"`. The
+`issue_assignment_planning` audit event records the strategy, planned count, and any
+fallback reason in SQLite / `audit_events.jsonl`, including runs with no plans.
+Suppressed runs retain the separate `issue_planning_suppressed` event.
+
 ### Sync (mentor-only)
 
 - `/sync` - Manually sync GitHub events and send notifications

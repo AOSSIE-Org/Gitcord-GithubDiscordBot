@@ -320,8 +320,13 @@ def run_issue_inactivity_lifecycle(
     now: datetime | None = None,
     open_issues: Iterable[dict] | None = None,
     mentor_github_users: set[str] | None = None,
+    open_issues_incomplete: bool = False,
 ) -> None:
-    """Scan assigned open issues and run 2-stage inactivity check-in and escalation."""
+    """Scan assigned open issues and run 2-stage inactivity check-in and escalation.
+
+    An incomplete snapshot cannot establish closure by an issue's absence, even if
+    the reader still reports a successful repository listing from an earlier run.
+    """
     if not getattr(config, "issue_inactivity_reminders", False):
         return
 
@@ -496,7 +501,8 @@ def run_issue_inactivity_lifecycle(
                     # only mark resolved when the repository's open issues were listed
                     # successfully, or confirm closure via get_issue.
                     listing_failed = (
-                        t_repo in failed_repos
+                        open_issues_incomplete
+                        or t_repo in failed_repos
                         or (successful_repos is not None and t_repo not in successful_repos)
                     )
                     confirmed_closed = False

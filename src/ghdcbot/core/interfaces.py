@@ -26,7 +26,12 @@ class GitHubReader(Protocol):
         """
 
     def list_open_issues(self) -> Iterable[dict]:
-        """Yield open issues with metadata needed for assignment."""
+        """Yield open issues with metadata needed for assignment.
+
+        Readers may also implement ``list_open_issues_with_status()`` returning
+        ``(issues, incomplete, incomplete_repos)`` for workload-aware assignment.
+        Without completeness support, planning falls back to round-robin.
+        """
 
     def list_open_pull_requests(self) -> Iterable[dict]:
         """Yield open PRs with metadata needed for review assignment."""
