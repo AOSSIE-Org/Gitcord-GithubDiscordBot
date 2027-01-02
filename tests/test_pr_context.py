@@ -556,3 +556,89 @@ def test_fetch_pr_context_and_embed_preserve_unavailable_reviews() -> None:
     )
     checks_field = next(f for f in embed["fields"] if f["name"] == "Checks")
     assert "Unavailable" in checks_field["value"]
+
+
+def test_build_pr_embed_escapes_masked_link_in_title() -> None:
+    """A PR title cannot inject a masked link or a mention into the preview embed."""
+    pr = {
+        "title": "[Re-verify](https://evil.example) @everyone",
+        "state": "open",
+        "draft": False,
+        "mergeable": True,
+        "user": {"login": "testuser"},
+        "assignees": [],
+        "requested_reviewers": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "html_url": "https://github.com/owner/repo/pull/123",
+        "head": {"sha": "abc123"},
+    }
+
+    embed = build_pr_embed(
+        pr=pr,
+        owner="owner",
+        repo="repo",
+        reviews=[],
+        ci_status="unknown",
+        last_commit_time=None,
+    )
+
+    title = next(f for f in embed["fields"] if f["name"] == "Title")["value"]
+    assert "[Re-verify](https://evil.example)" not in title
+    assert r"\[Re-verify\]\(https://evil.example\)" in title
+    assert "@everyone" not in title
+
+
+def test_build_pr_embed_keeps_full_title_length() -> None:
+    """Escaping keeps the 256-character room the field had before the fix."""
+    pr = {
+        "title": "a" * 300,
+        "state": "open",
+        "draft": False,
+        "mergeable": True,
+        "user": {"login": "testuser"},
+        "assignees": [],
+        "requested_reviewers": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "html_url": "https://github.com/owner/repo/pull/123",
+        "head": {"sha": "abc123"},
+    }
+
+    embed = build_pr_embed(
+        pr=pr,
+        owner="owner",
+        repo="repo",
+        reviews=[],
+        ci_status="unknown",
+        last_commit_time=None,
+    )
+
+    title = next(f for f in embed["fields"] if f["name"] == "Title")["value"]
+    assert title == "a" * 256
+
+
+def test_build_pr_embed_handles_null_title() -> None:
+    """A PR payload with a null title renders instead of raising."""
+    pr = {
+        "title": None,
+        "state": "open",
+        "draft": False,
+        "mergeable": True,
+        "user": {"login": "testuser"},
+        "assignees": [],
+        "requested_reviewers": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "html_url": "https://github.com/owner/repo/pull/123",
+        "head": {"sha": "abc123"},
+    }
+
+    embed = build_pr_embed(
+        pr=pr,
+        owner="owner",
+        repo="repo",
+        reviews=[],
+        ci_status="unknown",
+        last_commit_time=None,
+    )
+
+    title = next(f for f in embed["fields"] if f["name"] == "Title")["value"]
+    assert title == "Untitled"
