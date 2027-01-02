@@ -80,6 +80,41 @@ def format_ooo_status_message(record: dict | None) -> str:
     return msg
 
 
+def format_ooo_list_message(
+    records: list[dict] | tuple[dict, ...],
+    *,
+    limit: int = 3900,
+) -> str:
+    """Format active OOO contributor records for ``/ooo list`` (stays within embed limit)."""
+    if not records:
+        return "No contributors are currently marked out of office."
+
+    lines: list[str] = []
+    budget = max(1, limit) - len("\n…and 9999 more")
+    used = 0
+    for idx, record in enumerate(records):
+        discord_id = str(record.get("discord_user_id") or "").strip()
+        github_user = str(record.get("github_user") or "").strip()
+        until = str(record.get("unavailable_until") or "")[:16].replace("T", " ")
+        mention = f"<@{discord_id}>" if discord_id else "unknown"
+        gh_part = f" (`{github_user}`)" if github_user else ""
+        until_part = f"`{until} UTC`" if until else "`unknown`"
+        entry = f"• {mention}{gh_part} - until {until_part}"
+        reason = sanitize_ooo_reason(record.get("reason"))
+        if reason:
+            entry += f"\n  Reason: {reason}"
+
+        cost = len(entry) + (1 if lines else 0)
+        if lines and used + cost > budget:
+            remaining = len(records) - idx
+            lines.append(f"…and {remaining} more")
+            break
+        lines.append(entry)
+        used += cost
+
+    return "\n".join(lines)
+
+
 def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)

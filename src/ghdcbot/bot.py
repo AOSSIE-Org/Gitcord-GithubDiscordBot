@@ -93,6 +93,7 @@ from ghdcbot.engine.repo_health import (
     format_repo_health_embed,
 )
 from ghdcbot.engine.availability import (
+    format_ooo_list_message,
     format_ooo_status_message,
     parse_ooo_duration,
     sanitize_ooo_reason,
@@ -2695,6 +2696,42 @@ def run_bot(config_path: str) -> None:
         await interaction.followup.send(
             f"{format_ooo_status_message(record)}{routing_note}", ephemeral=True
         )
+
+    @ooo_group.command(
+        name="list", description="List all contributors currently marked out of office"
+    )
+    async def ooo_list_cmd(interaction: discord.Interaction) -> None:
+        rule = permission_rule_name(config, "ooo-list", "sync")
+        if not slash_command_allowed(interaction, config, rule):
+            await interaction.response.send_message(
+                format_slash_command_permission_denied(config, "ooo list", rule_name=rule),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            records = await asyncio.to_thread(storage.list_active_ooo_contributors)
+        except Exception:
+            logger.exception("Failed to list active OOO contributors")
+            await interaction.followup.send(
+                "❌ Could not load out-of-office contributors. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        description = format_ooo_list_message(records)
+        embed = discord.Embed(
+            title=f"Out-of-office contributors ({len(records)})",
+            description=description,
+            color=0x2F81F7,
+        )
+        routing_enabled = bool(
+            getattr(getattr(config, "assignments", None), "workload_aware_review_routing", False)
+        )
+        if records and not routing_enabled:
+            embed.set_footer(
+                text="Automatic OOO exclusion is disabled (assignments.workload_aware_review_routing: false)."
+            )
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     tree.add_command(ooo_group, guild=discord.Object(id=guild_id))
 
