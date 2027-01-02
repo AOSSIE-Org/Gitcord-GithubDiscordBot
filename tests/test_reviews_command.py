@@ -584,11 +584,12 @@ async def test_reviews_command_shows_incomplete_warning(repo: str | None) -> Non
     embed = interaction.followup.send.call_args[1].get("embed")
     assert embed is not None
     assert embed.color.value == 0xFEE75C  # Yellow warning
-    assert "reached the GitHub API limit" in embed.description
     if repo:
-        assert "Results for `Gitcord` are incomplete" in embed.description
+        assert "Results for `Gitcord` may be incomplete" in embed.description
+        assert "limit" not in embed.description.lower()
         assert "specify the `repo`" not in embed.description
     else:
+        assert "reached the GitHub API limit" in embed.description
         assert "specify the `repo`" in embed.description
 
 

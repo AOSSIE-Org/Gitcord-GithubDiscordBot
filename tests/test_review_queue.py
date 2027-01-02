@@ -396,7 +396,8 @@ def test_incomplete_review_queue_for_selected_repo() -> None:
             incomplete=True,
         )
         assert "⚠️" in embed["description"]
-        assert "`Gitcord`" in embed["description"]
+        assert "Results for `Gitcord` may be incomplete" in embed["description"]
+        assert "limit" not in embed["description"].lower()
         assert "All caught up" not in embed["description"]
         assert "specify the `repo`" not in embed["description"]
         assert "narrow by repo" not in embed["description"]

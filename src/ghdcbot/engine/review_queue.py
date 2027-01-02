@@ -86,18 +86,17 @@ def build_review_queue_embed(
     """
     now = _ensure_utc(now)
 
+    repo_warning = f"Results for `{repo}` may be incomplete." if repo and incomplete else ""
     if not reviews:
         if incomplete:
-            guidance = (
-                f"Results for `{repo}` are incomplete. Please try again later."
-                if repo
-                else "Please specify the `repo` parameter to inspect a specific repository."
-            )
             return {
                 "title": "📋 Pending Review Requests",
                 "description": (
-                    f"⚠️ Search reached the GitHub API limit without completing all matches for "
-                    f"{target_mention} (`{github_user}`). {guidance}"
+                    f"⚠️ {repo_warning} Please retry the search for {target_mention} (`{github_user}`) later."
+                    if repo_warning
+                    else f"⚠️ Search reached the GitHub API limit without completing all matches for "
+                    f"{target_mention} (`{github_user}`). "
+                    "Please specify the `repo` parameter to inspect a specific repository."
                 ),
                 "color": 0xFEE75C,  # Yellow warning
                 "footer": {"text": f"Organization: {org} • /reviews"},
@@ -154,8 +153,8 @@ def build_review_queue_embed(
     incomplete_notice = ""
     if incomplete:
         incomplete_notice = (
-            f"⚠️ *Search limit reached; results for `{repo}` may be partial.*\n"
-            if repo
+            f"⚠️ *{repo_warning}*\n"
+            if repo_warning
             else "⚠️ *Search limit reached; results may be partial (narrow by repo).*\n"
         )
     description = (
