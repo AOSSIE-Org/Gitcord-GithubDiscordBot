@@ -158,6 +158,30 @@ class TestXProfileValidator:
         with pytest.raises(ValueError):
             XProfile(username=raw)
 
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "https://user:pass@x.com/alice",
+            "https://x.com/alice;param",
+            "https://x.com/al\nice",
+            "https://x.com:99999/alice",
+        ],
+    )
+    def test_reject_malformed_or_disallowed_url_parts(self, raw):
+        """Should route X URLs through _parse_http_url checks."""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate(raw)
+
+    @pytest.mark.parametrize("raw", ["üser", "\u212auser", "user²"])
+    def test_reject_non_ascii_usernames_before_lowercasing(self, raw):
+        """Should reject non-ASCII usernames including Kelvin sign in validator and model."""
+        validator = XProfileValidator()
+        with pytest.raises(ValueError):
+            validator.validate(raw)
+        with pytest.raises(ValueError):
+            XProfile(username=raw)
+
 
 class TestLinkedInProfileValidator:
     """Tests for LinkedIn profile validator"""
