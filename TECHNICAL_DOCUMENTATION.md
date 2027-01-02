@@ -595,7 +595,7 @@ When `discord.pr_preview_channels` is configured, the bot monitors those channel
 - Last commit time (relative: "2 hours ago")
 - Mentor signal (ready/needs_review/blocked)
 
-Both PR previews and `/pr-status` report failing CI if any check concludes with `failure` or `timed_out`, even when other checks pass.
+Both PR previews and `/pr-status` report failing CI if any check concludes with `failure`, `timed_out` or `action_required`, even when other checks pass. A `cancelled` check also counts as failing unless a newer run of the same check replaced it.
 
 ### 4.5 Role Automation
 

@@ -337,6 +337,47 @@ class TestFetchPRHealth:
         assert health.ci_status == "failing"
         assert health.health_indicator == "blocked"
 
+    @pytest.mark.parametrize("conclusion", ["cancelled", "action_required"])
+    def test_unfinished_check_blocks_approved_pr(self, conclusion: str) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_review_threads.return_value = []
+        adapter.get_pull_request_check_runs.return_value = [
+            {"name": "lint", "status": "completed", "conclusion": "success"},
+            {"name": "tests", "status": "completed", "conclusion": conclusion},
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+
+        assert health is not None
+        assert health.ci_status == "failing"
+        assert health.health_indicator == "blocked"
+
+    def test_replaced_cancelled_check_does_not_block_approved_pr(self) -> None:
+        adapter = MagicMock()
+        adapter.get_pull_request.return_value = _make_pr_data()
+        adapter.get_pull_request_reviews.return_value = [{"state": "APPROVED"}]
+        adapter.get_pull_request_review_threads.return_value = []
+        adapter.get_pull_request_check_runs.return_value = [
+            {
+                "name": "sync-labels",
+                "status": "completed",
+                "conclusion": conclusion,
+                "started_at": started_at,
+            }
+            for conclusion, started_at in (
+                ("success", "2027-01-01T10:05:00Z"),
+                ("cancelled", "2027-01-01T10:00:00Z"),
+            )
+        ]
+
+        health = fetch_pr_health(adapter, "org", "my-repo", 7)
+
+        assert health is not None
+        assert health.ci_status == "passing"
+        assert health.health_indicator == "safe_to_merge"
+
     def test_not_found(self) -> None:
         """PR not found returns None."""
         adapter = MagicMock()

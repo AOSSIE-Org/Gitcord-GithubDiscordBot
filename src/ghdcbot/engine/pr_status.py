@@ -14,7 +14,7 @@ from typing import Any
 
 from ghdcbot.config.access import cfg_get
 from ghdcbot.engine.notifications import _sanitize_discord_title, is_completed_checklist_only
-from ghdcbot.engine.pr_context import current_review_states
+from ghdcbot.engine.pr_context import current_review_states, has_failed_check
 
 logger = logging.getLogger(__name__)
 
@@ -951,7 +951,7 @@ def _compute_ci_status(check_runs: list[dict]) -> str:
     conclusions = [(cr.get("conclusion") or "").lower() for cr in check_runs]
     statuses = [(cr.get("status") or "").lower() for cr in check_runs]
 
-    if any(c in ("failure", "timed_out") for c in conclusions):
+    if has_failed_check(check_runs):
         return "failing"
     if any(s in ("in_progress", "queued", "waiting", "requested", "pending") for s in statuses):
         return "pending"
