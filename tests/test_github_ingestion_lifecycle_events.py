@@ -1103,3 +1103,55 @@ def test_pr_review_requested_only_suppressed_by_verdict_reviews(
     )
     review_req_events = [e for e in events if e.event_type == "pr_review_requested"]
     assert len(review_req_events) == expected_count
+
+
+def test_issue_reopened_tracks_assignees_case_insensitively() -> None:
+    adapter = GitHubRestAdapter(token="t", org="org", api_base="https://github.com")
+    since = datetime.fromisoformat("2026-12-28T00:00:00+00:00")
+    issue = {
+        "number": 42,
+        "title": "Test issue",
+        "html_url": "https://github.com/org/repo/issues/42",
+        "user": {"login": "author"},
+    }
+    timeline = [
+        {
+            "event": "assigned",
+            "created_at": "2026-12-28T10:00:00Z",
+            "assignee": {"login": "Alice"},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "unassigned",
+            "created_at": "2026-12-28T11:00:00Z",
+            "assignee": {"login": "alice"},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "assigned",
+            "created_at": "2026-12-28T12:00:00Z",
+            "assignee": {"login": "Bob"},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "assigned",
+            "created_at": "2026-12-28T12:30:00Z",
+            "assignee": {"login": "bob"},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "closed",
+            "created_at": "2026-12-28T13:00:00Z",
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "reopened",
+            "created_at": "2026-12-29T00:00:00Z",
+            "actor": {"login": "maintainer"},
+        },
+    ]
+    events = list(adapter._issue_reopened_events("org", "repo", issue, since, timeline))
+    assert len(events) == 1
+    assert events[0].event_type == "issue_reopened"
+    assert events[0].github_user == "bob"
+    assert events[0].payload.get("assignee") == "bob"
