@@ -302,6 +302,26 @@ class GitHubRestAdapter:
         for repo in self._list_repos():
             yield from self._list_repo_open_issues(repo)
 
+    def list_open_issues_with_status(self) -> tuple[list[dict], bool, frozenset[str]]:
+        """Return (issues, incomplete, failed repos) from one workload snapshot.
+
+        Completeness is call-local, including repository discovery. Keep the legacy
+        success/failure sets for inactivity tracking, but do not use them to decide
+        whether this snapshot can be used for workload balancing.
+        """
+        repos, discovery_incomplete = self._list_repos_with_status()
+        issues: list[dict] = []
+        successful: set[str] = set()
+        failed: set[str] = set()
+        for repo in repos:
+            repo_issues, incomplete = self._list_repo_open_issues_with_status(repo)
+            issues.extend(repo_issues)
+            (failed if incomplete else successful).add(repo["name"])
+        self._successful_issue_listing_repos = successful
+        self._failed_issue_listing_repos = failed
+        incomplete_repos = failed | ({"*"} if discovery_incomplete else set())
+        return issues, bool(incomplete_repos), frozenset(incomplete_repos)
+
     def get_successful_issue_listing_repos(self) -> set[str]:
         """Return repository names whose open issues were listed successfully."""
         return set(getattr(self, "_successful_issue_listing_repos", set()))
@@ -2917,9 +2937,22 @@ class GitHubRestAdapter:
                 )
 
     def _list_repo_open_issues(self, repo: dict) -> Iterable[dict]:
+        issues, incomplete = self._list_repo_open_issues_with_status(repo)
+        repo_name = repo["name"]
+        if incomplete:
+            self._successful_issue_listing_repos.discard(repo_name)
+            self._failed_issue_listing_repos.add(repo_name)
+        else:
+            self._successful_issue_listing_repos.add(repo_name)
+            self._failed_issue_listing_repos.discard(repo_name)
+        return issues
+
+    def _list_repo_open_issues_with_status(self, repo: dict) -> tuple[list[dict], bool]:
         owner = repo["owner"]["login"]
         repo_name = repo["name"]
         params = {"state": "open", "per_page": 100}
+        issues: list[dict] = []
+        incomplete = False
         try:
             for page in self._paginate(
                 f"/repos/{owner}/{repo_name}/issues", params=params, raise_on_error=True
@@ -2928,7 +2961,7 @@ class GitHubRestAdapter:
                     if "pull_request" in issue:
                         continue
                     # Include assignees and metadata for planning and inactivity tracking
-                    yield {
+                    issues.append({
                         "repo": repo["name"],
                         "number": issue["number"],
                         "title": issue.get("title", ""),
@@ -2936,21 +2969,15 @@ class GitHubRestAdapter:
                         "created_at": issue.get("created_at"),
                         "updated_at": issue.get("updated_at"),
                         "html_url": issue.get("html_url"),
-                    }
-            if hasattr(self, "_successful_issue_listing_repos"):
-                self._successful_issue_listing_repos.add(repo_name)
-            if hasattr(self, "_failed_issue_listing_repos"):
-                self._failed_issue_listing_repos.discard(repo_name)
+                    })
         except Exception:
+            incomplete = True
             self._logger.warning(
                 "Failed to list open issues for repository",
                 extra={"repo": repo_name, "owner": owner},
                 exc_info=True,
             )
-            if hasattr(self, "_successful_issue_listing_repos"):
-                self._successful_issue_listing_repos.discard(repo_name)
-            if hasattr(self, "_failed_issue_listing_repos"):
-                self._failed_issue_listing_repos.add(repo_name)
+        return issues, incomplete
 
     def _list_repo_open_prs_with_status(self, repo: dict) -> tuple[list[dict], bool]:
         owner = repo["owner"]["login"]

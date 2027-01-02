@@ -375,6 +375,8 @@ def plan_github_assignments(
     ooo_github_users: Iterable[str] | None = None,
     existing_review_loads: dict[str, int] | None = None,
     respect_ooo_for_issues: bool = False,
+    workload_aware_issue_assignment: bool = False,
+    issue_listing_incomplete: bool = False,
 ) -> list[GitHubAssignmentPlan]:
     """Compute GitHub assignment plans from role-based eligibility."""
     issue_candidates = _eligible_users(role_to_github_users, issue_roles)
@@ -386,11 +388,19 @@ def plan_github_assignments(
         ooo_github_users = away
         issue_candidates = _available_issue_candidates(issue_candidates, away)
         # Existing assignments must not consume a turn in the available rotation.
-        issues = [issue for issue in issues if not issue.get("assignees")]
+        if not workload_aware_issue_assignment or issue_listing_incomplete:
+            issues = [issue for issue in issues if not issue.get("assignees")]
     review_candidates = _eligible_users(role_to_github_users, review_roles)
 
     plans: list[GitHubAssignmentPlan] = []
-    plans.extend(_plan_issue_assignments(issues, issue_candidates))
+    plans.extend(
+        _plan_issue_assignments(
+            issues,
+            issue_candidates,
+            workload_aware=workload_aware_issue_assignment,
+            issue_listing_incomplete=issue_listing_incomplete,
+        )
+    )
     plans.extend(
         _plan_review_requests(
             pull_requests,
@@ -406,11 +416,40 @@ def plan_github_assignments(
 
 
 def _plan_issue_assignments(
-    issues: Iterable[dict], candidates: list[str]
+    issues: Iterable[dict],
+    candidates: list[str],
+    *,
+    workload_aware: bool = False,
+    issue_listing_incomplete: bool = False,
 ) -> list[GitHubAssignmentPlan]:
     if not candidates:
         return []
 
+    if workload_aware and not issue_listing_incomplete:
+        return [
+            GitHubAssignmentPlan(
+                repo=issue["repo"],
+                target_number=issue["number"],
+                target_type="issue",
+                assignee=assignee,
+                action="assign",
+                reason="Workload-aware role-based issue assignment",
+                source={
+                    "eligible_role_users": candidates,
+                    "selection_strategy": "workload_aware",
+                    "load_metric": "open_issue_assignees_plus_run_plans",
+                    "active_issue_load": prior_load,
+                },
+            )
+            for issue, assignee, prior_load in _select_workload_issue_assignments(issues, candidates)
+        ]
+
+    source: dict[str, Any] = {"eligible_role_users": candidates}
+    if workload_aware and issue_listing_incomplete:
+        source.update({
+            "selection_strategy": "round_robin",
+            "fallback_reason": "issue_listing_incomplete",
+        })
     plans: list[GitHubAssignmentPlan] = []
     for idx, issue in enumerate(sorted(issues, key=_stable_issue_key)):
         # Skip issues that already have assignees (don't overwrite existing assignments)
@@ -426,10 +465,46 @@ def _plan_issue_assignments(
                 assignee=assignee,
                 action="assign",
                 reason="Role-based issue assignment",
-                source={"eligible_role_users": candidates},
+                source=source.copy(),
             )
         )
     return plans
+
+
+def _select_workload_issue_assignments(
+    issues: Iterable[dict], candidates: list[str]
+) -> list[tuple[dict, str, int]]:
+    """Balance new issues using the complete open-issue snapshot and this run's plans.
+
+    Eligibility (including optional OOO exclusion) is resolved by the caller. Logins
+    are compared case-insensitively; multi-assignee issues count once per person.
+    """
+    canonical: dict[str, str] = {}
+    for user in sorted(candidates):
+        if user.strip():
+            canonical.setdefault(user.strip().lower(), user.strip())
+    if not canonical:
+        return []
+
+    issue_list = sorted(issues, key=_stable_issue_key)
+    loads = dict.fromkeys(canonical, 0)
+    for issue in issue_list:
+        assignees: set[str] = set()
+        for entry in issue.get("assignees") or ():
+            login = entry.get("login") if isinstance(entry, dict) else entry
+            if isinstance(login, str) and login.strip():
+                assignees.add(login.strip().lower())
+        for login in assignees & loads.keys():
+            loads[login] += 1
+
+    selections: list[tuple[dict, str, int]] = []
+    for issue in issue_list:
+        if issue.get("assignees"):
+            continue
+        login = min(loads, key=lambda user: (loads[user], user))
+        selections.append((issue, canonical[login], loads[login]))
+        loads[login] += 1
+    return selections
 
 
 def _extract_requested_reviewer_logins(pr: dict) -> list[str]:

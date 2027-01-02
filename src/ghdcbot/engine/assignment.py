@@ -7,6 +7,7 @@ from ghdcbot.core.interfaces import AssignmentStrategy
 from ghdcbot.core.models import AssignmentPlan, ReviewPlan, Score
 from ghdcbot.engine.planning import (
     _available_issue_candidates,
+    _select_workload_issue_assignments,
     _select_workload_review_assignments,
 )
 
@@ -21,12 +22,16 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
         ooo_github_users: Iterable[str] | None = None,
         workload_aware: bool = False,
         respect_ooo_for_issues: bool = False,
+        workload_aware_issue_assignment: bool = False,
+        issue_listing_incomplete: bool = False,
     ) -> None:
         self._role_to_github = role_to_github_users
         self._issue_roles = issue_roles
         self._review_roles = review_roles
         self._workload_aware = workload_aware
         self._respect_ooo_for_issues = respect_ooo_for_issues
+        self._workload_aware_issue_assignment = workload_aware_issue_assignment
+        self._issue_listing_incomplete = issue_listing_incomplete
         self._ooo_lower = {
             u.strip().lower()
             for u in (ooo_github_users or ())
@@ -48,6 +53,19 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
             eligible = _available_issue_candidates(eligible, self._ooo_lower)
         if not eligible:
             return []
+        if self._workload_aware_issue_assignment and not self._issue_listing_incomplete:
+            return [
+                AssignmentPlan(
+                    issue_number=issue["number"],
+                    repo=issue["repo"],
+                    assignee=assignee,
+                    selection_strategy="workload_aware",
+                    active_issue_load=prior_load,
+                )
+                for issue, assignee, prior_load in _select_workload_issue_assignments(
+                    issues, eligible
+                )
+            ]
         queue = deque(eligible)
         plans: list[AssignmentPlan] = []
         for issue in sorted(issues, key=lambda i: (i.get("repo", ""), i.get("number", 0))):
@@ -62,6 +80,11 @@ class RoleBasedAssignmentStrategy(AssignmentStrategy):
                     issue_number=issue["number"],
                     repo=issue["repo"],
                     assignee=assignee,
+                    fallback_reason=(
+                        "issue_listing_incomplete"
+                        if self._workload_aware_issue_assignment and self._issue_listing_incomplete
+                        else None
+                    ),
                 )
             )
         return plans

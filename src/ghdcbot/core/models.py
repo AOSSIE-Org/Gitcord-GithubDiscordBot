@@ -46,6 +46,9 @@ class AssignmentPlan:
     issue_number: int
     repo: str
     assignee: str
+    selection_strategy: str = "round_robin"
+    active_issue_load: int | None = None
+    fallback_reason: str | None = None
 
 
 @dataclass(frozen=True)

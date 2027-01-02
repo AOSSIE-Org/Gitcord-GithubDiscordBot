@@ -374,6 +374,14 @@ class Orchestrator:
             getattr(self.config.assignments, "workload_aware_review_routing", False)
         )
         respect_ooo_for_issues = getattr(self.config.assignments, "respect_ooo_for_issues", False)
+        workload_aware_issues = getattr(
+            self.config.assignments, "workload_aware_issue_assignment", False
+        )
+        if workload_aware_issues:
+            issues, issue_listing_incomplete = _issue_workload_snapshot(self.github_reader)
+        else:
+            issues = list(self.github_reader.list_open_issues())
+            issue_listing_incomplete = False
         assignment = RoleBasedAssignmentStrategy(
             respect_ooo_for_issues=respect_ooo_for_issues,
             role_to_github_users=role_to_github,
@@ -381,9 +389,10 @@ class Orchestrator:
             review_roles=self.config.assignments.review_roles,
             ooo_github_users=ooo_github_users,
             workload_aware=workload_aware,
+            workload_aware_issue_assignment=workload_aware_issues,
+            issue_listing_incomplete=issue_listing_incomplete,
         )
 
-        issues = list(self.github_reader.list_open_issues())
         with_status = getattr(self.github_reader, "list_open_pull_requests_with_status", None)
         if callable(with_status):
             res = with_status()
@@ -433,6 +442,29 @@ class Orchestrator:
                         extra={"error": str(exc), "reasons": reasons},
                     )
         issue_plans = [] if issue_errors else assignment.plan_issue_assignments(issues, [])
+        if workload_aware_issues and self.config.assignments.issue_assignees and not issue_errors:
+            context = {
+                "org": self.config.github.org,
+                "selection_strategy": "round_robin" if issue_listing_incomplete else "workload_aware",
+                "planned_count": len(issue_plans),
+            }
+            if issue_listing_incomplete:
+                context["fallback_reason"] = "issue_listing_incomplete"
+                logger.warning(
+                    "Issue workload snapshot incomplete; using eligible round-robin assignment",
+                    extra=context,
+                )
+            append_audit = getattr(self.storage, "append_audit_event", None)
+            if callable(append_audit):
+                try:
+                    append_audit({
+                        "actor_type": "system",
+                        "actor_id": "orchestrator",
+                        "event_type": "issue_assignment_planning",
+                        "context": context,
+                    })
+                except Exception:
+                    logger.warning("Failed to audit issue assignment planning", exc_info=True)
         review_plans = (
             []
             if suppression_reasons
@@ -1103,9 +1135,40 @@ def _send_role_congratulation(
         )
 
 
+def _issue_workload_snapshot(reader: GitHubReader) -> tuple[list[dict], bool]:
+    """Load issues once, treating readers without completeness support conservatively."""
+    issues: list[dict] = []
+    try:
+        with_status = getattr(reader, "list_open_issues_with_status", None)
+        if callable(with_status):
+            result = with_status()
+            if isinstance(result, tuple) and len(result) >= 2 and isinstance(result[1], bool):
+                issues.extend(result[0])
+                return issues, result[1]
+        # Older adapters can still supply issues for the existing round-robin strategy.
+        issues.extend(reader.list_open_issues())
+    except Exception:
+        logging.getLogger("Orchestrator").warning(
+            "Failed to load complete issue workload snapshot", exc_info=True
+        )
+    return issues, True
+
+
 def _to_github_assignment_plans(issue_plans, review_plans) -> list[GitHubAssignmentPlan]:
     plans: list[GitHubAssignmentPlan] = []
     for plan in issue_plans:
+        issue_source: dict[str, object] = {"origin": "assignment_strategy"}
+        if plan.active_issue_load is not None:
+            issue_source.update({
+                "selection_strategy": plan.selection_strategy,
+                "load_metric": "open_issue_assignees_plus_run_plans",
+                "active_issue_load": plan.active_issue_load,
+            })
+        if plan.fallback_reason:
+            issue_source.update({
+                "selection_strategy": plan.selection_strategy,
+                "fallback_reason": plan.fallback_reason,
+            })
         plans.append(
             GitHubAssignmentPlan(
                 repo=plan.repo,
@@ -1113,8 +1176,12 @@ def _to_github_assignment_plans(issue_plans, review_plans) -> list[GitHubAssignm
                 target_type="issue",
                 assignee=plan.assignee,
                 action="assign",
-                reason="Role-based issue assignment",
-                source={"origin": "assignment_strategy"},
+                reason=(
+                    "Workload-aware role-based issue assignment"
+                    if plan.selection_strategy == "workload_aware"
+                    else "Role-based issue assignment"
+                ),
+                source=issue_source,
             )
         )
     for plan in review_plans:
