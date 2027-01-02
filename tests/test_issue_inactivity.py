@@ -2621,6 +2621,39 @@ class TestGitHubRestAdapterInactivityHelpers:
         prs = adapter.get_author_prs_for_inactivity("alex", repo="Gitcord")
         assert prs is None
 
+    def test_get_author_prs_for_inactivity_treats_incomplete_results_as_failure(self) -> None:
+        from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+        adapter = GitHubRestAdapter("fake-token", "AOSSIE-Org", "https://api.github.com")
+        adapter.get_issue_comments = MagicMock(return_value=[])
+        item = {
+            "number": 101,
+            "title": "Fix #42",
+            "body": "",
+            "user": {"login": "alex"},
+            "created_at": "2026-07-10T10:00:00Z",
+            "updated_at": "2026-07-11T12:00:00Z",
+        }
+
+        def respond(payload: dict) -> None:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = payload
+            adapter._request = MagicMock(return_value=mock_resp)
+
+        respond({"incomplete_results": True, "total_count": 1, "items": [item]})
+        assert adapter.get_author_prs_for_inactivity("alex", repo="Gitcord") is None
+
+        respond({"incomplete_results": False, "total_count": 1, "items": [item]})
+        prs = adapter.get_author_prs_for_inactivity("alex", repo="Gitcord")
+        assert prs is not None
+        assert [pr["number"] for pr in prs] == [101]
+
+        respond({"incomplete_results": True, "total_count": 0, "items": []})
+        since = datetime(2026, 7, 1, tzinfo=UTC)
+        result = has_contributor_activity(adapter, "AOSSIE-Org", "Gitcord", 42, "alex", since)
+        assert result == (None, None)
+
     def test_has_write_access_via_collaborator_permission(self) -> None:
         from ghdcbot.adapters.github.rest import GitHubRestAdapter
 
