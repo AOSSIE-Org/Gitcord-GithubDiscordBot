@@ -527,6 +527,85 @@ class TestInactivityLifecycleExecution:
         assert rec["status"] == "assigned"
         assert rec["reminder_sent_at"] is None
 
+        @pytest.mark.parametrize("reminder_already_sent", [False, True], ids=["stage-1", "stage-2"])
+        def test_incomplete_later_search_page_skips_reminder_and_unassign(
+            self,
+            setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig],
+            reminder_already_sent: bool,
+        ) -> None:
+            from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+            github_reader, github_writer, discord_writer, storage, policy, config = setup_env
+            now = datetime.now(UTC)
+            assigned_at = now - timedelta(days=15 if reminder_already_sent else 7, hours=1)
+            storage.track_issue_assignment("Gitcord", 42, "alex", assigned_at)
+            if reminder_already_sent:
+                storage.record_issue_inactivity_reminder(
+                    "Gitcord", 42, "alex", now - timedelta(days=7, hours=2)
+                )
+
+            github_reader.list_open_issues.return_value = [
+                {
+                    "repo": "Gitcord",
+                    "number": 42,
+                    "title": "Refactor error handling",
+                    "assignees": [{"login": "alex"}],
+                    "created_at": assigned_at.isoformat(),
+                }
+            ]
+            github_reader.get_issue_comments.return_value = []
+
+            # Page 1 is full (100 PRs, none mention #42); page 2 reports incomplete_results.
+            unrelated_prs = [
+                {
+                    "number": 1000 + i,
+                    "title": f"Unrelated change {i}",
+                    "body": "",
+                    "user": {"login": "alex"},
+                    "created_at": "2026-07-10T10:00:00Z",
+                    "updated_at": "2026-07-11T12:00:00Z",
+                }
+                for i in range(100)
+            ]
+            first_page = MagicMock()
+            first_page.status_code = 200
+            first_page.json.return_value = {
+                "incomplete_results": False,
+                "total_count": 150,
+                "items": unrelated_prs,
+            }
+            second_page = MagicMock()
+            second_page.status_code = 200
+            second_page.json.return_value = {
+                "incomplete_results": True,
+                "total_count": 150,
+                "items": [],
+            }
+            adapter = GitHubRestAdapter("fake-token", "AOSSIE-Org", "https://api.github.com")
+            adapter._request = MagicMock(side_effect=[first_page, second_page])
+            github_reader.get_author_prs_for_inactivity = adapter.get_author_prs_for_inactivity
+
+            run_issue_inactivity_lifecycle(
+                github_reader=github_reader,
+                github_writer=github_writer,
+                discord_writer=discord_writer,
+                storage=storage,
+                policy=policy,
+                config=config,
+                github_org="AOSSIE-Org",
+                now=now,
+            )
+
+            # The partial list from page 1 must be discarded, not used as "no activity".
+            assert adapter._request.call_count == 2
+            github_writer.unassign_issue.assert_not_called()
+            github_writer.create_issue_comment.assert_not_called()
+            discord_writer.send_dm.assert_not_called()
+            discord_writer.send_message.assert_not_called()
+            rec = storage.get_issue_inactivity_record("Gitcord", 42, "alex")
+            assert rec is not None
+            assert rec["status"] == ("reminded" if reminder_already_sent else "assigned")
+
     def test_stage_1_sends_checkin_dm_at_7_days(
         self, setup_env: tuple[MagicMock, MagicMock, MagicMock, MockStorage, MutationPolicy, NotificationConfig]
     ) -> None:
@@ -2620,6 +2699,39 @@ class TestGitHubRestAdapterInactivityHelpers:
 
         prs = adapter.get_author_prs_for_inactivity("alex", repo="Gitcord")
         assert prs is None
+
+    def test_get_author_prs_for_inactivity_treats_incomplete_results_as_failure(self) -> None:
+        from ghdcbot.adapters.github.rest import GitHubRestAdapter
+
+        adapter = GitHubRestAdapter("fake-token", "AOSSIE-Org", "https://api.github.com")
+        adapter.get_issue_comments = MagicMock(return_value=[])
+        item = {
+            "number": 101,
+            "title": "Fix #42",
+            "body": "",
+            "user": {"login": "alex"},
+            "created_at": "2026-07-10T10:00:00Z",
+            "updated_at": "2026-07-11T12:00:00Z",
+        }
+
+        def respond(payload: dict) -> None:
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            mock_resp.json.return_value = payload
+            adapter._request = MagicMock(return_value=mock_resp)
+
+        respond({"incomplete_results": True, "total_count": 1, "items": [item]})
+        assert adapter.get_author_prs_for_inactivity("alex", repo="Gitcord") is None
+
+        respond({"incomplete_results": False, "total_count": 1, "items": [item]})
+        prs = adapter.get_author_prs_for_inactivity("alex", repo="Gitcord")
+        assert prs is not None
+        assert [pr["number"] for pr in prs] == [101]
+
+        respond({"incomplete_results": True, "total_count": 0, "items": []})
+        since = datetime(2026, 7, 1, tzinfo=UTC)
+        result = has_contributor_activity(adapter, "AOSSIE-Org", "Gitcord", 42, "alex", since)
+        assert result == (None, None)
 
     def test_has_write_access_via_collaborator_permission(self) -> None:
         from ghdcbot.adapters.github.rest import GitHubRestAdapter
