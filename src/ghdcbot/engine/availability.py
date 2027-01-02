@@ -80,6 +80,59 @@ def format_ooo_status_message(record: dict | None) -> str:
     return msg
 
 
+def _escape_discord_markdown(text: str) -> str:
+    """Escape Discord Markdown characters so untrusted OOO reasons cannot inject links or styling."""
+    return "".join(f"\\{ch}" if ch in "\\*_`~|[]()<>#" else ch for ch in text)
+
+
+def format_ooo_list_message(
+    records: list[dict] | tuple[dict, ...],
+    *,
+    limit: int = 3900,
+) -> str:
+    """Format active OOO contributor records for ``/ooo list`` (stays within embed limit)."""
+    if not records:
+        return "No contributors are currently marked out of office."
+
+    max_len = max(1, limit)
+    marker_reserve = len("\n…and 9999 more")
+    budget = max(0, max_len - marker_reserve)
+    lines: list[str] = []
+    used = 0
+    for idx, record in enumerate(records):
+        discord_id = str(record.get("discord_user_id") or "").strip()
+        github_user = str(record.get("github_user") or "").strip()
+        until = str(record.get("unavailable_until") or "")[:16].replace("T", " ")
+        mention = f"<@{discord_id}>" if discord_id else "unknown"
+        gh_part = f" (`{github_user}`)" if github_user else ""
+        until_part = f"`{until} UTC`" if until else "`unknown`"
+        entry = f"• {mention}{gh_part} - until {until_part}"
+        reason = sanitize_ooo_reason(record.get("reason"))
+        if reason:
+            entry += f"\n  Reason: {_escape_discord_markdown(reason)}"
+
+        cost = len(entry) + (1 if lines else 0)
+        if used + cost > budget:
+            remaining = len(records) - idx
+            if not lines:
+                marker = f"\n…and {remaining - 1} more" if remaining > 1 else ""
+                available = max_len - len(marker)
+                if available <= 0:
+                    return marker.lstrip("\n")[:max_len]
+                if len(entry) > available:
+                    entry = entry[: max(0, available - 1)] + "…" if available > 1 else entry[:available]
+                lines.append(entry)
+                if marker:
+                    lines.append(marker.lstrip("\n"))
+                break
+            lines.append(f"…and {remaining} more")
+            break
+        lines.append(entry)
+        used += cost
+
+    return "\n".join(lines)
+
+
 def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
