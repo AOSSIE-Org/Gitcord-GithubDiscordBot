@@ -26,6 +26,7 @@ _BLUESKY_DID_RE = re.compile(
     r"^(?=.{1,2048}$)did:[a-z]+:[A-Za-z0-9._:%-]*[A-Za-z0-9._-]$"
 )
 _MASTODON_USERNAME_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9_])?$")
+_X_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 
 
 def _parse_http_url(url: str, *, label: str) -> ParseResult:
@@ -95,10 +96,7 @@ class XProfileValidator(PlatformValidator):
             url_candidate = f"https://{url_candidate}"
 
         if "://" in url_candidate:
-            parsed = urlparse(url_candidate)
-            scheme = (parsed.scheme or "").lower()
-            if scheme not in ("http", "https"):
-                raise ValueError("X profile URL must use http or https scheme")
+            parsed = _parse_http_url(url_candidate, label="X")
             host = (parsed.hostname or "").lower()
             if host.startswith("www."):
                 host = host[4:]
@@ -130,8 +128,8 @@ class XProfileValidator(PlatformValidator):
         if not username or len(username) < 1 or len(username) > 15:
             raise ValueError("X username must be 1-15 characters")
         
-        if not all(c.isalnum() or c == "_" for c in username):
-            raise ValueError("X username can only contain letters, numbers, and underscores")
+        if not _X_USERNAME_RE.fullmatch(username):
+            raise ValueError("X username can only contain ASCII letters, numbers, and underscores")
         
         # Create profile object to trigger Pydantic validation
         profile = XProfile(username=username)
