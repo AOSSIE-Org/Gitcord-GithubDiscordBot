@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock
+
+import pytest
 
 from ghdcbot.adapters.discord.writer import DiscordPlanWriter
 from ghdcbot.core.models import DiscordRolePlan
@@ -92,7 +95,9 @@ def test_resolve_role_id_matches_case_insensitively_and_trimmed() -> None:
     assert writer._resolve_role_id("   ") is None
 
 
-def test_resolve_role_id_prefers_exact_match_over_case_insensitive() -> None:
+def test_resolve_role_id_prefers_exact_and_rejects_ambiguous_case(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     resp = MagicMock()
     resp.status_code = 200
     resp.json.return_value = [
@@ -106,7 +111,9 @@ def test_resolve_role_id_prefers_exact_match_over_case_insensitive() -> None:
 
     assert writer._resolve_role_id("contributor") == "2"
     assert writer._resolve_role_id("Contributor") == "1"
-    assert writer._resolve_role_id("CONTRIBUTOR") == "1"
+    with caplog.at_level(logging.WARNING, logger="DiscordPlanWriter"):
+        assert writer._resolve_role_id("CONTRIBUTOR") is None
+    assert any("Ambiguous case-insensitive role match" in r.message for r in caplog.records)
 
 
 def test_apply_plans_resolves_case_variant_role_for_add_and_remove() -> None:
@@ -148,3 +155,34 @@ def test_apply_plans_resolves_case_variant_role_for_add_and_remove() -> None:
     assert client.request.call_count == 3
     assert client.request.call_args_list[1].args == ("PUT", "/guilds/12345/members/99/roles/100")
     assert client.request.call_args_list[2].args == ("DELETE", "/guilds/12345/members/99/roles/100")
+
+
+def test_apply_plans_skips_mutation_on_ambiguous_case_collision() -> None:
+    roles_resp = MagicMock()
+    roles_resp.status_code = 200
+    roles_resp.json.return_value = [
+        {"name": "Contributor", "id": "1"},
+        {"name": "contributor", "id": "2"},
+    ]
+
+    client = MagicMock()
+    client.request.return_value = roles_resp
+    writer = _make_writer(client)
+
+    policy = MutationPolicy(
+        mode=RunMode.ACTIVE,
+        github_write_allowed=False,
+        discord_write_allowed=True,
+    )
+    plan = DiscordRolePlan(
+        discord_user_id="99",
+        role="CONTRIBUTOR",
+        action="add",
+        reason="merged PR",
+        source={"origin": "test"},
+    )
+
+    writer.apply_plans([plan], policy)
+
+    assert client.request.call_count == 1
+    assert client.request.call_args_list[0].args == ("GET", "/guilds/12345/roles")

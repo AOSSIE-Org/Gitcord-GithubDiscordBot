@@ -122,7 +122,7 @@ class DiscordPlanWriter:
         return self._role_cache
 
     def _resolve_role_id(self, role_name: str) -> str | None:
-        """Resolve a role name to a role ID (exact match first, then case-insensitive)."""
+        """Resolve a role name to a role ID (exact match first, then unique case-insensitive)."""
         target = (role_name or "").strip()
         if not target:
             return None
@@ -132,13 +132,30 @@ class DiscordPlanWriter:
         exact_id = roles.get(role_name)
         if exact_id is not None:
             return exact_id
-        for name, role_id in roles.items():
-            if name.strip() == target:
-                return role_id
         target_lower = target.lower()
+        trimmed_id: str | None = None
+        case_matches: list[tuple[str, str]] = []
         for name, role_id in roles.items():
-            if name.strip().lower() == target_lower:
-                return role_id
+            stripped = name.strip()
+            if stripped == target:
+                if trimmed_id is None:
+                    trimmed_id = role_id
+            elif stripped.lower() == target_lower:
+                case_matches.append((name, role_id))
+        if trimmed_id is not None:
+            return trimmed_id
+        if len(case_matches) > 1:
+            self._logger.warning(
+                "Ambiguous case-insensitive role match",
+                extra={
+                    "guild_id": self._guild_id,
+                    "role": role_name,
+                    "matches": [name for name, _ in case_matches],
+                },
+            )
+            return None
+        if len(case_matches) == 1:
+            return case_matches[0][1]
         return None
 
     def _log_plan(
