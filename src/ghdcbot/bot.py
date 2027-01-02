@@ -338,7 +338,7 @@ class IssueAssignmentView(discord.ui.View):
                 view=self,
             )
             return
-        
+
         # Refetch issue to prevent TOCTOU race conditions
         try:
             issue_data = await asyncio.to_thread(
@@ -361,7 +361,7 @@ class IssueAssignmentView(discord.ui.View):
         if issue_data.get("assignees"):
             await interaction.edit_original_response(content="❌ Issue is already assigned.", embed=None, view=self)
             return
-        
+
         from ghdcbot.engine.issue_assignment import resolve_discord_to_github
 
         def _resolve_fresh_assignees() -> list[str] | None:
@@ -384,7 +384,7 @@ class IssueAssignmentView(discord.ui.View):
                 view=self,
             )
             return
-        
+
         success_list = []
         success_discord_ids = []
         fail_list = []
@@ -401,7 +401,7 @@ class IssueAssignmentView(discord.ui.View):
             except Exception as e:
                 logger.error("Failed to assign %s to %s/%s#%d: %s", assignee, self.owner, self.repo, self.issue_number, e)
                 fail_list.append(assignee)
-        
+
         msgs = []
         if success_list:
             msgs.append(f"✅ Assigned: {', '.join(success_list)}")
@@ -424,7 +424,7 @@ class IssueAssignmentView(discord.ui.View):
                     logger.error("Failed to append audit event for issue assignment", exc_info=exc)
         if fail_list:
             msgs.append(f"❌ Failed to assign: {', '.join(fail_list)}")
-            
+
         await interaction.edit_original_response(content="\n".join(msgs), embed=None, view=self)
 
     async def cancel(self, interaction: discord.Interaction) -> None:
@@ -1183,7 +1183,7 @@ def run_bot(config_path: str) -> None:
             roles_value = roles_line.replace("**Roles:**", "").strip()
         else:
             roles_value = roles_line.strip()
-        
+
         embed.add_field(
             name="Server Roles",
             value=_truncate_embed_field_value(roles_value),
@@ -1620,6 +1620,7 @@ def run_bot(config_path: str) -> None:
             target_mention=target_member.mention,
             org=config.github.org,
             page=page_num,
+            repo=repo_name,
             incomplete=incomplete,
             api_base=str(raw_api_base) if raw_api_base is not None else None,
         )
@@ -1802,7 +1803,7 @@ def run_bot(config_path: str) -> None:
                 f"❌ GitHub user **{github_username}** is not linked or verified with any Discord account.",
                 ephemeral=True
             )
-        
+
     def command_permission_check(command_name: str, *, allow_all_by_default: bool = False):
         """Restrict slash commands via discord.command_permissions or legacy issue_assignees."""
 
@@ -2853,7 +2854,7 @@ def run_bot(config_path: str) -> None:
             return
 
         await interaction.response.defer(ephemeral=True)
-        
+
         assignees = []
         seen_discord_ids: set[str] = set()
         for candidate in (assignee_1, assignee_2, assignee_3):
@@ -2976,7 +2977,7 @@ def run_bot(config_path: str) -> None:
 
         await interaction.response.defer(ephemeral=True)
         discord_user_id = str(interaction.user.id)
-        
+
         # 1. Verify user
         from ghdcbot.core.modes import MutationPolicy
         from ghdcbot.engine.issue_creation import (
@@ -2987,7 +2988,7 @@ def run_bot(config_path: str) -> None:
             validate_issue_params,
         )
         from ghdcbot.engine.notifications import send_issue_opened_channel_notification
-        
+
         github_username = await asyncio.to_thread(
             resolve_discord_to_github, storage, discord_user_id
         )
@@ -2997,7 +2998,7 @@ def run_bot(config_path: str) -> None:
                 ephemeral=True,
             )
             return
-            
+
         # 2. Check write permissions and runtime mode
         if not getattr(config.github.permissions, "write", False):
             await interaction.followup.send(
@@ -3011,7 +3012,7 @@ def run_bot(config_path: str) -> None:
         if mode_msg:
             await interaction.followup.send(mode_msg, ephemeral=True)
             return
-            
+
         # 3. Validate inputs
         org = (getattr(config.github, "org", "") or "").strip()
         repo = repo.strip()
@@ -3020,7 +3021,7 @@ def run_bot(config_path: str) -> None:
         if not ok:
             await interaction.followup.send(f"❌ {err_msg}", ephemeral=True)
             return
-            
+
         repo_filter = getattr(getattr(config, "github", None), "repos", None)
         if not is_repo_allowed(repo_filter, repo):
             await interaction.followup.send(
@@ -3031,7 +3032,7 @@ def run_bot(config_path: str) -> None:
 
         # 4. Create issue
         label_list = [label] if label else None
-        
+
         issue_data = await asyncio.to_thread(
             github_adapter.create_issue,
             org,
@@ -3040,14 +3041,14 @@ def run_bot(config_path: str) -> None:
             description,
             label_list,
         )
-        
+
         if not issue_data:
             await interaction.followup.send(
                 f"❌ Failed to create issue. Repository `{repo}` might not exist or bot lacks access.",
                 ephemeral=True,
             )
             return
-            
+
         # 5. Build embed
         embed_dict = build_issue_created_embed(
             issue_data,
@@ -3058,7 +3059,7 @@ def run_bot(config_path: str) -> None:
             api_base=getattr(config.github, "api_base", None),
         )
         embed = discord.Embed.from_dict(embed_dict)
-        
+
         # 6. Audit log
         append_audit = getattr(storage, "append_audit_event", None)
         if callable(append_audit):
@@ -3145,23 +3146,23 @@ def run_bot(config_path: str) -> None:
         if not slash_command_allowed(interaction, config, SLASH_CMD_CREATE_ISSUE, allow_all_by_default=True):
             return []
         discord_user_id = str(interaction.user.id)
-        
+
         # Check permissions
         if not getattr(config.github.permissions, "write", False):
             return []
-            
+
         # Check identity
         github_username = await asyncio.to_thread(
             resolve_discord_to_github, storage, discord_user_id
         )
         if not github_username:
             return []
-            
+
         try:
             repo_names = await asyncio.to_thread(github_adapter.list_org_repo_names)
         except Exception:
             repo_names = []
-            
+
         matches = [r for r in repo_names if current.lower() in r.lower()]
         return [
             app_commands.Choice(name=match, value=match)
