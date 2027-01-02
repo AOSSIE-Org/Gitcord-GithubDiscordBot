@@ -445,7 +445,9 @@ class Orchestrator:
         if workload_aware_issues and self.config.assignments.issue_assignees and not issue_errors:
             context = {
                 "org": self.config.github.org,
-                "selection_strategy": "round_robin" if issue_listing_incomplete else "workload_aware",
+                "selection_strategy": (
+                    "round_robin" if issue_listing_incomplete else "workload_aware"
+                ),
                 "planned_count": len(issue_plans),
             }
             if issue_listing_incomplete:
@@ -457,12 +459,14 @@ class Orchestrator:
             append_audit = getattr(self.storage, "append_audit_event", None)
             if callable(append_audit):
                 try:
-                    append_audit({
-                        "actor_type": "system",
-                        "actor_id": "orchestrator",
-                        "event_type": "issue_assignment_planning",
-                        "context": context,
-                    })
+                    append_audit(
+                        {
+                            "actor_type": "system",
+                            "actor_id": "orchestrator",
+                            "event_type": "issue_assignment_planning",
+                            "context": context,
+                        }
+                    )
                 except Exception:
                     logger.warning("Failed to audit issue assignment planning", exc_info=True)
         review_plans = (
@@ -1159,16 +1163,20 @@ def _to_github_assignment_plans(issue_plans, review_plans) -> list[GitHubAssignm
     for plan in issue_plans:
         issue_source: dict[str, object] = {"origin": "assignment_strategy"}
         if plan.active_issue_load is not None:
-            issue_source.update({
-                "selection_strategy": plan.selection_strategy,
-                "load_metric": "open_issue_assignees_plus_run_plans",
-                "active_issue_load": plan.active_issue_load,
-            })
+            issue_source.update(
+                {
+                    "selection_strategy": plan.selection_strategy,
+                    "load_metric": "open_issue_assignees_plus_run_plans",
+                    "active_issue_load": plan.active_issue_load,
+                }
+            )
         if plan.fallback_reason:
-            issue_source.update({
-                "selection_strategy": plan.selection_strategy,
-                "fallback_reason": plan.fallback_reason,
-            })
+            issue_source.update(
+                {
+                    "selection_strategy": plan.selection_strategy,
+                    "fallback_reason": plan.fallback_reason,
+                }
+            )
         plans.append(
             GitHubAssignmentPlan(
                 repo=plan.repo,

@@ -441,15 +441,19 @@ def _plan_issue_assignments(
                     "active_issue_load": prior_load,
                 },
             )
-            for issue, assignee, prior_load in _select_workload_issue_assignments(issues, candidates)
+            for issue, assignee, prior_load in _select_workload_issue_assignments(
+                issues, candidates
+            )
         ]
 
     source: dict[str, Any] = {"eligible_role_users": candidates}
     if workload_aware and issue_listing_incomplete:
-        source.update({
-            "selection_strategy": "round_robin",
-            "fallback_reason": "issue_listing_incomplete",
-        })
+        source.update(
+            {
+                "selection_strategy": "round_robin",
+                "fallback_reason": "issue_listing_incomplete",
+            }
+        )
     plans: list[GitHubAssignmentPlan] = []
     for idx, issue in enumerate(sorted(issues, key=_stable_issue_key)):
         # Skip issues that already have assignees (don't overwrite existing assignments)

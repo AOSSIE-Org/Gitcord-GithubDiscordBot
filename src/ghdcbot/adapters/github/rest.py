@@ -316,7 +316,10 @@ class GitHubRestAdapter:
         for repo in repos:
             repo_issues, incomplete = self._list_repo_open_issues_with_status(repo)
             issues.extend(repo_issues)
-            (failed if incomplete else successful).add(repo["name"])
+            if incomplete:
+                failed.add(repo["name"])
+            else:
+                successful.add(repo["name"])
         self._successful_issue_listing_repos = successful
         self._failed_issue_listing_repos = failed
         incomplete_repos = failed | ({"*"} if discovery_incomplete else set())
@@ -2961,15 +2964,17 @@ class GitHubRestAdapter:
                     if "pull_request" in issue:
                         continue
                     # Include assignees and metadata for planning and inactivity tracking
-                    issues.append({
-                        "repo": repo["name"],
-                        "number": issue["number"],
-                        "title": issue.get("title", ""),
-                        "assignees": issue.get("assignees", []),
-                        "created_at": issue.get("created_at"),
-                        "updated_at": issue.get("updated_at"),
-                        "html_url": issue.get("html_url"),
-                    })
+                    issues.append(
+                        {
+                            "repo": repo["name"],
+                            "number": issue["number"],
+                            "title": issue.get("title", ""),
+                            "assignees": issue.get("assignees", []),
+                            "created_at": issue.get("created_at"),
+                            "updated_at": issue.get("updated_at"),
+                            "html_url": issue.get("html_url"),
+                        }
+                    )
         except Exception:
             incomplete = True
             self._logger.warning(
