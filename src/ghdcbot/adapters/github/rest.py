@@ -2859,7 +2859,8 @@ class GitHubRestAdapter:
         for event in timeline_events:
             event_type = event.get("event")
             assignee = event.get("assignee") if isinstance(event.get("assignee"), dict) else None
-            assignee_login = (assignee.get("login") or "").strip() if assignee else ""
+            raw_login = assignee.get("login") if assignee else None
+            assignee_login = raw_login.strip() if isinstance(raw_login, str) else ""
 
             if event_type == "assigned":
                 if assignee_login:
@@ -2888,6 +2889,7 @@ class GitHubRestAdapter:
                 # Still emit one reopen for channel lifecycle; DM is skipped (no assignee).
                 payload = _issue_payload(issue)
                 payload["reopened_at"] = event.get("created_at")
+                payload["channel_only"] = True
                 actor = event.get("actor") if isinstance(event.get("actor"), dict) else None
                 known_actor = ((actor.get("login") if actor else None) or "").strip()
                 actor_login = known_actor or "unknown"

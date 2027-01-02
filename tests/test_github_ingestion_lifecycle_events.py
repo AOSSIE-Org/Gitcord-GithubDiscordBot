@@ -1155,3 +1155,102 @@ def test_issue_reopened_tracks_assignees_case_insensitively() -> None:
     assert events[0].event_type == "issue_reopened"
     assert events[0].github_user == "bob"
     assert events[0].payload.get("assignee") == "bob"
+
+
+def test_issue_reopened_ignores_non_string_login_and_skips_dm_for_later_assignee() -> None:
+    from ghdcbot.config.models import IdentityMapping, NotificationConfig
+    from ghdcbot.core.modes import MutationPolicy, RunMode
+    from ghdcbot.engine.notifications import send_notification_for_event
+
+    adapter = GitHubRestAdapter(token="t", org="org", api_base="https://github.com")
+    since = datetime.fromisoformat("2026-12-28T00:00:00+00:00")
+    issue = {
+        "number": 43,
+        "title": "Test issue",
+        "html_url": "https://github.com/org/repo/issues/43",
+        "user": {"login": "author"},
+        "assignee": {"login": "Bob"},
+        "assignees": [{"login": "Bob"}],
+    }
+    timeline = [
+        {
+            "event": "assigned",
+            "created_at": "2026-12-28T10:00:00Z",
+            "assignee": {"login": "Alice"},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "unassigned",
+            "created_at": "2026-12-28T10:30:00Z",
+            "assignee": {"login": 123},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "unassigned",
+            "created_at": "2026-12-28T11:00:00Z",
+            "assignee": {"login": "alice"},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "closed",
+            "created_at": "2026-12-28T12:00:00Z",
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "reopened",
+            "created_at": "2026-12-28T13:00:00Z",
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "assigned",
+            "created_at": "2026-12-28T14:00:00Z",
+            "assignee": {"login": "Bob"},
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "closed",
+            "created_at": "2026-12-28T15:00:00Z",
+            "actor": {"login": "maintainer"},
+        },
+        {
+            "event": "reopened",
+            "created_at": "2026-12-28T16:00:00Z",
+            "actor": {"login": "maintainer"},
+        },
+    ]
+    events = list(adapter._issue_reopened_events("org", "repo", issue, since, timeline))
+    assert len(events) == 2
+    assert events[0].payload.get("channel_only") is True
+    assert events[1].payload.get("channel_only") is None
+    assert events[1].payload.get("assignee") == "Bob"
+
+    class _FakeStorage:
+        def list_verified_identity_mappings(self):
+            return [IdentityMapping(github_user="Bob", discord_user_id="disc-bob")]
+
+        def was_notification_sent(self, key: str) -> bool:
+            return False
+
+        def mark_notification_sent(self, *args, **kwargs) -> None:
+            pass
+
+        def append_audit_event(self, *args, **kwargs) -> None:
+            pass
+
+    class _FakeDiscord:
+        def __init__(self) -> None:
+            self.dms: list[tuple[str, str]] = []
+
+        def send_dm(self, user_id: str, content: str) -> bool:
+            self.dms.append((user_id, content))
+            return True
+
+    discord = _FakeDiscord()
+    storage = _FakeStorage()
+    policy = MutationPolicy(mode=RunMode.ACTIVE, github_write_allowed=False, discord_write_allowed=True)
+    cfg = NotificationConfig(enabled=True, issue_reopened=True)
+
+    assert send_notification_for_event(events[0], storage, discord, policy, cfg, "org") is False
+    assert send_notification_for_event(events[1], storage, discord, policy, cfg, "org") is True
+    assert len(discord.dms) == 1
+    assert discord.dms[0][0] == "disc-bob"

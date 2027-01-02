@@ -104,7 +104,9 @@ def send_notification_for_event(
         if event.event_type == "pr_closed":
             target_github_user = event.payload.get("pr_author") or event.github_user
         elif event.event_type == "issue_reopened":
-            target_github_user = event.payload.get("assignee")
+            target_github_user = (
+                None if event.payload.get("channel_only") else event.payload.get("assignee")
+            )
         elif event.event_type == "pr_reopened":
             target_github_user = event.payload.get("pr_author") or event.github_user
         else:
