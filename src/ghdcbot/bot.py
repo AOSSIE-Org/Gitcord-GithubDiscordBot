@@ -47,11 +47,15 @@ from ghdcbot.engine.issue_assignment import (
     resolve_github_to_discord,
 )
 from ghdcbot.engine.issue_list import (
+    DEFAULT_NEWCOMER_LABELS,
     clamp_issue_limit,
+    collect_good_first_issues,
     filter_open_issues,
+    format_good_first_issue_messages,
     format_issue_list_messages,
     normalize_issue_labels,
     resolve_repo_for_issue,
+    resolve_repos_for_good_first_issues,
 )
 from ghdcbot.engine.metrics import (
     build_contribution_summary_message,
@@ -1761,6 +1765,110 @@ def run_bot(config_path: str) -> None:
             len(choices),
         )
         return choices
+
+    @tree.command(
+        name="good-first-issues",
+        description="Find open, unassigned newcomer issues (good first issue / help wanted)",
+        guild=discord.Object(id=guild_id),
+    )
+    @app_commands.describe(
+        repo="Repository name (optional; auto-detected from channel or scans configured repos)",
+        label="Label filter (optional; defaults to good first issue or help wanted)",
+    )
+    @app_commands.checks.cooldown(1, 15.0)
+    async def good_first_issues_cmd(
+        interaction: discord.Interaction,
+        repo: str | None = None,
+        label: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        channel_id = interaction.channel_id
+        channel_name = getattr(interaction.channel, "name", None)
+        parent_channel_id = getattr(interaction.channel, "parent_id", None)
+        parent_channel = getattr(interaction.channel, "parent", None)
+        parent_channel_name = getattr(parent_channel, "name", None)
+        target_repos, error_msg = resolve_repos_for_good_first_issues(
+            config=config,
+            channel_id=channel_id,
+            channel_name=channel_name,
+            repo=repo,
+            parent_channel_id=parent_channel_id,
+            parent_channel_name=parent_channel_name,
+        )
+        if error_msg or not target_repos:
+            await interaction.followup.send(
+                error_msg or "❌ Unable to determine repository.",
+                ephemeral=True,
+            )
+            return
+
+        if not callable(getattr(github_adapter, "list_repo_open_issues", None)):
+            await interaction.followup.send(
+                "❌ This GitHub adapter cannot list repository issues.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            items, failed_repos = await asyncio.to_thread(
+                collect_good_first_issues,
+                github_adapter,
+                config.github.org,
+                target_repos,
+                label=label,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to fetch /good-first-issues",
+                extra={"repos": target_repos, "user_id": str(interaction.user.id)},
+            )
+            await interaction.followup.send(
+                "❌ Error fetching good first issues. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        if not items and len(failed_repos) == len(target_repos):
+            await interaction.followup.send(
+                "❌ Error fetching good first issues. Please try again later.",
+                ephemeral=True,
+            )
+            return
+
+        messages = await asyncio.to_thread(
+            format_good_first_issue_messages,
+            items,
+            config.github.org,
+            repos=target_repos,
+            label=label,
+            storage=storage,
+        )
+        for message in messages:
+            await interaction.followup.send(
+                message,
+                ephemeral=True,
+                suppress_embeds=True,
+            )
+
+    @good_first_issues_cmd.autocomplete("repo")
+    async def good_first_issues_repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return get_issue_repo_choices(config, current)
+
+    @good_first_issues_cmd.autocomplete("label")
+    async def good_first_issues_label_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        curr = (current or "").strip().lower()
+        return [
+            app_commands.Choice(name=lbl, value=lbl)
+            for lbl in DEFAULT_NEWCOMER_LABELS
+            if not curr or curr in lbl.lower()
+        ]
 
     @tree.command(
         name="who-is",

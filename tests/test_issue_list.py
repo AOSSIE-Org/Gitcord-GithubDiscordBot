@@ -1083,3 +1083,173 @@ def test_resolve_repo_for_issue_falls_back_to_parent_channel_in_thread(monkeypat
     assert err_conflict is None
     assert resolved_conflict == "repo-b"
 
+
+def test_filter_unassigned_open_issues() -> None:
+    from ghdcbot.engine.issue_list import filter_unassigned_open_issues
+
+    items = [
+        {"number": 1, "state": "open", "assignee": {"login": "alice"}},
+        {"number": 2, "state": "open", "assignees": [{"login": "bob"}]},
+        {"number": 3, "state": "open", "pull_request": {"url": "..."}},
+        {"number": 4, "state": "closed"},
+        {"number": 5, "state": "open", "title": "Unassigned newcomer task"},
+    ]
+    res = filter_unassigned_open_issues(items, limit=10)
+    assert [i["number"] for i in res] == [5]
+
+
+def test_collect_good_first_issues_or_labels_and_dedupe() -> None:
+    from unittest.mock import MagicMock
+
+    from ghdcbot.engine.issue_list import collect_good_first_issues
+
+    adapter = MagicMock()
+
+    def fake_list(org, repo, limit, *, labels=None, unassigned=False):
+        assert unassigned is True
+        if repo == "repo-a" and labels == "good first issue":
+            return [
+                {"number": 10, "state": "open", "title": "GFI", "created_at": "2026-01-02T00:00:00Z"},
+                {"number": 11, "state": "open", "title": "Both", "created_at": "2026-01-01T00:00:00Z"},
+            ]
+        if repo == "repo-a" and labels == "help wanted":
+            return [
+                {"number": 11, "state": "open", "title": "Both", "created_at": "2026-01-01T00:00:00Z"},
+                {"number": 12, "state": "open", "title": "HW", "created_at": "2026-01-03T00:00:00Z"},
+            ]
+        if repo == "repo-a" and labels == "docs":
+            return [
+                {"number": 20, "state": "open", "title": "Docs fix", "created_at": "2026-01-04T00:00:00Z"},
+            ]
+        return []
+
+    adapter.list_repo_open_issues.side_effect = fake_list
+
+    items, failed = collect_good_first_issues(adapter, "org", ["repo-a"])
+    assert failed == []
+    assert [i["number"] for _, i in items] == [12, 10, 11]
+
+    custom_items, _ = collect_good_first_issues(adapter, "org", ["repo-a"], label="docs")
+    assert [i["number"] for _, i in custom_items] == [20]
+
+
+def test_format_good_first_issue_messages_multi_repo_and_empty() -> None:
+    from ghdcbot.engine.issue_list import format_good_first_issue_messages
+
+    empty_msgs = format_good_first_issue_messages([], "org", repos=["repo-a"])
+    assert "No open, unassigned issues found" in empty_msgs[0]
+    assert "`good first issue` or `help wanted`" in empty_msgs[0]
+
+    items = [
+        ("repo-a", {"number": 7, "title": "Add test", "user": {"login": "alice"}, "comments": 1}),
+        ("repo-b", {"number": 9, "title": "Fix typo", "user": {"login": "bob"}, "comments": 0}),
+    ]
+    msgs = format_good_first_issue_messages(items, "org", repos=["repo-a", "repo-b"])
+    combined = "\n".join(msgs)
+    assert "2 repositories" in combined
+    assert "**repo-a** [#7]" in combined
+    assert "**repo-b** [#9]" in combined
+
+
+def test_good_first_issues_cmd_end_to_end() -> None:
+    import asyncio
+    from typing import Any
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import discord
+
+    from ghdcbot.bot import run_bot
+    from ghdcbot.config.models import (
+        BotConfig,
+        DiscordConfig,
+        GitHubConfig,
+        RepoFilterConfig,
+        RuntimeConfig,
+    )
+
+    cfg = BotConfig(
+        runtime=RuntimeConfig(
+            data_dir="./data",
+            github_adapter="ghdcbot.adapters.github.rest:GitHubRestAdapter",
+            discord_adapter="ghdcbot.adapters.discord.api:DiscordApiAdapter",
+            storage_adapter="ghdcbot.adapters.storage.sqlite:SqliteStorage",
+        ),
+        github=GitHubConfig(
+            org="test-org",
+            repos=RepoFilterConfig(mode="allow", names=["repo-a", "repo-b"]),
+        ),
+        discord=DiscordConfig(guild_id="123", token="fake"),
+    )
+
+    captured = []
+    orig_tree_init = discord.app_commands.CommandTree.__init__
+
+    def mock_tree_init(tree_self: Any, client: Any) -> None:
+        captured.append(tree_self)
+        orig_tree_init(tree_self, client)
+
+    mock_gh = MagicMock()
+    mock_gh.list_repo_open_issues.side_effect = lambda org, repo, limit, *, labels=None, unassigned=False: (
+        [{"number": 42, "state": "open", "title": "First task", "user": {"login": "alice"}}]
+        if repo == "repo-a" and labels == "good first issue"
+        else []
+    )
+
+    with (
+        patch("ghdcbot.bot.load_config", return_value=cfg),
+        patch("ghdcbot.bot.resolve_github_token", return_value="fake"),
+        patch("ghdcbot.bot.build_adapter", return_value=mock_gh),
+        patch("ghdcbot.bot.GitHubIdentityReader"),
+        patch("ghdcbot.bot.IdentityLinkService"),
+        patch("ghdcbot.bot.SocialProfileService"),
+        patch("discord.app_commands.CommandTree.__init__", mock_tree_init),
+        patch("discord.Client.run", side_effect=SystemExit(0)),
+    ):
+        try:
+            run_bot("dummy.yaml")
+        except SystemExit:
+            pass
+
+    tree = captured[0]
+    cmd = next(
+        c for c in tree.get_commands(guild=discord.Object(id=123)) if c.name == "good-first-issues"
+    )
+
+    # 1. From #general with no repo -> scans configured repos (repo-a & repo-b)
+    interaction = MagicMock()
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    interaction.channel_id = 99999
+    interaction.channel.name = "general"
+    interaction.channel.parent_id = None
+    interaction.channel.parent = None
+    interaction.user.id = 456
+
+    asyncio.run(cmd.callback(interaction))
+    interaction.followup.send.assert_called_once()
+    sent = interaction.followup.send.call_args[0][0]
+    assert "repo-a" in sent
+    assert "#42" in sent
+    assert interaction.followup.send.call_args.kwargs["ephemeral"] is True
+    assert interaction.followup.send.call_args.kwargs["suppress_embeds"] is True
+
+    # 2. Disallowed repo is rejected
+    bad_interaction = MagicMock()
+    bad_interaction.response.defer = AsyncMock()
+    bad_interaction.followup.send = AsyncMock()
+    bad_interaction.channel_id = 99999
+    bad_interaction.channel.name = "general"
+    bad_interaction.channel.parent_id = None
+    bad_interaction.channel.parent = None
+    bad_interaction.user.id = 456
+
+    asyncio.run(cmd.callback(bad_interaction, repo="secret-repo"))
+    assert "not allowed" in bad_interaction.followup.send.call_args[0][0]
+
+    # 3. Autocomplete for repo and label
+    repo_choices = asyncio.run(cmd._params["repo"].autocomplete(interaction, "repo-b"))
+    assert [c.value for c in repo_choices] == ["repo-b"]
+
+    label_choices = asyncio.run(cmd._params["label"].autocomplete(interaction, "help"))
+    assert [c.value for c in label_choices] == ["help wanted"]
+
